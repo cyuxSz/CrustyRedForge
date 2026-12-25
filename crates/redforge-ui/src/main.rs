@@ -19,15 +19,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
-// Palette modeled on blood-lang.org: obsidian canvas, 1px hairline borders, bone typography, crimson accent.
-const BG_OBSIDIAN: Color32 = Color32::from_rgb(10, 10, 12);
-const SURFACE_CARD: Color32 = Color32::from_rgb(17, 17, 20);
-const BORDER_HAIRLINE: Color32 = Color32::from_rgb(38, 38, 44);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(237, 237, 239);
-const TEXT_MUTED: Color32 = Color32::from_rgb(138, 138, 148);
-const BLOOD_CRIMSON: Color32 = Color32::from_rgb(220, 38, 38);
+// Palette modeled on blood-lang.org & MURMUR: pitch-black obsidian, rose hairline borders, bone typography, arterial crimson.
+const BG_OBSIDIAN: Color32 = Color32::from_rgb(6, 5, 7);
+const SURFACE_CARD: Color32 = Color32::from_rgb(12, 9, 12);
+const BORDER_HAIRLINE: Color32 = Color32::from_rgb(58, 17, 29);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(244, 241, 242);
+const TEXT_MUTED: Color32 = Color32::from_rgb(142, 136, 144);
+const BLOOD_CRIMSON: Color32 = Color32::from_rgb(225, 29, 72);
+const BLOOD_DEEP: Color32 = Color32::from_rgb(136, 19, 55);
+const BLOOD_SPECULAR: Color32 = Color32::from_rgb(255, 240, 244);
 const PASS_EMERALD: Color32 = Color32::from_rgb(34, 197, 94);
 const WARN_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
+
+const BAYER4: [[f32; 4]; 4] = [
+    [0.0 / 16.0, 8.0 / 16.0, 2.0 / 16.0, 10.0 / 16.0],
+    [12.0 / 16.0, 4.0 / 16.0, 14.0 / 16.0, 6.0 / 16.0],
+    [3.0 / 16.0, 11.0 / 16.0, 1.0 / 16.0, 9.0 / 16.0],
+    [15.0 / 16.0, 7.0 / 16.0, 13.0 / 16.0, 5.0 / 16.0],
+];
 
 const DEFAULT_CHAMPION_PLACEHOLDER: &str =
     "// Run a cycle to inspect and export the verified champion source code.";
@@ -286,29 +295,33 @@ fn apply_blood_theme(ctx: &egui::Context) {
 impl eframe::App for RedforgeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
+        if self.running {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
 
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
                     .fill(BG_OBSIDIAN)
-                    .inner_margin(Margin::same(24)),
+                    .inner_margin(Margin::same(22)),
             )
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.set_max_width(880.0);
+                    ui.set_max_width(920.0);
 
-                    // Top bar
+                    // Top bar (MURMUR x blood-lang.org header)
                     ui.horizontal(|ui| {
+                        draw_option_f_emblem(ui);
                         ui.label(
-                            RichText::new("REDFORGE")
+                            RichText::new("CRUSTYREDFORGE")
                                 .font(FontId::new(20.0, FontFamily::Monospace))
-                                .color(TEXT_PRIMARY)
+                                .color(BLOOD_CRIMSON)
                                 .strong(),
                         );
                         ui.label(
-                            RichText::new("v1.0.2 · RUST ⇄ BLOOD")
-                                .font(FontId::new(12.5, FontFamily::Monospace))
-                                .color(BLOOD_CRIMSON),
+                            RichText::new("v1.0.2 · RUST ⇄ BLOOD · P1..Pn")
+                                .font(FontId::new(12.0, FontFamily::Monospace))
+                                .color(TEXT_MUTED),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             badge(ui, "BLOOD", self.toolchain.blood_available);
@@ -495,7 +508,7 @@ impl RedforgeApp {
         if display_candidates.is_empty() {
             card_frame().show(ui, |ui| {
                 ui.label(
-                    RichText::new("Press RUN CYCLE to establish the bit-exact SHA-256 oracle and evolve P1 / P2 candidates in real time.")
+                    RichText::new("Press RUN CYCLE to establish the bit-exact SHA-256 oracle and evolve P1..Pn candidates in real time.")
                         .font(FontId::monospace(12.0))
                         .color(TEXT_MUTED),
                 );
@@ -503,111 +516,131 @@ impl RedforgeApp {
             return;
         }
 
-        ui.columns(display_candidates.len().max(1), |cols| {
-            for (idx, cand) in display_candidates.iter().enumerate() {
-                card_frame().show(&mut cols[idx], |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(&cand.proposal.id)
-                                .font(FontId::monospace(16.0))
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "{} · {}",
-                                cand.proposal.language.as_str().to_uppercase(),
-                                cand.compiler_used
-                            ))
-                            .font(FontId::monospace(11.0))
-                            .color(TEXT_MUTED),
-                        );
-                        if cand.repair_attempts > 0 {
-                            ui.label(
-                                RichText::new(format!("FIXED ×{}", cand.repair_attempts))
-                                    .font(FontId::monospace(10.0))
-                                    .color(WARN_AMBER),
-                            );
-                        }
-                    });
-                    let ok = cand.report.gate1.passed;
-                    let score_color = if ok && cand.report.score_delta > 0.0 {
-                        PASS_EMERALD
-                    } else {
-                        BLOOD_CRIMSON
-                    };
+        let max_score = display_candidates
+            .iter()
+            .filter(|c| c.report.gate1.passed)
+            .map(|c| c.report.score_delta)
+            .fold(1.0_f64, f64::max);
+        let time_sec = ui.input(|i| i.time) as f32;
+
+        for (idx, cand) in display_candidates.iter().enumerate() {
+            let ok = cand.report.gate1.passed;
+            let is_champ =
+                ok && (cand.report.score_delta - max_score).abs() < 1e-6 && max_score > 0.0;
+            let fill_ratio = if ok {
+                ((cand.report.score_delta.max(0.0) / max_score.max(1.0)) as f32).clamp(0.18, 1.0)
+            } else {
+                0.32
+            };
+
+            card_frame().show(ui, |ui| {
+                // Header row: ID, language/backend, status, score
+                ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("{:+.1}", cand.report.score_delta))
-                            .font(FontId::monospace(30.0))
+                        RichText::new(&cand.proposal.id)
+                            .font(FontId::monospace(15.0))
                             .strong()
-                            .color(score_color),
+                            .color(if is_champ {
+                                BLOOD_SPECULAR
+                            } else {
+                                TEXT_PRIMARY
+                            }),
                     );
                     ui.label(
-                        RichText::new(if ok {
-                            "GATE 1: BIT-EXACT ✓"
-                        } else {
-                            "GATE 1: REJECTED ✗"
-                        })
+                        RichText::new(format!(
+                            "{} · {}",
+                            cand.proposal.language.as_str().to_uppercase(),
+                            cand.compiler_used
+                        ))
                         .font(FontId::monospace(11.0))
-                        .color(score_color),
+                        .color(TEXT_MUTED),
                     );
-                    if let Some(t) = &cand.report.telemetry {
+                    if cand.repair_attempts > 0 {
                         ui.label(
-                            RichText::new(format!(
-                                "median {:.3} ms (p95 {:.3} ms)  |  {} KB RSS  |  {} B",
-                                t.median_ms, t.p95_ms, t.hw.peak_rss_kb, t.binary_bytes
-                            ))
+                            RichText::new(format!("FIXED ×{}", cand.repair_attempts))
+                                .font(FontId::monospace(10.0))
+                                .color(WARN_AMBER),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let score_color = if is_champ {
+                            BLOOD_SPECULAR
+                        } else if ok && cand.report.score_delta > 0.0 {
+                            PASS_EMERALD
+                        } else {
+                            BLOOD_CRIMSON
+                        };
+                        ui.label(
+                            RichText::new(format!("{:+.1} pts", cand.report.score_delta))
+                                .font(FontId::monospace(15.0))
+                                .strong()
+                                .color(score_color),
+                        );
+                        ui.label(
+                            RichText::new(if is_champ {
+                                "CHAMPION · BIT-EXACT ✓"
+                            } else if ok {
+                                "BIT-EXACT ✓"
+                            } else {
+                                "SHRUNK / REJECTED ✗"
+                            })
+                            .font(FontId::monospace(10.5))
+                            .color(score_color),
+                        );
+                    });
+                });
+
+                ui.add_space(4.0);
+                // Bayer-dithered glossy liquid-blood beam line (0 textures, 0 heap allocs)
+                draw_bayer_blood_beam(ui, fill_ratio, ok, is_champ, time_sec, idx as f32 * 1.3);
+                ui.add_space(4.0);
+
+                if let Some(t) = &cand.report.telemetry {
+                    let mut meta = format!(
+                        "median {:.3} ms (p95 {:.3} ms)  |  {} KB RSS  |  {} B",
+                        t.median_ms, t.p95_ms, t.hw.peak_rss_kb, t.binary_bytes
+                    );
+                    if let Some(ipc) = t.hw.ipc() {
+                        meta.push_str(&format!("  |  IPC {ipc:.2}"));
+                    }
+                    if let Some(cm) = t.hw.cache_misses {
+                        meta.push_str(&format!("  |  cache_misses {cm}"));
+                    }
+                    if let Some(bm) = t.hw.branch_misses {
+                        meta.push_str(&format!("  |  branch_misses {bm}"));
+                    }
+                    ui.label(
+                        RichText::new(meta)
                             .font(FontId::monospace(10.5))
                             .color(TEXT_MUTED),
-                        );
-
-                        // Hardware counters & Blood profile details
-                        let mut hw_parts = Vec::new();
-                        if let Some(ipc) = t.hw.ipc() {
-                            hw_parts.push(format!("IPC {ipc:.2}"));
-                        }
-                        if let Some(cm) = t.hw.cache_misses {
-                            hw_parts.push(format!("cache_misses {cm}"));
-                        }
-                        if let Some(bm) = t.hw.branch_misses {
-                            hw_parts.push(format!("branch_misses {bm}"));
-                        }
-                        if !hw_parts.is_empty() {
-                            ui.label(
-                                RichText::new(hw_parts.join("  |  "))
-                                    .font(FontId::monospace(10.0))
-                                    .color(WARN_AMBER),
-                            );
-                        }
-                        if let Some(bp) = &t.hw.blood_profile_summary {
-                            ui.label(
-                                RichText::new(format!("blood_profile: {bp}"))
-                                    .font(FontId::monospace(10.0))
-                                    .color(TEXT_MUTED),
-                            );
-                        }
-                    }
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(&cand.proposal.strategy)
-                            .font(FontId::monospace(11.0))
-                            .color(TEXT_PRIMARY),
                     );
-                    ui.label(
-                        RichText::new(&cand.proposal.hypothesis)
-                            .font(FontId::proportional(11.5))
-                            .color(TEXT_MUTED),
-                    );
-                    if let Some(hex) = &cand.report.gate1.shrunk_counterexample_hex {
+                    if let Some(bp) = &t.hw.blood_profile_summary {
                         ui.label(
-                            RichText::new(format!("shrunk_hex: {hex}"))
+                            RichText::new(format!("blood_profile: {bp}"))
                                 .font(FontId::monospace(10.0))
-                                .color(BLOOD_CRIMSON),
+                                .color(WARN_AMBER),
                         );
                     }
-                });
-            }
-        });
+                }
+
+                ui.label(
+                    RichText::new(format!(
+                        "{} — {}",
+                        cand.proposal.strategy, cand.proposal.hypothesis
+                    ))
+                    .font(FontId::monospace(10.5))
+                    .color(TEXT_PRIMARY),
+                );
+                if let Some(hex) = &cand.report.gate1.shrunk_counterexample_hex {
+                    ui.label(
+                        RichText::new(format!("shrunk_hex: {hex}"))
+                            .font(FontId::monospace(10.0))
+                            .color(BLOOD_CRIMSON),
+                    );
+                }
+            });
+            ui.add_space(6.0);
+        }
     }
 
     fn render_memory_tab(&self, ui: &mut egui::Ui) {
@@ -732,6 +765,170 @@ impl RedforgeApp {
     }
 }
 
+fn draw_option_f_emblem(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 24.0), egui::Sense::hover());
+    let p = ui.painter();
+    let cx = rect.center().x;
+    let top = rect.top() + 1.0;
+    let bot = rect.bottom() - 1.0;
+    let mid_y = rect.center().y + 3.0;
+    // Crisp geometric blood drop silhouette
+    let drop_pts = vec![
+        egui::pos2(cx, top),
+        egui::pos2(rect.right() - 2.0, mid_y),
+        egui::pos2(rect.right() - 4.0, bot - 2.0),
+        egui::pos2(cx, bot),
+        egui::pos2(rect.left() + 4.0, bot - 2.0),
+        egui::pos2(rect.left() + 2.0, mid_y),
+    ];
+    p.add(egui::Shape::convex_polygon(
+        drop_pts,
+        BLOOD_CRIMSON,
+        Stroke::NONE,
+    ));
+    // Glossy upper-left specular pixel streak
+    p.line_segment(
+        [
+            egui::pos2(cx - 4.5, mid_y - 3.5),
+            egui::pos2(cx - 2.5, top + 6.0),
+        ],
+        Stroke::new(1.5_f32, BLOOD_SPECULAR),
+    );
+    // Negative-space brutalist anvil bar inside drop
+    p.rect_filled(
+        egui::Rect::from_min_max(
+            egui::pos2(cx - 5.0, mid_y + 1.0),
+            egui::pos2(cx + 5.0, mid_y + 4.0),
+        ),
+        CornerRadius::ZERO,
+        BG_OBSIDIAN,
+    );
+    // Negative-space hammer strike
+    p.line_segment(
+        [
+            egui::pos2(cx - 1.0, mid_y - 2.0),
+            egui::pos2(cx + 4.5, mid_y - 5.5),
+        ],
+        Stroke::new(1.8_f32, BG_OBSIDIAN),
+    );
+}
+
+fn draw_bayer_blood_beam(
+    ui: &mut egui::Ui,
+    fill_ratio: f32,
+    passed: bool,
+    is_champion: bool,
+    time_sec: f32,
+    phase: f32,
+) {
+    let width = ui.available_width().max(120.0);
+    let height = 18.0_f32;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let p = ui.painter();
+
+    // Pitch-black channel background
+    p.rect_filled(rect, CornerRadius::ZERO, BG_OBSIDIAN);
+
+    let finish_x = rect.right() - 12.0;
+    let track_w = (finish_x - rect.left()).max(20.0);
+    let tip_x = rect.left() + track_w * fill_ratio.clamp(0.05, 1.0);
+    let cy = rect.center().y;
+
+    // 1px baseline hairline
+    p.line_segment(
+        [egui::pos2(rect.left(), cy), egui::pos2(finish_x, cy)],
+        Stroke::new(1.0_f32, Color32::from_rgb(36, 18, 24)),
+    );
+
+    // 4x4 Bayer ordered-dithered glossy liquid-blood pixel cells (3px crisp grid, 0 textures)
+    let cell = 3.0_f32;
+    let cols = ((tip_x - rect.left()) / cell).ceil() as usize;
+    let rows = (height / cell).floor() as usize;
+    let half_h = (height * 0.42).max(3.0);
+
+    for cx_i in 0..cols {
+        let x = rect.left() + cx_i as f32 * cell;
+        if x >= tip_x {
+            break;
+        }
+        let u = ((x - rect.left()) / track_w).clamp(0.0, 1.0);
+        let wave = (u * 12.0 - time_sec * 4.5 + phase).sin() * 1.4;
+        let local_h = half_h * (0.45 + 0.55 * u.sqrt());
+
+        for cy_i in 0..rows {
+            let y = rect.top() + cy_i as f32 * cell;
+            let dy = (y + cell * 0.5) - (cy + wave * 0.45);
+            if dy.abs() > local_h {
+                continue;
+            }
+            let ny = dy / local_h; // -1..1
+            let nz = (1.0 - ny * ny).max(0.05).sqrt();
+            let diff = (-ny * 0.6 + nz * 0.75).max(0.0) * (0.35 + 0.65 * u);
+            let spec = if (-0.72..=-0.15).contains(&ny) && u > 0.2 {
+                nz.powi(3) * if is_champion { 0.85 } else { 0.45 }
+            } else {
+                0.0
+            };
+            let intensity = if passed {
+                (0.18 + diff * 0.82).min(1.0)
+            } else {
+                (diff * 0.52).min(0.65)
+            };
+            let th = BAYER4[cy_i & 3][cx_i & 3];
+
+            let color = if spec > 0.48 && spec > th * 0.85 {
+                BLOOD_SPECULAR
+            } else if intensity > th {
+                if intensity - th > 0.28 {
+                    BLOOD_CRIMSON
+                } else {
+                    BLOOD_DEEP
+                }
+            } else {
+                continue;
+            };
+
+            p.rect_filled(
+                egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(cell, cell)),
+                CornerRadius::ZERO,
+                color,
+            );
+        }
+    }
+
+    // Vertical 1px crimson oracle finish line
+    p.line_segment(
+        [
+            egui::pos2(finish_x, rect.top()),
+            egui::pos2(finish_x, rect.bottom()),
+        ],
+        Stroke::new(1.0_f32, BLOOD_CRIMSON),
+    );
+
+    // Champion star flare or rejected crimson X-spark
+    if is_champion {
+        let r = 6.0_f32;
+        p.line_segment(
+            [egui::pos2(tip_x - r, cy), egui::pos2(tip_x + r, cy)],
+            Stroke::new(1.5_f32, BLOOD_SPECULAR),
+        );
+        p.line_segment(
+            [egui::pos2(tip_x, cy - r), egui::pos2(tip_x, cy + r)],
+            Stroke::new(1.5_f32, BLOOD_SPECULAR),
+        );
+    } else if !passed {
+        let r = 4.0_f32;
+        p.line_segment(
+            [egui::pos2(tip_x - r, cy - r), egui::pos2(tip_x + r, cy + r)],
+            Stroke::new(1.5_f32, BLOOD_CRIMSON),
+        );
+        p.line_segment(
+            [egui::pos2(tip_x + r, cy - r), egui::pos2(tip_x - r, cy + r)],
+            Stroke::new(1.5_f32, BLOOD_CRIMSON),
+        );
+    }
+}
+
 fn tab_btn(ui: &mut egui::Ui, label: &str, active: bool, mut on_click: impl FnMut()) {
     let stroke = if active {
         BLOOD_CRIMSON
@@ -746,7 +943,7 @@ fn tab_btn(ui: &mut egui::Ui, label: &str, active: bool, mut on_click: impl FnMu
     )
     .fill(SURFACE_CARD)
     .stroke(Stroke::new(1.0_f32, stroke))
-    .corner_radius(CornerRadius::same(4));
+    .corner_radius(CornerRadius::same(2));
     if ui.add(btn).clicked() {
         on_click();
     }
@@ -756,8 +953,8 @@ fn card_frame() -> Frame {
     Frame::new()
         .fill(SURFACE_CARD)
         .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(14))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::same(12))
 }
 
 fn badge(ui: &mut egui::Ui, label: &str, ok: bool) {
@@ -765,7 +962,7 @@ fn badge(ui: &mut egui::Ui, label: &str, ok: bool) {
     Frame::new()
         .fill(SURFACE_CARD)
         .stroke(Stroke::new(1.0_f32, color))
-        .corner_radius(CornerRadius::same(3))
+        .corner_radius(CornerRadius::same(2))
         .inner_margin(Margin::symmetric(6, 2))
         .show(ui, |ui| {
             ui.label(
@@ -779,13 +976,13 @@ fn badge(ui: &mut egui::Ui, label: &str, ok: bool) {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([980.0, 680.0])
+            .with_inner_size([1000.0, 700.0])
             .with_min_inner_size([720.0, 500.0])
-            .with_title("REDFORGE v1.0.2 — Rust ⇄ Blood"),
+            .with_title("CRUSTYREDFORGE v1.0.2 — Rust ⇄ Blood"),
         ..Default::default()
     };
     eframe::run_native(
-        "REDFORGE",
+        "CRUSTYREDFORGE",
         options,
         Box::new(|cc| Ok(Box::new(RedforgeApp::new(cc)))),
     )

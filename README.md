@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/logo.jpg" alt="CrustyRedForge logo" width="180" />
+<img src="docs/assets/logo.png" alt="CrustyRedForge logo" width="180" />
 
 # CrustyRedForge
 
