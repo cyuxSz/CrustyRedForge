@@ -13,7 +13,7 @@
 
 <br />
 
-<img src="../assets/banner.png" alt="CrustyRedForge v1.4.0 バナー" width="960" />
+<img src="../assets/banner.png" alt="CrustyRedForge v1.5.0 バナー" width="960" />
 
 </div>
 
@@ -22,13 +22,13 @@
 ## 仕組み
 
 <div align="center">
-  <img src="../assets/architecture.png" alt="CrustyRedForge v1.4.0 多言語最適化パイプライン図" width="960" />
+  <img src="../assets/architecture.png" alt="CrustyRedForge v1.5.0 多言語最適化パイプライン図" width="960" />
 </div>
 
-- **不変ビット完全一致オラクル（Gate 1）：** バイナリフレーム ABI（[`contracts/abi_spec.md`](../../contracts/abi_spec.md)）と敵対的コーパス（`--corpus-profile standard|security|stress`）で SHA-256 を固定。1 バイトの差異や sanitizer 検知で **Delta-Debugging** と **自己修復** を自動実行します。
-- **プラグイン式 `LanguageAdapter` + 2段階安全検証：** **Rust**（`Forge`/`LLVM`、`-F unsafe-code`）、**Blood `v0.0.22`**、**Zig `0.14.0`**（`ReleaseSafe → ReleaseFast`）、**C17 / C++20**（`ASan+UBSan → -O3`）、**Rattle**（`strict` では `rattle-proved` 必須）に対応。内部 `compiler.rs` のドッグフーディングでは安全な Rust で **7.16×**（C17 `-O3` 超え）を達成しました。
-- **多言語差分アリーナ & トークン効率（`redforge arena`）：** 同一 SHA-256 オラクルでレイテンシ・高速化倍率・Peak RSS・バイナリサイズ・安全保証・`speedup / 1k tokens` を比較出力します。
-- **MCP サーバー（7 ツール）& ネイティブ GPU UI：** `redforge mcp`（`redforge_run_arena` 対応）および `redforge-ui`（`egui`）。
+- **不変ビット完全一致オラクル（Gate 1）+ 環境変数・シークレット隔離：** バイナリフレーム ABI（[`contracts/abi_spec.md`](../../contracts/abi_spec.md)）で SHA-256 を固定し、すべての候補実行に `env_clear()` + `bwrap --clearenv`、コンパイラ実行に秘密変数除去を適用します。
+- **プラグイン式 `LanguageAdapter` + 2段階安全検証：** **Rust**（`Forge`/`LLVM`、`-F unsafe-code`）、**Blood `v0.0.23`**（`caps: [.Stdio]` コンパイラ隔離、`blood profile --alloc --heap-live`、`v1/ws` キャッシュ GC）、**Zig `0.14.0`**（`ReleaseSafe → ReleaseFast`）、**C17 / C++20**（`ASan+UBSan → -O3`）、**Rattle**（`rattle-proved` 必須）に対応。連鎖ドッグフーディングにより安全な Rust で `review_ingest.rs` **7.93×**、`compiler.rs` **7.16×**（いずれも C17 `-O3` 超え）を達成しました。
+- **多言語差分アリーナ & CodeRabbit レビュー学習（`redforge arena` / `ingest-reviews`）：** 同一 SHA-256 オラクルで性能と `speedup / 1k tokens` を比較し、PR/CodeRabbit レビューを匿名化して SQLite に蓄積します。
+- **MCP サーバー（8 ツール）& ネイティブ GPU UI：** `redforge mcp`（`redforge_ingest_reviews` 対応）および `redforge-ui`（`egui`）。
 
 ## クイックスタート
 

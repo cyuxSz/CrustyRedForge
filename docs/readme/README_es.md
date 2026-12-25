@@ -13,7 +13,7 @@ y mide latencia, Peak RSS, tamaño binario y economía de tokens de IA entre len
 
 <br />
 
-<img src="../assets/banner.png" alt="CrustyRedForge v1.4.0 Banner" width="960" />
+<img src="../assets/banner.png" alt="CrustyRedForge v1.5.0 Banner" width="960" />
 
 </div>
 
@@ -21,39 +21,39 @@ y mide latencia, Peak RSS, tamaño binario y economía de tokens de IA entre len
 
 ## ¿Por qué CrustyRedForge (y no solo IA)?
 
-Un LLM solo genera buenas hipótesis, pero no puede medir hardware real ni atrapar divergencias silenciosas o fugas de memoria. **CrustyRedForge** cierra el ciclo con verificación determinista y seguridad en 2 fases:
+Un LLM solo genera buenas hipótesis, pero no puede medir hardware real ni atrapar divergencias silenciosas o fugas de memoria/credenciales. **CrustyRedForge** cierra el ciclo con verificación determinista, aislamiento por capacidades y aprendizaje de revisiones:
 
-- **Oráculo inmutable bit-a-bit (Puerta 1):** compila tu kernel base bajo el ABI binario ([`contracts/abi_spec.md`](../../contracts/abi_spec.md)) y fija un SHA-256 sobre frames deterministas, *fuzzing* y perfiles adversariales (`--corpus-profile standard|security|stress`: Unicode bidi/tags/C1, escapes ANSI, IDs dispersos y streams de 32 KiB). Cualquier fallo dispara **delta-debugging** y **auto-reparación** preservando `(id, language, backend)`.
-- **Adaptadores conectables (`LanguageAdapter`) y seguridad en 2 fases:** soporta **Rust** (`Forge` + `LLVM` con `-F unsafe-code`), **Blood `v0.0.22`** (`blood check` + `@budget`), **Zig `0.14.0`** (`-OReleaseSafe` en Puerta 1 → `-OReleaseFast` en Puerta 2), **C17 / C++20** (`ASan+UBSan` en Puerta 1 → `-O3` en Puerta 2) y **Rattle** (`rattle-proved` obligatorio en `strict`).
-- **Arena multi-lenguaje (`redforge arena`):** enfrenta múltiples lenguajes contra el mismo oráculo SHA-256 generando tablas Markdown/JSON con Latencia, Speedup, Peak RSS, Binario, Garantía de Seguridad y **Tokenomics** (`prompt`, `completion`, `repair`, `speedup / 1k tokens`).
-- **Puerta 1.5 + GC deslizante + SQLite por objetivo:** penaliza warnings (`-2 pts` en Rust/Blood/Zig/Clang/GCC) y picos anti-DoS de Peak RSS (`>2.5×`, `-25 pts`), borra compilaciones viejas (`--keep-gens 2`) sin tocar nunca tus archivos originales, e incluye `redforge clean` + `redforge_clean_workspace`.
-- **Auto-optimizado (*dogfooding* 4×):** optimizó [`corpus.rs`](../../crates/redforge-core/src/corpus.rs) (**-26.2%**), dos veces [`contract.rs`](../../crates/redforge-core/src/contract.rs) (**3.8×** y **3.11×** superando SSE2 `unsafe`) y [`compiler.rs::count_compiler_warnings`](../../crates/redforge-core/src/compiler.rs) (**7.16×** en `v1.4.0`, superando incluso a C17 `-O3` con Rust `#![forbid(unsafe_code)]` gracias al feedback del Arena).
+- **Oráculo inmutable bit-a-bit (Puerta 1) + aislamiento `env_clear()`:** compila tu kernel base bajo el ABI binario ([`contracts/abi_spec.md`](../../contracts/abi_spec.md)) y fija un SHA-256 sobre frames deterministas, *fuzzing* y perfiles adversariales (`--corpus-profile standard|security|stress`). Cada candidato corre aislado con `env_clear()` + `bwrap --clearenv` / `prlimit` y cada compilador limpia llaves/tokens del entorno.
+- **Adaptadores conectables + Blood `v0.0.23` con `caps: [.Stdio]`:** soporta **Rust** (`Forge` + `LLVM` con `-F unsafe-code`), **Blood `v0.0.23`** (`package.blood` bloqueado con `caps: [.Stdio]` + `test_caps: []`, `blood profile --alloc --heap-live` real y GC de cachés `v1/ws`), **Zig `0.14.0`** (`ReleaseSafe → ReleaseFast`), **C17 / C++20** (`ASan+UBSan → -O3`) y **Rattle** (`rattle-proved` en `strict`).
+- **Arena multi-lenguaje (`redforge arena`):** enfrenta múltiples lenguajes contra el mismo oráculo SHA-256 generando tablas Markdown/JSON con Latencia, Speedup, Peak RSS, Binario, Garantía de Seguridad, perfilado de Blood y **Tokenomics** (`speedup / 1k tokens`).
+- **Puerta 1.5 (12 categorías) + ingesta automática de CodeRabbit (`redforge ingest-reviews`):** penaliza warnings (`-2 pts`) y picos anti-DoS (`>2.5×`, `-25 pts`), ingiere comentarios reales de PRs/CodeRabbit en SQLite anonimizados automáticamente, y limpia builds + almacenes `v1/ws` huérfanos (`--keep-gens 2` y `redforge clean`).
+- **Auto-optimizado (*dogfooding* encadenado 5×):** optimizó [`corpus.rs`](../../crates/redforge-core/src/corpus.rs) (**-26.2%**), [`contract.rs`](../../crates/redforge-core/src/contract.rs) en 2 pasadas (**3.80×** y **3.11×**), [`compiler.rs`](../../crates/redforge-core/src/compiler.rs) (**7.16×**) y [`review_ingest.rs`](../../crates/redforge-core/src/review_ingest.rs) en 3 generaciones encadenadas (**7.93×**, DFA Aho-Corasick `u16` en Rust seguro superando a C17 `-O3`).
 
 ---
 
 ## Cómo funciona
 
 <div align="center">
-  <img src="../assets/architecture.png" alt="Diagrama del pipeline multi-lenguaje de CrustyRedForge v1.4.0" width="960" />
+  <img src="../assets/architecture.png" alt="Diagrama del pipeline multi-lenguaje de CrustyRedForge v1.5.0" width="960" />
 </div>
 
 ## Arena Verificado — `kv_hash_kernel` (`strict` · `security` · SHA-256 `8947bd4462660cb5`)
 
 | Lenguaje | Backend | Seguridad | Gate 1 | Mediana | Speedup | Peak RSS | Binario | Score |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `rust` *(base)* | `forge-native` | `forbid(unsafe)` | `BIT-EXACT ✓` | `67.942 ms` | `0.96×` | `1,204 KB` | `349,792 B` | `-4.3` |
-| `blood` | `blood-0.0.22` | `blood-check+@budget` | `BIT-EXACT ✓` | `24.018 ms` | **2.72×** | `8,328 KB` | `111,472 B` | `-53.4` |
-| `zig` | `zig-0.14.0-safe->fast` | `zig-ReleaseSafe->Fast` | `BIT-EXACT ✓` | `21.592 ms` | **3.02×** | **`128 KB`** | `21,168 B` | **`+77.3`** |
-| `c` | `clang-c17-asan->O3` | `C-ASan+UBSan->O3` | `BIT-EXACT ✓` | **`20.472 ms`** | **3.19×** | `512 KB` | **`14,576 B`** | **`+66.6`** |
-| `cpp` | `clang++-c++20-asan->O3` | `C++-ASan+UBSan->O3` | `BIT-EXACT ✓` | `21.372 ms` | **3.05×** | `1,664 KB` | `14,688 B` | `+30.3` |
+| `rust` *(base)* | `forge-native` | `forbid(unsafe)` | `BIT-EXACT ✓` | `65.090 ms` | `1.03×` | `1,136 KB` | `349,792 B` | `+1.8` |
+| `blood` | `blood-0.0.23` | `blood-caps[.Stdio]+check` | `BIT-EXACT ✓` | `23.649 ms` | **2.85×** | `8,336 KB` | `116,792 B` | `-52.7` |
+| `zig` | `zig-0.14.0-safe->fast` | `zig-ReleaseSafe->Fast` | `BIT-EXACT ✓` | `21.289 ms` | **3.16×** | **`128 KB`** | `21,168 B` | **`+78.1`** |
+| `c` | `clang-c17-asan->O3` | `C-ASan+UBSan->O3` | `BIT-EXACT ✓` | **`19.624 ms`** | **3.43×** | `512 KB` | **`14,576 B`** | **`+67.8`** |
+| `cpp` | `clang++-c++20-asan->O3` | `C++-ASan+UBSan->O3` | `BIT-EXACT ✓` | `23.957 ms` | **2.81×** | `1,664 KB` | `14,688 B` | `+28.7` |
 
 ## Inicio Rápido
 
 ```bash
-# Tests unitarios + E2E multi-lenguaje (32/32)
+# Tests unitarios + E2E multi-lenguaje y seguridad (38/38)
 cargo test --workspace
 
-# Verificar toolchains (Rust, Forge, Blood, Zig, Clang/GCC, Rattle)
+# Verificar toolchains (Rust, Forge, Blood v0.0.23, Zig, Clang/GCC, Rattle)
 cargo run --release -p redforge-cli -- doctor
 
 # Correr el Arena multi-lenguaje de 6 entradas (bit-exacto)
@@ -66,13 +66,10 @@ cargo run --release -p redforge-cli -- arena \
   --entry cpp:clang:examples/kernels/cpp_candidate/src/main.cpp \
   --security-profile strict --corpus-profile security
 
-# Evolución multi-lenguaje convergiendo a Rust strict
-cargo run --release -p redforge-cli -- evolve \
-  --target examples/kernels/rust_baseline/src/main.rs \
-  --explore rust,blood,zig,c --output-lang rust --security-profile strict \
-  --corpus-profile security --keep-gens 2 --dry-run
+# Ingestar comentarios de CodeRabbit / PRs a memoria SQLite (anonimizados)
+cargo run --release -p redforge-cli -- ingest-reviews --file pr_reviews.json --target my_kernel
 
-# Limpiador interno, servidor MCP (7 herramientas) e interfaz GPU (egui)
+# Limpiador interno (incluye Blood v1/ws), servidor MCP (8 herramientas) e interfaz GPU (egui)
 cargo run --release -p redforge-cli -- clean --workdir .redforge_tmp --keep-shared-cache
 cargo run --release -p redforge-cli -- mcp --db redforge_memory.db
 cargo run --release -p redforge-ui

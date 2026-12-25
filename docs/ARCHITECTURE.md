@@ -1,4 +1,4 @@
-# CrustyRedForge v1.4.0 Architecture
+# CrustyRedForge v1.5.0 Architecture
 
 ```text
                 ┌──────────────────────────────────────────────────────┐
@@ -12,7 +12,7 @@
                                            ▼
                 ┌──────────────────────────────────────────────────────┐
                 │  Immutable Oracle (SHA-256 + Cached Gate 1/2 Wires   │
-                │  & Shared TempInputFile + Per-Adapter RunPolicy)     │
+                │  & Shared TempInputFile + Isolated Env RunPolicy)    │
                 └──────────────┬────────────────────────┬──────────────┘
                                ▼                        ▼
         ┌──────────────────────────────────┐   ┌───────────────────────────────────┐
@@ -24,7 +24,7 @@
         ┌──────────────────────────────────────────────────────────────────────┐
         │  Pluggable LanguageAdapter Registry (`adapters.rs`)                  │
         │  - RustAdapter   : Forge native / LLVM (`-F unsafe-code` in strict)  │
-        │  - BloodAdapter  : `blood check` + `--release --lto=thin` + `@budget`│
+        │  - BloodAdapter  : v0.0.23 `caps: [.Stdio]` + `blood check/profile`  │
         │  - ZigAdapter    : 2-stage `-OReleaseSafe` (G1) -> `-OReleaseFast`   │
         │  - C/CppAdapter  : 2-stage ASan+UBSan (G1) -> `-O3 -DNDEBUG -s` (G2) │
         │  - RattleAdapter : `rattle-proved` (strict) vs `unproved` (relaxed)  │
@@ -32,16 +32,17 @@
                                           ▼
         ┌──────────────────────────────────────────────────────────────────────┐
         │  Gate 1 (Parallel) + Gate 1.5 + Self-Healing + Gate 2 (Sequential)   │
-        │  - Lexer-aware 256-bit [u64;4] + 8B SWAR security scanner            │
+        │  - Lexer-aware 256-bit [u64;4] + 8B SWAR scanner + Blood `caps` lock │
+        │  - `env_clear()` + `bwrap --clearenv` + stripped compiler secret env │
+        │  - 12-category CodeRabbit/PR review ingestion (`review_ingest.rs`)   │
         │  - 32B SWAR anchor-jumping warning counter (7.16× dogfooded)         │
-        │  - Zero-polling Condvar watchdog + per-adapter bwrap/prlimit policy  │
+        │  - Zero-polling Condvar watchdog + real `blood profile --alloc`      │
         │  - Isolated RunTokenTracker (per-run, per-language, repair tokens)   │
-        │  - Gate 2 isolated median/p95/jitter%, Peak RSS anti-DoS, perf stat  │
-        │  - Rolling 2-gen GC (`--keep-gens 2`) + target-scoped SQLite memory  │
+        │  - Rolling 2-gen GC + Blood v1/ws origin GC + SQLite knowledge base  │
         └──────────────────────────────────────────────────────────────────────┘
 ```
 
 ## Key Crates
-- `crates/redforge-core`: Zero-unsafe library (`adapters`, `arena`, `contract`, `corpus`, `compiler`, `profiler`, `oracle`, `memory`, `ai_client`, `loop_engine`, `mcp`) + 32 unit & E2E integration tests.
-- `crates/redforge-cli`: Headless binary (`doctor`, `evolve`, `arena`, `evaluate`, `clean`, `memory`, `mcp`) with `--explore` multi-language selection, rolling build GC, tokenomics reporting, and cooperative `Ctrl+C` partial-champion export.
+- `crates/redforge-core`: Zero-unsafe library (`adapters`, `arena`, `contract`, `corpus`, `compiler`, `profiler`, `oracle`, `memory`, `review_ingest`, `ai_client`, `loop_engine`, `mcp`) + 38 unit & E2E integration tests.
+- `crates/redforge-cli`: Headless binary (`doctor`, `evolve`, `arena`, `evaluate`, `ingest-reviews`, `clean`, `memory`, `mcp`) with `--explore` multi-language selection, rolling build & Blood `v1/ws` GC, tokenomics reporting, and cooperative `Ctrl+C` partial-champion export.
 - `crates/redforge-ui`: Native GPU window (`egui`/`eframe`, Bayer-dithered liquid-blood theme) with 6-toolchain badges (`CARGO`, `FORGE`, `BLOOD`, `ZIG`, `C/C++`, `RATTLE`), `CORPUS`, `OUT`, `SEC`, `CLEAN`, cooperative `STOP`, Gate 1.5 alerts, and per-run token stats.

@@ -705,7 +705,7 @@ fn main() -> io::Result<()> {
     );
     assert!(partial.best_source_code.is_some());
 
-    // OutputLanguage::Blood preservation across beam_width=1 truncation (when Blood v0.0.22 is installed)
+    // OutputLanguage::Blood preservation across beam_width=1 truncation (when Blood v0.0.23 is installed)
     let tc = redforge_core::compiler::ToolchainStatus::detect();
     if tc.blood_available {
         let blood_src =
@@ -728,7 +728,7 @@ fn main() -> io::Result<()> {
                     "language": "blood",
                     "backend": "blood",
                     "strategy": "target_blood_output",
-                    "hypothesis": "blood v0.0.22 bit-exact implementation",
+                    "hypothesis": "blood v0.0.23 bit-exact implementation",
                     "invariants": ["bit-exact"],
                     "source_code": blood_src
                 }
@@ -1162,7 +1162,7 @@ fn arena_multilanguage_differential_e2e_and_mcp_arena_tool() {
     assert!(md.contains("CrustyRedForge Arena"));
     assert!(md.contains("BIT-EXACT ✓"));
 
-    // Verify MCP advertises redforge_run_arena & explore_languages
+    // Verify MCP advertises redforge_run_arena & redforge_ingest_reviews
     let db = PathBuf::from(":memory:");
     let mut state = McpServerState::default();
     let list_req = json!({"jsonrpc": "2.0", "id": 99, "method": "tools/list", "params": {}});
@@ -1171,6 +1171,270 @@ fn arena_multilanguage_differential_e2e_and_mcp_arena_tool() {
     assert!(
         tools.iter().any(|t| t["name"] == "redforge_run_arena"),
         "MCP tools/list must advertise redforge_run_arena"
+    );
+    assert!(
+        tools.iter().any(|t| t["name"] == "redforge_ingest_reviews"),
+        "MCP tools/list must advertise redforge_ingest_reviews"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn security_filter_and_blood_package_caps_block_ambient_escapes() {
+    use redforge_core::compiler::{ToolchainStatus, compile_candidate_with_toolchain};
+    use redforge_core::contract::{CandidateProposal, validate_candidate};
+
+    // 1. Static contract filter MUST block all Rust & Blood escape vectors
+    let bad_rust_cases = [
+        "use std::{io, env};\nfn main() { let _ = env::var(\"REDFORGE_API_KEY\"); }",
+        "use std::{fs, io};\nfn main() { let _ = fs::read(\"/etc/passwd\"); }",
+        "fn main() { let _ = env!(\"REDFORGE_API_KEY\"); }",
+        "fn main() { let _ = option_env!(\"OPENAI_API_KEY\"); }",
+        "fn main() { include!(\"/etc/passwd\"); }",
+        "#[link(name = \"c\")] extern \"C\" { fn system(); }\nfn main() {}",
+    ];
+    for src in bad_rust_cases {
+        let p = CandidateProposal {
+            id: "P1".into(),
+            language: Language::Rust,
+            backend: Backend::Llvm,
+            strategy: "escape_probe".into(),
+            hypothesis: "must be rejected".into(),
+            invariants: vec!["none".into()],
+            source_code: src.into(),
+        };
+        assert!(
+            validate_candidate(&p, false).is_err(),
+            "Rust static filter MUST block: {src}"
+        );
+    }
+
+    let bad_blood_cases = [
+        "namespace b\npub fn main() { let _ = std.sys.Host; }",
+        "namespace b\npub fn main() { let _ = std.sys.Random.u64(); }",
+        "namespace b\npub fn main() { let _ = std.perf.now_ns(); }",
+        "namespace b\npub fn main() { dbg(42); }",
+        "namespace b\npub fn main() { let _ = std.os.args(); }",
+        "namespace b\npub fn main() { let _ = std.ffi.Ptr.null(); }",
+    ];
+    for src in bad_blood_cases {
+        let p = CandidateProposal {
+            id: "P1".into(),
+            language: Language::Blood,
+            backend: Backend::Blood,
+            strategy: "blood_escape".into(),
+            hypothesis: "must be rejected".into(),
+            invariants: vec!["none".into()],
+            source_code: src.into(),
+        };
+        assert!(
+            validate_candidate(&p, false).is_err(),
+            "Blood static filter MUST block: {src}"
+        );
+    }
+
+    // 2. Even if someone bypasses validate_candidate directly, Blood `package.blood` `caps: [.Stdio]`
+    //    MUST refuse `.Env` / `.Fs` at compile time!
+    let tc = ToolchainStatus::detect();
+    if tc.blood_available {
+        let tmp = std::env::temp_dir().join(format!("redforge_blood_caps_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+
+        let env_escape = r#"namespace cap_env_test
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let _ = std.sys.Env.var("REDFORGE_API_KEY")
+    std.sys.Stdio.eprintln("leaked")
+}
+"#;
+        let res = compile_candidate_with_toolchain(
+            &tmp.join("cand_env"),
+            "cap_env_test",
+            Language::Blood,
+            Backend::Blood,
+            env_escape,
+            &tc,
+            false,
+        );
+        let err = res
+            .expect_err(
+                "Blood package.blood caps: [.Stdio] MUST refuse std.sys.Env at compile time",
+            )
+            .to_string();
+        assert!(
+            err.contains("capability") || err.contains("service_wiring") || err.contains(".Env"),
+            "expected Blood capability rejection, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[test]
+fn candidate_runtime_and_compile_env_never_inherit_host_secrets() {
+    use redforge_core::compiler::{ToolchainStatus, compile_candidate_with_toolchain};
+    use redforge_core::oracle::{RunPolicy, run_binary_once_with_policy};
+
+    let tc = ToolchainStatus::detect();
+    let tmp = std::env::temp_dir().join(format!("redforge_env_iso_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    // Compile a probe binary directly (bypassing contract.rs) that inspects runtime env vars AND compile-time option_env!
+    let probe_src = r#"use std::io::{self, Write};
+fn main() -> io::Result<()> {
+    let has_home = std::env::var_os("HOME").is_some();
+    let has_path = std::env::var_os("PATH").is_some();
+    let has_user = std::env::var_os("USER").is_some();
+    let has_api = std::env::var_os("REDFORGE_API_KEY").is_some();
+    let has_gh = std::env::var_os("GH_TOKEN").is_some();
+    let ct_api = option_env!("REDFORGE_API_KEY").is_some();
+    let ct_gh = option_env!("GH_TOKEN").is_some();
+    let count = std::env::vars_os().count();
+    let out = format!(
+        "home={has_home},path={has_path},user={has_user},api={has_api},gh={has_gh},ct_api={ct_api},ct_gh={ct_gh},count={count}"
+    );
+    io::stdout().write_all(out.as_bytes())
+}
+"#;
+    let art = compile_candidate_with_toolchain(
+        &tmp.join("env_probe"),
+        "rf_env_probe",
+        Language::Rust,
+        Backend::Llvm,
+        probe_src,
+        &tc,
+        false,
+    )
+    .expect("compile env probe");
+
+    let run = run_binary_once_with_policy(&art.binary_path, b"", 10_000, RunPolicy::default())
+        .expect("run env probe");
+    let text = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        text.contains(
+            "home=false,path=false,user=false,api=false,gh=false,ct_api=false,ct_gh=false"
+        ),
+        "isolated candidate must NOT inherit HOME/PATH/USER/API keys/GH_TOKEN: got `{text}`"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn blood_profile_returns_real_alloc_telemetry_and_gc_evicts_blood_v1_ws_cache() {
+    use redforge_core::compiler::{
+        ToolchainStatus, compile_candidate_with_toolchain, gc_stale_workspace_artifacts,
+    };
+
+    let tc = ToolchainStatus::detect();
+    if !tc.blood_available {
+        return;
+    }
+
+    let root = repo_root();
+    let blood_src =
+        std::fs::read_to_string(root.join("examples/kernels/blood_candidate/src/main.blood"))
+            .expect("read blood example");
+
+    let tmp = std::env::temp_dir().join(format!("redforge_blood_prof_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let cand_dir = tmp.join("gen_1_P1_r0");
+    std::fs::create_dir_all(&cand_dir).expect("mkdir");
+
+    let art = compile_candidate_with_toolchain(
+        &cand_dir,
+        "rf_g1_p1_r0",
+        Language::Blood,
+        Backend::Blood,
+        &blood_src,
+        &tc,
+        false,
+    )
+    .expect("compile Blood v0.0.23 candidate");
+
+    // Verify Blood v0.0.23 cache was scoped inside `tmp/.blood_cache/v1/ws/`
+    let ws_cache = tmp.join(".blood_cache/v1/ws");
+    assert!(
+        ws_cache.exists(),
+        "Blood v0.0.23 cache must be scoped to workspace .blood_cache/v1/ws"
+    );
+
+    let wire = encode_frames(&[b"alpha=10;beta=20\n".to_vec()]);
+    let prof = collect_hardware_profile(
+        &art.binary_path,
+        Some(&art.work_dir),
+        Language::Blood,
+        &wire,
+        "",
+        art.budget_warnings.clone(),
+        15_000,
+    );
+    let summary = prof
+        .blood_profile_summary
+        .as_deref()
+        .expect("blood profile must return real summary");
+    assert!(
+        !summary.contains("blood profile error"),
+        "blood profile must succeed instead of failing: {summary}"
+    );
+    assert!(
+        summary.contains("ALLOC:") || summary.contains("HEAP LIVE") || summary.contains("run (med"),
+        "blood profile must contain real alloc/heap/run telemetry: {summary}"
+    );
+
+    // Verify rolling GC evicts the orphaned Blood v1/ws store once gen_1 is pruned on gen 4
+    let gc = gc_stale_workspace_artifacts(&tmp, 4, 2, &[]);
+    assert!(
+        gc.removed_dirs >= 2,
+        "GC must prune gen_1 dir AND orphaned Blood v1/ws cache dir"
+    );
+    let remaining_ws = std::fs::read_dir(&ws_cache)
+        .map(|it| it.count())
+        .unwrap_or(0);
+    assert_eq!(
+        remaining_ws, 0,
+        "orphaned Blood v1/ws store must be evicted by GC"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn mcp_ingest_reviews_learns_coderabbit_patterns_anonymized() {
+    let tmp = std::env::temp_dir().join(format!("redforge_mcp_ingest_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+    let db = tmp.join("ingest.db");
+    let mut state = McpServerState::default();
+
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 77,
+        "method": "tools/call",
+        "params": {
+            "name": "redforge_ingest_reviews",
+            "arguments": {
+                "target_name": "audit_kernel",
+                "db_path": db.to_string_lossy(),
+                "anonymize": true,
+                "reviews_json": serde_json::to_string(&json!([
+                    {"path": "src/a.rs", "body": "DoS: unbounded Vec allocation from sparse max_id in https://github.com/org/private/blob/main/src/a.rs"},
+                    {"path": "src/b.rs", "body": "Secret leak: child process inherits REDFORGE_API_KEY env var"},
+                    {"path": "src/c.blood", "body": "Integer overflow truncation and silent error swallowing"}
+                ])).unwrap()
+            }
+        }
+    });
+    let resp = handle_jsonrpc_line(&req.to_string(), &db, &mut state).expect("resp");
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        text.contains("\"matched_comments\": 3"),
+        "expected 3 matched comments: {text}"
+    );
+    assert!(
+        text.contains("anti_dos_unbounded_alloc") && text.contains("secret_env_leakage"),
+        "expected classified categories: {text}"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);

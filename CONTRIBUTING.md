@@ -18,7 +18,7 @@ Thanks for helping make **CrustyRedForge** faster, safer, and easier to use for 
 
 - **New generic benchmark kernels** under `examples/kernels/` implementing [`contracts/abi_spec.md`](contracts/abi_spec.md).
 - **Hardware profiler adapters** (macOS `dtrace`/Instruments, Windows ETW, GPU counters).
-- **Blood `v0.0.22` & Forge integrations** and `AGENTS.md` syntax improvements.
+- **Blood `v0.0.23` & Forge integrations** and `AGENTS.md` syntax improvements.
 - **Translations** under `docs/readme/` (`README_es.md`, `README_pt-BR.md`, `README_zh.md`, `README_ja.md`, etc.).
 
 ## License

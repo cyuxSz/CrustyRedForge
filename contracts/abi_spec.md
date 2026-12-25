@@ -1,4 +1,4 @@
-# CrustyRedForge Mandatory Kernel ABI Specification (v1.4.0)
+# CrustyRedForge Mandatory Kernel ABI Specification (v1.5.0)
 
 Every optimizable kernel (Rust, Blood, Zig, C, C++, or Rattle) implements a minimal framed stream over `stdin`/`stdout`:
 

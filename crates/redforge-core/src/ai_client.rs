@@ -294,6 +294,7 @@ pub fn generate_candidates_tracked(
         String::new()
     };
 
+    let gate15_rules = crate::review_ingest::builtin_gate15_prompt_rules();
     let system_prompt = include_str!("../../../AGENTS.md");
     let user_prompt = format!(
         "Generation: {generation}\n\
@@ -303,11 +304,8 @@ Language adapter contracts:\n{active_langs_rules}\n\n\
 Hardware & Telemetry Digest:\n{telemetry_summary}\n\n\
 Verified rules from SQLite memory (target-prioritized):\n{rules_text}\n\n\
 Known dead ends for this target (DO NOT REPEAT):\n{dead_text}\n\n\
-Engineering & Security Quality Gate (Gate 1.5):\n\
-- Zero compiler warnings (every warning deducts -2 pts); keep Peak RSS well below 2.5x baseline (anti-DoS guard).\n\
-- NEVER allocate memory proportional to untrusted IDs/values (`O(max_id)` DoS); keep allocations `O(N)`.\n\
-- NEVER silently omit valid inputs/filenames or swallow errors; preserve full Unicode, bounds, and overflow semantics.\n\
-- Consider branchless digital-logic primitives (256-bit `[u64; 4]` bitmask decoders, MUX mask-select, SWAR 8-byte byte-gates + `trailing_zeros()` priority encoders) to cut branch misses.{stagnation_note}\n\n\
+{gate15_rules}\
+- Consider branchless digital-logic primitives (256-bit `[u64; 4]` bitmask decoders, MUX mask-select, SWAR 8/32-byte byte-gates + `trailing_zeros()` priority encoders) to cut branch misses.{stagnation_note}\n\n\
 Produce 2 to 4 distinct candidate rewrites (`P1`, `P2`, `P3`, optionally `P4`) in STRICT JSON matching contracts/target_contract.schema.json across [{active_langs_csv}].\n\
 Current champion source code (Beam #1):\n```\n{current_best_code}\n```{secondary_section}",
         lang = current_best_lang.as_str()

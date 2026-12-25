@@ -289,7 +289,7 @@ pub(crate) fn collect_hardware_profile_with_file(
     if language == Language::Blood
         && let Some(wd) = work_dir
     {
-        prof.blood_profile_summary = collect_blood_profile_summary(wd, tmp_in, timeout_ms);
+        prof.blood_profile_summary = collect_blood_profile_summary(wd, binary, tmp_in, timeout_ms);
     }
 
     prof
@@ -303,6 +303,7 @@ fn collect_linux_gnu_time(
 ) {
     let mut cmd = Command::new("/usr/bin/time");
     cmd.arg("-v").arg(binary);
+    crate::oracle::apply_isolated_candidate_env(&mut cmd, false);
     if let Some(out) = run_with_timeout(cmd, Some(tmp_in), false, timeout_ms) {
         for line in out.stderr.lines() {
             if line.contains("Maximum resident set size") {
@@ -322,7 +323,14 @@ fn collect_linux_perf(
     tmp_in: &TempInputFile,
     timeout_ms: u64,
 ) {
-    let mut cmd = Command::new("perf");
+    let perf_bin = std::env::var_os("PATH")
+        .and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|d| d.join("perf"))
+                .find(|p| p.is_file())
+        })
+        .unwrap_or_else(|| PathBuf::from("perf"));
+    let mut cmd = Command::new(perf_bin);
     cmd.args([
         "stat",
         "-x,",
@@ -331,6 +339,7 @@ fn collect_linux_perf(
         "--",
     ])
     .arg(binary);
+    crate::oracle::apply_isolated_candidate_env(&mut cmd, false);
 
     if let Some(out) = run_with_timeout(cmd, Some(tmp_in), false, timeout_ms)
         && out.success
@@ -353,17 +362,48 @@ fn collect_linux_perf(
     }
 }
 
-/// Runs `blood profile` in the candidate package dir and extracts top hot functions / alloc counters.
+fn read_blood_package_entry(work_dir: &Path) -> Option<String> {
+    let manifest = fs::read_to_string(work_dir.join("package.blood")).ok()?;
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("entry:") {
+            let val = rest.trim().trim_matches('"').trim_end_matches(',').trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Runs `blood profile <ENTRY>` in the candidate package dir (falling back to `--bin`)
+/// with scoped `BLOOD_CACHE_DIR` and stripped secrets, extracting static traps, runtime allocs,
+/// and live heap stats. Surfaces explicit diagnostics on error instead of silently hiding failures.
 fn collect_blood_profile_summary(
     work_dir: &Path,
+    binary: &Path,
     tmp_in: &TempInputFile,
     timeout_ms: u64,
 ) -> Option<String> {
+    let blood_cache_dir = crate::compiler::resolve_blood_cache_dir(work_dir);
     let mut cmd = Command::new("blood");
-    cmd.current_dir(work_dir).args([
-        "profile",
-        "--release",
+    cmd.current_dir(work_dir)
+        .env("NO_COLOR", "1")
+        .env("BLOOD_CACHE_MAX_GB", "2");
+    if let Ok(cache_dir) = blood_cache_dir {
+        cmd.env("BLOOD_CACHE_DIR", cache_dir);
+    }
+    crate::compiler::strip_secret_env_vars(&mut cmd);
+
+    cmd.arg("--no-color").arg("profile");
+    if let Some(entry) = read_blood_package_entry(work_dir) {
+        cmd.arg(entry).arg("--release");
+    } else {
+        cmd.arg("--bin").arg(binary);
+    }
+    cmd.args([
         "--alloc",
+        "--heap-live",
         "--no-checksum",
         "--runs",
         "1",
@@ -371,28 +411,45 @@ fn collect_blood_profile_summary(
         "0",
     ]);
 
-    let out = run_with_timeout(cmd, Some(tmp_in), true, timeout_ms)?;
-    if !out.success {
-        return None;
-    }
+    let out = match run_with_timeout(cmd, Some(tmp_in), true, timeout_ms) {
+        Some(o) => o,
+        None => return Some("blood profile error: timed out or failed to spawn".into()),
+    };
 
     let combined = format!("{}\n{}", out.stdout, out.stderr);
+    if !out.success {
+        let first_err = combined
+            .lines()
+            .map(str::trim)
+            .find(|l| {
+                !l.is_empty()
+                    && !l.contains("for the workspace store; default stores live in the user cache")
+            })
+            .unwrap_or("non-zero exit status");
+        return Some(format!("blood profile error: {first_err}"));
+    }
+
     let summary_lines: Vec<String> = combined
         .lines()
         .map(str::trim)
         .filter(|l| {
             !l.is_empty()
-                && (l.contains('%')
-                    || l.to_lowercase().contains("alloc")
-                    || l.to_lowercase().contains("hot")
-                    || l.to_lowercase().contains("cycles"))
+                && !l.contains("for the workspace store; default stores live in the user cache")
+                && (l.starts_with("run (med")
+                    || l.starts_with("ALLOC:")
+                    || l.starts_with("HEAP LIVE")
+                    || l.contains("LoopTrap")
+                    || l.contains("traps=")
+                    || l.contains("spills=")
+                    || l.contains("buf-copies")
+                    || l.contains('%'))
         })
-        .take(5)
+        .take(6)
         .map(|s| s.to_string())
         .collect();
 
     if summary_lines.is_empty() {
-        None
+        Some("blood profile completed (no summary counters reported)".into())
     } else {
         Some(summary_lines.join(" | "))
     }

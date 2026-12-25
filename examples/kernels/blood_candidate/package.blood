@@ -3,4 +3,6 @@ Package {
     version: "0.1.0"
     src: "src"
     entry: "blood_candidate.main"
+    caps: [.Stdio]
+    test_caps: []
 }

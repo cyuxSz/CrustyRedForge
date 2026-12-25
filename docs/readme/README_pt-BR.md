@@ -13,7 +13,7 @@ e compare latência, Peak RSS, tamanho binário e custo de tokens de IA entre li
 
 <br />
 
-<img src="../assets/banner.png" alt="CrustyRedForge v1.4.0 Banner" width="960" />
+<img src="../assets/banner.png" alt="CrustyRedForge v1.5.0 Banner" width="960" />
 
 </div>
 
@@ -22,13 +22,13 @@ e compare latência, Peak RSS, tamanho binário e custo de tokens de IA entre li
 ## Como funciona
 
 <div align="center">
-  <img src="../assets/architecture.png" alt="Pipeline multi-linguagem do CrustyRedForge v1.4.0" width="960" />
+  <img src="../assets/architecture.png" alt="Pipeline multi-linguagem do CrustyRedForge v1.5.0" width="960" />
 </div>
 
-- **Oráculo imutável bit-a-bit (Gate 1):** compila o kernel base sob o ABI binário ([`contracts/abi_spec.md`](../../contracts/abi_spec.md)) e trava o SHA-256 com corpus determinístico + adversarial (`--corpus-profile standard|security|stress`). Divergências disparam **delta-debugging** e **auto-reparo**.
-- **`LanguageAdapter` + Segurança em 2 Fases:** **Rust** (`Forge`/`LLVM`, `-F unsafe-code`), **Blood `v0.0.22`**, **Zig `0.14.0`** (`ReleaseSafe → ReleaseFast`), **C17 / C++20** (`ASan+UBSan → -O3`) e **Rattle** (`rattle-proved` em `strict`), com dogfooding interno de **7,16×** em `compiler.rs` (superando C17 `-O3` em Rust seguro).
-- **Arena Multi-Linguagem & Tokenomics (`redforge arena`):** compara linguagens contra o mesmo oráculo SHA-256 medindo Latência, Speedup, Peak RSS, Binário, Garantia de Segurança e `speedup / 1k tokens`.
-- **Servidor MCP (7 ferramentas) e UI nativa:** `redforge mcp` (inclui `redforge_run_arena` e `redforge_clean_workspace`) e `redforge-ui` (`egui`).
+- **Oráculo imutável bit-a-bit (Gate 1) + isolamento `env_clear()`:** compila o kernel base sob o ABI binário ([`contracts/abi_spec.md`](../../contracts/abi_spec.md)) e trava o SHA-256 com `env_clear()` + `bwrap --clearenv` e corpus adversarial (`--corpus-profile standard|security|stress`).
+- **`LanguageAdapter` + Segurança em 2 Fases:** **Rust** (`Forge`/`LLVM`, `-F unsafe-code`), **Blood `v0.0.23`** (`caps: [.Stdio]`, `blood profile --alloc --heap-live`, GC de `v1/ws`), **Zig `0.14.0`** (`ReleaseSafe → ReleaseFast`), **C17 / C++20** (`ASan+UBSan → -O3`) e **Rattle** (`rattle-proved` em `strict`), com dogfooding encadeado de **7,93×** em `review_ingest.rs` e **7,16×** em `compiler.rs` (superando C17 `-O3` em Rust seguro).
+- **Arena Multi-Linguagem & Ingestão de Reviews (`redforge arena` / `ingest-reviews`):** compara linguagens contra o mesmo oráculo SHA-256 e aprende automaticamente de revisões CodeRabbit/PR em SQLite anonimizado.
+- **Servidor MCP (8 ferramentas) e UI nativa:** `redforge mcp` (inclui `redforge_ingest_reviews`, `redforge_run_arena` e `redforge_clean_workspace`) e `redforge-ui` (`egui`).
 
 ## Início rápido
 

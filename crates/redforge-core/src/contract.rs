@@ -187,37 +187,57 @@ pub fn parse_and_validate_single(
     Ok(cand)
 }
 
-const BANNED_TOKENS: [&[u8]; 16] = [
-    b"SystemTime::now",
-    b"Instant::now",
-    b"rand::thread_rng",
+const BANNED_TOKENS: [&[u8]; 36] = [
+    b"SystemTime",
+    b"Instant",
+    b"rand::",
     b"std::fs",
     b"std::net",
     b"std::process",
     b"std::env",
     b"std::os",
-    b"std::thread::sleep",
+    b"std::time",
+    b"std::thread",
+    b"env!",
+    b"option_env!",
+    b"include!",
     b"include_bytes!",
     b"include_str!",
-    b"std.sys.Fs",
-    b"std.sys.Env",
-    b"std.sys.Net",
-    b"std.sys.Process",
-    b"std.sys.Clock",
+    b"asm!",
+    b"global_asm!",
+    b"core::arch::asm",
+    b"std::arch::asm",
+    b"#[link",
+    b"#[no_mangle]",
+    b"#[export_name",
+    b"#[path",
+    b"std.perf",
+    b"std.os",
+    b"std.fs_ops",
+    b"std.time",
+    b"std.rand",
+    b"std.ffi",
+    b"std.Unsafe",
+    b"std.r#test",
+    b"dbg(",
+    b"@export",
+    b"@c_fn",
+    b"@objc",
+    b"@ptr",
 ];
 
-const fn build_first_byte_mask() -> [u16; 256] {
-    let mut table = [0u16; 256];
+const fn build_first_byte_mask() -> [u64; 256] {
+    let mut table = [0u64; 256];
     let mut idx = 0usize;
     while idx < BANNED_TOKENS.len() {
         let first = BANNED_TOKENS[idx][0] as usize;
-        table[first] |= 1u16 << idx;
+        table[first] |= 1u64 << idx;
         idx += 1;
     }
     table
 }
 
-const FIRST_BYTE_MASK: [u16; 256] = build_first_byte_mask();
+const FIRST_BYTE_MASK: [u64; 256] = build_first_byte_mask();
 
 /// 256-bit register decoder (`[u64; 4]` = 32 bytes, fits in 4 GPRs) for ASCII identifier bytes.
 const fn build_ident_mask() -> [u64; 4] {
@@ -241,7 +261,7 @@ fn is_ident_byte(b: u8) -> bool {
 }
 
 /// 8-bit action class decoder collapsing 6 lexer branches into a single table lookup:
-/// `0` = passive byte (skip), `1` = `/`, `2` = `"`, `3` = `'`, `4` = `r`/`b`/`c` (raw string or `rand::`), `5` = keyword/banned start.
+/// `0` = passive byte (skip), `1` = `/`, `2` = `"`, `3` = `'`, `4` = `r`/`b`/`c` (raw string or banned token), `5` = keyword/banned start.
 const fn build_action_decoder() -> [u8; 256] {
     let mut t = [0u8; 256];
     let mut idx = 0usize;
@@ -251,6 +271,7 @@ const fn build_action_decoder() -> [u8; 256] {
     }
     t[b'u' as usize] = 5;
     t[b'e' as usize] = 5;
+    t[b's' as usize] = 5;
     t[b'r' as usize] = 4;
     t[b'b' as usize] = 4;
     t[b'c' as usize] = 4;
@@ -486,14 +507,24 @@ fn scan_source_for_violations(
                             }
                         }
                     }
-                    if b == b'r'
-                        && bytes[i..].starts_with(b"rand::thread_rng")
-                        && bytes.get(i + 16).is_none_or(|&next| !is_ident_byte(next))
-                    {
-                        return Err(
-                            "non-deterministic or ambient I/O token forbidden: rand::thread_rng"
-                                .into(),
-                        );
+                    if matches!(b, b'r' | b'c') {
+                        let mut mask = FIRST_BYTE_MASK[b as usize];
+                        while mask != 0 {
+                            let idx = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            let tok = BANNED_TOKENS[idx];
+                            if bytes[i..].starts_with(tok)
+                                && (tok.ends_with(b"::")
+                                    || bytes
+                                        .get(i + tok.len())
+                                        .is_none_or(|&next| !is_ident_byte(next)))
+                            {
+                                let tok_str = std::str::from_utf8(tok).unwrap_or("banned_token");
+                                return Err(format!(
+                                    "non-deterministic or ambient I/O token forbidden: {tok_str}"
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -508,6 +539,42 @@ fn scan_source_for_violations(
                         && bytes.get(i + 6).is_none_or(|&next| !is_ident_byte(next))
                     {
                         return Err("unsafe code forbidden by strict contract".into());
+                    }
+
+                    // Catch Rust grouped `use std::{io, fs, env};` bypasses
+                    if lang == Language::Rust
+                        && b == b'u'
+                        && bytes[i..].starts_with(b"use")
+                        && bytes
+                            .get(i + 3)
+                            .is_some_and(|&next| matches!(next, b' ' | b'\t' | b'\n' | b'\r'))
+                    {
+                        let end = find_byte_swar(bytes, i + 4, b';');
+                        let stmt = &bytes[i + 4..end.min(n)];
+                        if let Some(bad_mod) = detect_banned_rust_grouped_use(stmt) {
+                            return Err(format!(
+                                "non-deterministic or ambient I/O import forbidden: std::{bad_mod}"
+                            ));
+                        }
+                    }
+
+                    // Strict Blood `std.sys.*` allowlist: ONLY `std.sys.Stdio` and `std.sys.IoError`
+                    if lang == Language::Blood && b == b's' && bytes[i..].starts_with(b"std.sys.") {
+                        let rest = &bytes[i + 8..];
+                        let allowed_stdio = rest.starts_with(b"Stdio")
+                            && rest.get(5).is_none_or(|&next| !is_ident_byte(next));
+                        let allowed_err = rest.starts_with(b"IoError")
+                            && rest.get(7).is_none_or(|&next| !is_ident_byte(next));
+                        if !allowed_stdio && !allowed_err {
+                            let end = rest
+                                .iter()
+                                .position(|&c| !is_ident_byte(c))
+                                .unwrap_or(rest.len());
+                            let svc = std::str::from_utf8(&rest[..end]).unwrap_or("unknown");
+                            return Err(format!(
+                                "Blood capability forbidden (only std.sys.Stdio / std.sys.IoError allowed): std.sys.{svc}"
+                            ));
+                        }
                     }
 
                     if (matches!(lang, Language::Blood | Language::Rattle) || !allow_unsafe_rust)
@@ -525,10 +592,15 @@ fn scan_source_for_violations(
                         let idx = mask.trailing_zeros() as usize;
                         mask &= mask - 1;
                         let tok = BANNED_TOKENS[idx];
+                        let skip_boundary = matches!(tok[0], b'#' | b'@')
+                            || tok.ends_with(b"!")
+                            || tok.ends_with(b"(")
+                            || tok.ends_with(b"::");
                         if bytes[i..].starts_with(tok)
-                            && bytes
-                                .get(i + tok.len())
-                                .is_none_or(|&next| !is_ident_byte(next))
+                            && (skip_boundary
+                                || bytes
+                                    .get(i + tok.len())
+                                    .is_none_or(|&next| !is_ident_byte(next)))
                         {
                             let tok_str = std::str::from_utf8(tok).unwrap_or("banned_token");
                             return Err(format!(
@@ -544,6 +616,31 @@ fn scan_source_for_violations(
     }
 
     Ok(())
+}
+
+fn detect_banned_rust_grouped_use(stmt: &[u8]) -> Option<&'static str> {
+    let s = std::str::from_utf8(stmt).ok()?;
+    if !s.contains("std::") && !s.contains("core::") {
+        return None;
+    }
+    let brace_pos = s.find('{')?;
+    let inside = &s[brace_pos..];
+    for banned in ["fs", "net", "process", "env", "os", "time", "thread"] {
+        let bytes = inside.as_bytes();
+        let blen = banned.len();
+        let mut pos = 0usize;
+        while pos + blen <= bytes.len() {
+            if &bytes[pos..pos + blen] == banned.as_bytes() {
+                let prev_ok = pos == 0 || !is_ident_byte(bytes[pos - 1]);
+                let next_ok = pos + blen >= bytes.len() || !is_ident_byte(bytes[pos + blen]);
+                if prev_ok && next_ok {
+                    return Some(banned);
+                }
+            }
+            pos += 1;
+        }
+    }
+    None
 }
 
 /// Lexer-aware security scanner for Zig, C, and C++ (skips `//`, `/* */`, `"..."`, `'...'`).

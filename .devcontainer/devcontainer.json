@@ -1,5 +1,5 @@
 {
-  "name": "CrustyRedForge v1.4.0 (Rust + Forge + Blood v0.0.22 + Zig 0.14 + Clang/GCC)",
+  "name": "CrustyRedForge v1.5.0 (Rust + Forge + Blood v0.0.23 + Zig 0.14 + Clang/GCC)",
   "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
   "features": {
     "ghcr.io/devcontainers/features/rust:1": {

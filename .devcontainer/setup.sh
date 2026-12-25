@@ -3,12 +3,12 @@ set -euo pipefail
 
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
-    clang gcc g++ lld time linux-tools-common curl ca-certificates xz-utils sqlite3 pkg-config \
+    clang gcc g++ lld time bubblewrap linux-tools-common curl ca-certificates xz-utils sqlite3 pkg-config \
     libxkbcommon-dev libwayland-dev libgl1-mesa-dev
 
-if ! command -v blood >/dev/null 2>&1; then
-    curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.22/tools/install/install.sh
-    sh install.sh --version 0.0.22
+if ! command -v blood >/dev/null 2>&1 || ! blood --version 2>/dev/null | grep -q "0.0.23"; then
+    curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.23/tools/install/install.sh
+    sh install.sh --version 0.0.23
     rm -f install.sh
 fi
 

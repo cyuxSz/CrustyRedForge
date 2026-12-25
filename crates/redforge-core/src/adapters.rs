@@ -180,11 +180,11 @@ impl LanguageAdapter for BloodAdapter {
     }
 
     fn safety_label(&self, _backend: Backend, _strict: bool) -> &'static str {
-        "blood-check+@budget"
+        "blood-caps[.Stdio]+check"
     }
 
     fn prompt_rules(&self) -> &'static str {
-        "Blood: package.blood + `namespace`, `pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError }`, no `as` casts (use `.to_u64()`/`.to_u32()`), `@overflow(wrap)`, `[u8]` views, no ambient std.sys.{Fs,Env,Net,Process,Clock} or extern."
+        "Blood (v0.0.23): package.blood locks `caps: [.Stdio]` + `test_caps: []`; write `namespace`, `pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError }`, `Vec` is in prelude (NO `std.collections`), indices are `u64` (NO `.to_usize()` / NO `as` casts — use `.to_u8()`/`.to_u32()`/`.to_u64()`), `@overflow(wrap)`, `[u8]` views (`v.view_of()`, `v.get_view(i)`), `std.SecureMap` for untrusted keys, NO `std.perf`, `dbg(...)`, `std.os`, `std.ffi`, or `extern`."
     }
 
     fn compile(
@@ -280,6 +280,7 @@ impl LanguageAdapter for ZigAdapter {
                 if strip {
                     cmd.arg("-fstrip");
                 }
+                crate::compiler::strip_secret_env_vars(&mut cmd);
                 let out = cmd.output()?;
                 let diag = format!(
                     "{}\n{}",
@@ -376,7 +377,8 @@ fn compile_c_family(
         // Gate 1 mandatory sanitizer build (catches OOB, UAF, signed overflow, misaligned loads).
         // If `clang`/`clang++` is missing `libclang_rt.asan` on the host, transparently fall back to `gcc`/`g++`.
         let run_asan = |compiler_bin: &str| -> Result<(bool, String), CompileError> {
-            let asan_out = Command::new(compiler_bin)
+            let mut asan_cmd = Command::new(compiler_bin);
+            asan_cmd
                 .current_dir(work_dir)
                 .args([
                     std_flag,
@@ -389,8 +391,9 @@ fn compile_c_family(
                     src_name,
                     "-o",
                 ])
-                .arg(&asan_bin)
-                .output()?;
+                .arg(&asan_bin);
+            crate::compiler::strip_secret_env_vars(&mut asan_cmd);
+            let asan_out = asan_cmd.output()?;
             let diag = format!(
                 "{}\n{}",
                 String::from_utf8_lossy(&asan_out.stdout),
@@ -431,6 +434,7 @@ fn compile_c_family(
     if !cfg!(windows) {
         opt_cmd.arg("-s");
     }
+    crate::compiler::strip_secret_env_vars(&mut opt_cmd);
     let opt_out = opt_cmd.output()?;
     let opt_diag = format!(
         "{}\n{}",
@@ -663,6 +667,7 @@ impl LanguageAdapter for RattleAdapter {
             cmd.arg("--unproved");
         }
         cmd.arg("src/main.rt").arg("-o").arg(&out_bin);
+        crate::compiler::strip_secret_env_vars(&mut cmd);
 
         let out = cmd.output()?;
         let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;

@@ -204,6 +204,22 @@ pub fn handle_jsonrpc_line(
                                 "limit": { "type": "integer", "default": 10 }
                             }
                         }
+                    },
+                    {
+                        "name": "redforge_ingest_reviews",
+                        "description": "Ingest PR / CodeRabbit review comments (from JSON string, file path, or GitHub PR via `gh`) into SQLite dead_ends & verified_rules across 12 security/systems categories (anonymized by default).",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "reviews_json": { "type": "string", "description": "Raw JSON array/object of PR review comments" },
+                                "file_path": { "type": "string", "description": "Path to exported PR review comments JSON file" },
+                                "repo": { "type": "string", "description": "GitHub owner/repo (used with pr_number via gh api)" },
+                                "pr_number": { "type": "integer", "description": "PR number to fetch comments from via gh api" },
+                                "target_name": { "type": "string", "default": "global" },
+                                "anonymize": { "type": "boolean", "default": true },
+                                "db_path": { "type": "string" }
+                            }
+                        }
                     }
                 ]
             }
@@ -506,6 +522,44 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 .unwrap_or(true);
             let rep = clean_workspace(&workdir, keep_shared_cache);
             serde_json::to_value(rep).unwrap_or(json!({}))
+        }
+        "redforge_ingest_reviews" => {
+            let db = resolve_db(args);
+            let target_name = args
+                .get("target_name")
+                .and_then(Value::as_str)
+                .unwrap_or("global");
+            let anonymize = args
+                .get("anonymize")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let res = if let Some(raw_json) = args.get("reviews_json").and_then(Value::as_str) {
+                crate::review_ingest::ingest_reviews_json(raw_json, &db, target_name, anonymize)
+            } else if let Some(file_path) = args.get("file_path").and_then(Value::as_str) {
+                crate::review_ingest::ingest_reviews_file(
+                    Path::new(file_path),
+                    &db,
+                    target_name,
+                    anonymize,
+                )
+            } else if let (Some(repo), Some(pr)) = (
+                args.get("repo").and_then(Value::as_str),
+                args.get("pr_number").and_then(Value::as_u64),
+            ) {
+                crate::review_ingest::ingest_github_pr_reviews(
+                    repo,
+                    pr,
+                    &db,
+                    target_name,
+                    anonymize,
+                )
+            } else {
+                Err("provide `reviews_json`, `file_path`, or (`repo` + `pr_number`)".into())
+            };
+            match res {
+                Ok(rep) => serde_json::to_value(rep).unwrap_or(json!({})),
+                Err(e) => json!({ "error": e }),
+            }
         }
         "redforge_evaluate_candidate" => {
             let Some(base_path) = args.get("baseline_path").and_then(Value::as_str) else {

@@ -11,7 +11,7 @@ use crate::profiler::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -91,52 +91,70 @@ pub struct RunCapture {
     pub elapsed_ms: f64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum LinuxSandbox {
-    BwrapAndPrlimit,
-    PrlimitOnly,
-    BwrapOnly,
+    BwrapAndPrlimit { bwrap: PathBuf, prlimit: PathBuf },
+    PrlimitOnly { prlimit: PathBuf },
+    BwrapOnly { bwrap: PathBuf },
     None,
 }
 
-fn detect_linux_sandbox() -> LinuxSandbox {
+fn resolve_exe_path(name: &str) -> Option<PathBuf> {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    let fallback = PathBuf::from(format!("/usr/bin/{name}"));
+    fallback.is_file().then_some(fallback)
+}
+
+fn detect_linux_sandbox() -> &'static LinuxSandbox {
     static SANDBOX: OnceLock<LinuxSandbox> = OnceLock::new();
-    *SANDBOX.get_or_init(|| {
+    SANDBOX.get_or_init(|| {
         if !cfg!(target_os = "linux") {
             return LinuxSandbox::None;
         }
-        let has_prlimit = Command::new("prlimit")
-            .args(["--cpu=5", "--", "true"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        let has_bwrap = Command::new("bwrap")
-            .args([
-                "--ro-bind",
-                "/",
-                "/",
-                "--dev",
-                "/dev",
-                "--proc",
-                "/proc",
-                "--unshare-net",
-                "--die-with-parent",
-                "--",
-                "true",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let prlimit_path = resolve_exe_path("prlimit").filter(|p| {
+            Command::new(p)
+                .args(["--cpu=5", "--", "/bin/true"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        });
+        let bwrap_path = resolve_exe_path("bwrap").filter(|p| {
+            Command::new(p)
+                .args([
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--dev",
+                    "/dev",
+                    "--proc",
+                    "/proc",
+                    "--unshare-net",
+                    "--clearenv",
+                    "--die-with-parent",
+                    "--",
+                    "/bin/true",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        });
 
-        match (has_bwrap, has_prlimit) {
-            (true, true) => LinuxSandbox::BwrapAndPrlimit,
-            (false, true) => LinuxSandbox::PrlimitOnly,
-            (true, false) => LinuxSandbox::BwrapOnly,
-            (false, false) => LinuxSandbox::None,
+        match (bwrap_path, prlimit_path) {
+            (Some(bwrap), Some(prlimit)) => LinuxSandbox::BwrapAndPrlimit { bwrap, prlimit },
+            (None, Some(prlimit)) => LinuxSandbox::PrlimitOnly { prlimit },
+            (Some(bwrap), None) => LinuxSandbox::BwrapOnly { bwrap },
+            (None, None) => LinuxSandbox::None,
         }
     })
 }
@@ -145,7 +163,8 @@ fn detect_linux_sandbox() -> LinuxSandbox {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RunPolicy {
     /// Disable `RLIMIT_AS` virtual address space cap (required for ASan shadow memory, Zig, Rattle).
-    /// CPU time limit (`--cpu`), network isolation (`--unshare-net`), and Gate 1.5 Peak RSS anti-DoS remain active.
+    /// CPU time limit (`--cpu`), network isolation (`--unshare-net`), env isolation (`env_clear`),
+    /// and Gate 1.5 Peak RSS anti-DoS remain active.
     pub disable_as_limit: bool,
     /// Set strict halt-on-error options for Clang/GCC ASan + UBSan binaries.
     pub asan_mode: bool,
@@ -171,6 +190,26 @@ impl RunPolicy {
     }
 }
 
+/// Applies strict environment isolation so untrusted candidate binaries NEVER inherit host secrets
+/// (`REDFORGE_API_KEY`, `GH_TOKEN`, cloud credentials, `HOME`, etc.).
+pub(crate) fn apply_isolated_candidate_env(cmd: &mut Command, asan_mode: bool) {
+    cmd.env_clear()
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .env("TZ", "UTC");
+    #[cfg(windows)]
+    if let Some(sys_root) = std::env::var_os("SYSTEMROOT") {
+        cmd.env("SYSTEMROOT", sys_root);
+    }
+    if asan_mode {
+        cmd.env(
+            "ASAN_OPTIONS",
+            "detect_leaks=0:halt_on_error=1:abort_on_error=0",
+        )
+        .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1");
+    }
+}
+
 fn build_sandboxed_command_with_policy(
     binary: &Path,
     timeout_ms: u64,
@@ -180,8 +219,8 @@ fn build_sandboxed_command_with_policy(
     // 2 GiB virtual address space cap for standard Rust/Blood binaries; bypassed for ASan/Zig/Rattle.
     let as_bytes: u64 = 2 * 1024 * 1024 * 1024;
     let mut cmd = match detect_linux_sandbox() {
-        LinuxSandbox::BwrapAndPrlimit => {
-            let mut cmd = Command::new("bwrap");
+        LinuxSandbox::BwrapAndPrlimit { bwrap, prlimit } => {
+            let mut cmd = Command::new(bwrap);
             cmd.args([
                 "--ro-bind",
                 "/",
@@ -191,26 +230,45 @@ fn build_sandboxed_command_with_policy(
                 "--proc",
                 "/proc",
                 "--unshare-net",
+                "--clearenv",
+                "--setenv",
+                "LC_ALL",
+                "C",
+                "--setenv",
+                "LANG",
+                "C",
+                "--setenv",
+                "TZ",
+                "UTC",
                 "--die-with-parent",
-                "--",
-                "prlimit",
             ]);
+            if policy.asan_mode {
+                cmd.args([
+                    "--setenv",
+                    "ASAN_OPTIONS",
+                    "detect_leaks=0:halt_on_error=1:abort_on_error=0",
+                    "--setenv",
+                    "UBSAN_OPTIONS",
+                    "halt_on_error=1:print_stacktrace=1",
+                ]);
+            }
+            cmd.arg("--").arg(prlimit);
             if !policy.disable_as_limit {
                 cmd.arg(format!("--as={as_bytes}"));
             }
             cmd.args([&format!("--cpu={cpu_secs}"), "--"]).arg(binary);
             cmd
         }
-        LinuxSandbox::PrlimitOnly => {
-            let mut cmd = Command::new("prlimit");
+        LinuxSandbox::PrlimitOnly { prlimit } => {
+            let mut cmd = Command::new(prlimit);
             if !policy.disable_as_limit {
                 cmd.arg(format!("--as={as_bytes}"));
             }
             cmd.args([&format!("--cpu={cpu_secs}"), "--"]).arg(binary);
             cmd
         }
-        LinuxSandbox::BwrapOnly => {
-            let mut cmd = Command::new("bwrap");
+        LinuxSandbox::BwrapOnly { bwrap } => {
+            let mut cmd = Command::new(bwrap);
             cmd.args([
                 "--ro-bind",
                 "/",
@@ -220,21 +278,34 @@ fn build_sandboxed_command_with_policy(
                 "--proc",
                 "/proc",
                 "--unshare-net",
+                "--clearenv",
+                "--setenv",
+                "LC_ALL",
+                "C",
+                "--setenv",
+                "LANG",
+                "C",
+                "--setenv",
+                "TZ",
+                "UTC",
                 "--die-with-parent",
-                "--",
-            ])
-            .arg(binary);
+            ]);
+            if policy.asan_mode {
+                cmd.args([
+                    "--setenv",
+                    "ASAN_OPTIONS",
+                    "detect_leaks=0:halt_on_error=1:abort_on_error=0",
+                    "--setenv",
+                    "UBSAN_OPTIONS",
+                    "halt_on_error=1:print_stacktrace=1",
+                ]);
+            }
+            cmd.arg("--").arg(binary);
             cmd
         }
         LinuxSandbox::None => Command::new(binary),
     };
-    if policy.asan_mode {
-        cmd.env(
-            "ASAN_OPTIONS",
-            "detect_leaks=0:halt_on_error=1:abort_on_error=0",
-        )
-        .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1");
-    }
+    apply_isolated_candidate_env(&mut cmd, policy.asan_mode);
     cmd
 }
 

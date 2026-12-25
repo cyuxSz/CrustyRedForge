@@ -62,6 +62,8 @@ pub struct ArenaEntry {
     pub completion_tokens: u64,
     pub repair_tokens: u64,
     pub speedup_per_1k_tokens: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blood_profile_summary: Option<String>,
     pub error: Option<String>,
 }
 
@@ -353,6 +355,7 @@ pub fn run_arena(
                 completion_tokens: 0,
                 repair_tokens: 0,
                 speedup_per_1k_tokens: None,
+                blood_profile_summary: None,
                 error: Some(format!(
                     "{} compiler not installed on host",
                     proposal.language.as_str()
@@ -384,6 +387,7 @@ pub fn run_arena(
                 completion_tokens: 0,
                 repair_tokens: 0,
                 speedup_per_1k_tokens: None,
+                blood_profile_summary: None,
                 error: Some(v_err.to_string()),
             });
             continue;
@@ -541,6 +545,10 @@ pub fn run_arena(
                     completion_tokens: d_comp,
                     repair_tokens: d_rep,
                     speedup_per_1k_tokens: speedup_per_1k,
+                    blood_profile_summary: report
+                        .telemetry
+                        .as_ref()
+                        .and_then(|t| t.hw.blood_profile_summary.clone()),
                     error: report.gate1.failure_reason,
                 });
             }
@@ -567,6 +575,7 @@ pub fn run_arena(
                     completion_tokens: d_comp,
                     repair_tokens: d_rep,
                     speedup_per_1k_tokens: None,
+                    blood_profile_summary: None,
                     error: Some(err_str),
                 });
             }

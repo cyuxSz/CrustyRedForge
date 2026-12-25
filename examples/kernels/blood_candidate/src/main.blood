@@ -1,7 +1,7 @@
 namespace blood_candidate
 
-// Zero-copy Blood v0.0.22 reference kernel bit-exact against examples/kernels/rust_baseline/src/main.rs.
-// Implements the REDFORGE framed binary ABI (`[u32_le len][payload]` on stdin/stdout).
+// Zero-copy Blood v0.0.23 reference kernel bit-exact against examples/kernels/rust_baseline/src/main.rs.
+// Implements the REDFORGE framed binary ABI (`[u32_le len][payload]` on stdin/stdout) under `caps: [.Stdio]`.
 
 @overflow(wrap)
 @inline(always)

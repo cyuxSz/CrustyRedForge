@@ -11,3 +11,4 @@ pub mod mcp;
 pub mod memory;
 pub mod oracle;
 pub mod profiler;
+pub mod review_ingest;

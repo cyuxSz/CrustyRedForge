@@ -39,7 +39,8 @@ pub struct ToolchainStatus {
 
 impl ToolchainStatus {
     pub fn detect() -> Self {
-        let blood_version = probe_version("blood", &["--version"]);
+        let blood_version = probe_version("blood", &["--no-color", "--version"])
+            .or_else(|| probe_version("blood", &["--version"]));
         let forge_version = probe_forge();
         let cargo_version = probe_version("cargo", &["--version"]);
         let zig_version = probe_version("zig", &["version"]);
@@ -73,6 +74,33 @@ impl ToolchainStatus {
     }
 }
 
+/// Strips API keys, tokens, credentials, and host secrets from untrusted compiler subprocesses
+/// so even compile-time macros (e.g., `env!`/`option_env!`) can never exfiltrate user secrets.
+pub(crate) fn strip_secret_env_vars(cmd: &mut Command) {
+    for (k, _) in std::env::vars_os() {
+        let upper = k.to_string_lossy().to_ascii_uppercase();
+        let is_sensitive = upper.starts_with("REDFORGE_")
+            || upper.starts_with("OPENAI_")
+            || upper.starts_with("ANTHROPIC_")
+            || upper.starts_with("GEMINI_")
+            || upper.starts_with("GOOGLE_API")
+            || upper.starts_with("AWS_")
+            || upper.starts_with("GH_")
+            || upper.starts_with("GITHUB_")
+            || upper.contains("KEY")
+            || upper.contains("TOKEN")
+            || upper.contains("SECRET")
+            || upper.contains("PASSWORD")
+            || upper.contains("PASSWD")
+            || upper.contains("CREDENTIAL")
+            || upper.contains("AUTH")
+            || upper.contains("COOKIE");
+        if is_sensitive {
+            cmd.env_remove(&k);
+        }
+    }
+}
+
 /// Unified Forge compiler probe shared between `ToolchainStatus::detect()` and `compile_rust()`.
 pub fn probe_forge() -> Option<String> {
     probe_version("forge", &["--forge-version"])
@@ -85,7 +113,11 @@ fn probe_first_line(bin: &str, args: &[&str]) -> Option<String> {
 }
 
 fn probe_version(bin: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(bin).args(args).output().ok()?;
+    let out = Command::new(bin)
+        .env("NO_COLOR", "1")
+        .args(args)
+        .output()
+        .ok()?;
     if out.status.success() {
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if !s.is_empty() {
@@ -331,7 +363,70 @@ pub fn gc_stale_workspace_artifacts(
         }
     }
 
+    // 3. Evict orphaned Blood v0.0.23+ workspace stores inside the scoped Blood cache whose origin dir no longer exists
+    let blood_cache_root = blood_cache_dir_for_workspace(workspace_dir);
+    let blood_ws_cache = blood_cache_root.join("v1").join("ws");
+    let blood_locks = blood_cache_root.join("v1").join("locks");
+    if let Ok(entries) = fs::read_dir(&blood_ws_cache) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let origin_file = path.join("origin");
+            let is_orphan = match fs::read_to_string(&origin_file) {
+                Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+                    Ok(val) => val
+                        .get("physical_path")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|p| !Path::new(p).exists()),
+                    Err(_) => false,
+                },
+                Err(_) => false,
+            };
+            if is_orphan {
+                let sz = dir_size_bytes(&path);
+                if fs::remove_dir_all(&path).is_ok() {
+                    report.removed_dirs += 1;
+                    report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(sz);
+                    if let Some(key) = path.file_name().and_then(|n| n.to_str()) {
+                        let lock_file = blood_locks.join(format!("{key}.lock"));
+                        if lock_file.exists() && fs::remove_file(&lock_file).is_ok() {
+                            report.removed_files += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     report
+}
+
+fn clean_blood_cache_dir(cache_path: &Path, keep_shared_cache: bool, report: &mut CleanReport) {
+    if !cache_path.exists() {
+        return;
+    }
+    if !keep_shared_cache {
+        let sz = dir_size_bytes(cache_path);
+        if fs::remove_dir_all(cache_path).is_ok() {
+            report.removed_dirs += 1;
+            report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(sz);
+        }
+    } else {
+        // Sweep Blood v0.0.23+ ephemeral workspace stores while keeping shared `v1/pkgs` cache
+        let v1 = cache_path.join("v1");
+        for sub_name in ["ws", "locks", "bin-id"] {
+            let sub = v1.join(sub_name);
+            if sub.exists() {
+                let sz = dir_size_bytes(&sub);
+                if fs::remove_dir_all(&sub).is_ok() {
+                    report.removed_dirs += 1;
+                    report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(sz);
+                }
+            }
+        }
+    }
 }
 
 /// Safe standalone cleaner for `redforge clean`: removes temporary build/candidate directories
@@ -339,9 +434,13 @@ pub fn gc_stale_workspace_artifacts(
 pub fn clean_workspace(workspace_dir: &Path, keep_shared_cache: bool) -> CleanReport {
     let mut report = CleanReport::default();
     if !workspace_dir.exists() {
+        // Still clean any external temp Blood cache associated with this workspace path.
+        let external_blood_cache = blood_cache_dir_for_workspace(workspace_dir);
+        clean_blood_cache_dir(&external_blood_cache, keep_shared_cache, &mut report);
         return report;
     }
 
+    let mut cleaned_inline_blood_cache = false;
     if let Ok(entries) = fs::read_dir(workspace_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -366,6 +465,7 @@ pub fn clean_workspace(workspace_dir: &Path, keep_shared_cache: bool) -> CleanRe
                                     continue;
                                 };
                                 if sn.starts_with("rf_g")
+                                    || sn.starts_with("rf_arena_")
                                     || sn.starts_with("mcp_cand_")
                                     || sn.starts_with("eval_")
                                 {
@@ -391,8 +491,14 @@ pub fn clean_workspace(workspace_dir: &Path, keep_shared_cache: bool) -> CleanRe
                 }
                 continue;
             }
+            if name == ".blood_cache" {
+                clean_blood_cache_dir(&path, keep_shared_cache, &mut report);
+                cleaned_inline_blood_cache = true;
+                continue;
+            }
             if path.is_dir()
                 && (name.starts_with("gen_")
+                    || name.starts_with("arena_")
                     || name == "baseline"
                     || name.starts_with("baseline_")
                     || name.starts_with("cand_")
@@ -408,6 +514,12 @@ pub fn clean_workspace(workspace_dir: &Path, keep_shared_cache: bool) -> CleanRe
         }
     }
 
+    // Also sweep the external Blood v0.0.23+ cache when `workspace_dir` lives inside a git checkout.
+    let blood_cache = blood_cache_dir_for_workspace(workspace_dir);
+    if !cleaned_inline_blood_cache || blood_cache != workspace_dir.join(".blood_cache") {
+        clean_blood_cache_dir(&blood_cache, keep_shared_cache, &mut report);
+    }
+
     report
 }
 
@@ -416,6 +528,57 @@ fn resolve_shared_target_dir(work_dir: &Path) -> Result<PathBuf, std::io::Error>
     let target_dir = parent.join(".shared_target");
     fs::create_dir_all(&target_dir)?;
     Ok(fs::canonicalize(&target_dir).unwrap_or(target_dir))
+}
+
+fn path_is_inside_git_checkout(dir: &Path) -> bool {
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(dir))
+            .unwrap_or_else(|_| dir.to_path_buf())
+    };
+    let canonical = fs::canonicalize(&abs).unwrap_or(abs);
+    canonical.ancestors().any(|anc| anc.join(".git").exists())
+}
+
+fn fnv1a_64_str(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x00000100000001b3);
+    }
+    h
+}
+
+/// Computes the isolated Blood v0.0.23+ cache directory for a workspace root.
+/// Blood v0.0.23 rejects `BLOOD_CACHE_DIR` inside any git checkout, so workspaces inside a repo
+/// automatically map to a workspace-hashed directory under `std::env::temp_dir()`.
+pub(crate) fn blood_cache_dir_for_workspace(workspace_dir: &Path) -> PathBuf {
+    let abs = if workspace_dir.is_absolute() {
+        workspace_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(workspace_dir))
+            .unwrap_or_else(|_| workspace_dir.to_path_buf())
+    };
+    let canonical = fs::canonicalize(&abs).unwrap_or(abs);
+    if path_is_inside_git_checkout(&canonical) {
+        let key = fnv1a_64_str(&canonical.to_string_lossy());
+        std::env::temp_dir().join(format!("redforge_blood_cache_{key:016x}"))
+    } else {
+        canonical.join(".blood_cache")
+    }
+}
+
+/// Resolves and creates the workspace-scoped Blood v0.0.23+ cache directory so ephemeral
+/// candidate compilations never leak workspace stores into `$HOME/.cache/blood/v1/ws/` and
+/// never violate Blood v0.0.23's outside-git-checkout requirement.
+pub(crate) fn resolve_blood_cache_dir(work_dir: &Path) -> Result<PathBuf, std::io::Error> {
+    let parent = work_dir.parent().unwrap_or(work_dir);
+    let cache_dir = blood_cache_dir_for_workspace(parent);
+    fs::create_dir_all(&cache_dir)?;
+    Ok(fs::canonicalize(&cache_dir).unwrap_or(cache_dir))
 }
 
 pub(crate) fn compile_rust_internal(
@@ -459,6 +622,7 @@ pub(crate) fn compile_rust_internal(
         .args(&args)
         .env("CARGO_TARGET_DIR", &shared_target_dir)
         .env("FORGE_STORE_INCREMENTAL", "1");
+    strip_secret_env_vars(&mut cmd);
 
     if !allow_unsafe_rust {
         let rustflags = match std::env::var("RUSTFLAGS") {
@@ -555,19 +719,26 @@ pub(crate) fn compile_blood_internal(
         ),
     };
 
+    // Compiler-enforced Blood v0.0.23 capability sandbox: ONLY `.Stdio` allowed (zero Fs/Net/Process/Env/Clock/Random/Db/FFI).
     let package_blood = format!(
-        "Package {{\n    name: \"{safe_pkg}\"\n    version: \"0.1.0\"\n    src: \"src\"\n    entry: \"{namespace}.main\"\n}}\n"
+        "Package {{\n    name: \"{safe_pkg}\"\n    version: \"0.1.0\"\n    src: \"src\"\n    entry: \"{namespace}.main\"\n    caps: [.Stdio]\n    test_caps: []\n}}\n"
     );
     fs::write(work_dir.join("package.blood"), package_blood)?;
     fs::write(work_dir.join("src/main.blood"), final_source)?;
 
+    let blood_cache_dir = resolve_blood_cache_dir(work_dir)?;
     let t0 = Instant::now();
 
-    // Gate 0: Sub-second incremental type, ownership, effect, and @budget check
-    let check_out = Command::new("blood")
+    // Gate 0: Sub-second incremental type, ownership, capability, effect, and @budget check
+    let mut check_cmd = Command::new("blood");
+    check_cmd
         .current_dir(work_dir)
-        .args(["check"])
-        .output()?;
+        .env("BLOOD_CACHE_DIR", &blood_cache_dir)
+        .env("BLOOD_CACHE_MAX_GB", "2")
+        .env("NO_COLOR", "1")
+        .args(["--no-color", "check"]);
+    strip_secret_env_vars(&mut check_cmd);
+    let check_out = check_cmd.output()?;
 
     let check_diag = format!(
         "{}\n{}",
@@ -586,10 +757,22 @@ pub(crate) fn compile_blood_internal(
     let out_name = format!("{safe_pkg}{exe_suffix}");
 
     // Native release build with thin LTO
-    let build_out = Command::new("blood")
+    let mut build_cmd = Command::new("blood");
+    build_cmd
         .current_dir(work_dir)
-        .args(["build", "--release", "--lto=thin", "-o", &out_name])
-        .output()?;
+        .env("BLOOD_CACHE_DIR", &blood_cache_dir)
+        .env("BLOOD_CACHE_MAX_GB", "2")
+        .env("NO_COLOR", "1")
+        .args([
+            "--no-color",
+            "build",
+            "--release",
+            "--lto=thin",
+            "-o",
+            &out_name,
+        ]);
+    strip_secret_env_vars(&mut build_cmd);
+    let build_out = build_cmd.output()?;
 
     let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let build_diag = format!(
@@ -837,7 +1020,9 @@ pub fn count_compiler_warnings(diagnostics: &str) -> u32 {
                 let trimmed = diagnostics[ls..le].trim_start().as_bytes();
                 let is_summary =
                     warn_contains(trimmed, b"generated ") && warn_contains(trimmed, b" warning");
-                if !is_summary {
+                let is_blood_cache_note =
+                    warn_contains(trimmed, b"for the workspace store; default stores live");
+                if !is_summary && !is_blood_cache_note {
                     count += 1;
                 }
                 pos = if nl < n { nl + 1 } else { n };

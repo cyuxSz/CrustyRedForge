@@ -151,6 +151,25 @@ enum Commands {
         #[arg(long)]
         keep_shared_cache: bool,
     },
+    /// Ingest PR / CodeRabbit review comments (JSON file or GitHub PR via `gh`) into SQLite memory across 12 security/systems categories
+    IngestReviews {
+        /// Local JSON file containing PR / CodeRabbit review comments
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// GitHub repository in `owner/repo` format (used with `--pr`)
+        #[arg(long)]
+        repo: Option<String>,
+        /// GitHub Pull Request number to fetch review comments from via `gh api`
+        #[arg(long)]
+        pr: Option<u64>,
+        #[arg(long, default_value = "global")]
+        target: String,
+        #[arg(long, default_value = "redforge_memory.db")]
+        db: PathBuf,
+        /// Preserve raw excerpts instead of stripping URLs and file paths
+        #[arg(long)]
+        no_anonymize: bool,
+    },
     /// Inspect verified optimization rules and dead ends stored in SQLite memory
     Memory {
         #[arg(long, default_value = "redforge_memory.db")]
@@ -659,6 +678,37 @@ fn main() {
                 "report": report,
             });
             println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+        }
+        Commands::IngestReviews {
+            file,
+            repo,
+            pr,
+            target,
+            db,
+            no_anonymize,
+        } => {
+            let anonymize = !no_anonymize;
+            let res = if let Some(path) = file {
+                redforge_core::review_ingest::ingest_reviews_file(&path, &db, &target, anonymize)
+            } else if let (Some(r), Some(num)) = (repo, pr) {
+                redforge_core::review_ingest::ingest_github_pr_reviews(
+                    &r, num, &db, &target, anonymize,
+                )
+            } else {
+                Err(
+                    "provide either `--file <reviews.json>` or `--repo <owner/repo> --pr <N>`"
+                        .into(),
+                )
+            };
+            match res {
+                Ok(rep) => {
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                }
+                Err(e) => {
+                    eprintln!("INGEST REVIEWS ERROR: {e}");
+                    std::process::exit(1);
+                }
+            }
         }
         Commands::Memory { db, limit } => match EvolutionaryMemory::open(&db) {
             Ok(mem) => {

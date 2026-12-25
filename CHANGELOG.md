@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.5.0
+- **Full Blood `v0.0.23` Upgrade & Compiler-Enforced Capability Sandbox (`compiler.rs`, `adapters.rs`, `examples/kernels/blood_candidate/`):**
+  - Every generated Blood candidate `package.blood` now declares `caps: [.Stdio]` and `test_caps: []`, closing filesystem, network, process, environment, clock, random, DB, host, and FFI escapes at compile time (`blood-caps[.Stdio]+check`).
+  - Scopes Blood `v0.0.23`'s workspace store (`BLOOD_CACHE_DIR` + `BLOOD_CACHE_MAX_GB=2`) per workspace (automatically routing outside git checkouts into a workspace-hashed temp directory to satisfy Blood `v0.0.23`'s checkout guard) and adds origin-file (`physical_path`) orphan eviction to `gc_stale_workspace_artifacts` and `clean_workspace`.
+  - Passes `--no-color` / `NO_COLOR=1` across Blood `v0.0.23` invocations and filters non-actionable legacy cache advisories from Gate 1.5 warning counts.
+- **Hardened Gate 0 Security Filter & Full Secret/Env Isolation (`contract.rs`, `oracle.rs`, `profiler.rs`, `compiler.rs`, `adapters.rs`):**
+  - Expanded static scanner (`contract.rs`) to 36 banned tokens with strict Blood `std.sys.*` allowlisting (only `std.sys.Stdio` and `std.sys.IoError`), blocking `std.perf`, `dbg(`, `std.os`, `std.ffi`, `std.Unsafe`, `@export`, `@c_fn`, `@objc`, `@ptr`, plus Rust grouped `use std::{io, env}`, `env!`, `option_env!`, `include!`, `asm!`, `global_asm!`, `#[link`, `#[no_mangle]`, `#[export_name`, and `#[path`.
+  - Enforced `Command::env_clear()` (+ `bwrap --clearenv` with resolved absolute paths) on every candidate run in `oracle.rs` and `profiler.rs`, and `strip_secret_env_vars` on every compiler and `blood profile` invocation so host API keys/tokens can never leak into untrusted candidates or build macros.
+- **Fixed Real `blood profile` Telemetry (`profiler.rs`, `arena.rs`):**
+  - Updated `collect_blood_profile_summary` to pass `<ENTRY>` from `package.blood` (fallback `--bin`) with `--release --alloc --heap-live --no-checksum --runs 1 --warmup 0`, capturing real wall time, `ALLOC:`, `HEAP LIVE`, `LoopTrap`, `spills=`, and `traps=` telemetry, surfacing explicit errors instead of hiding failures as `None`, and exposing `blood_profile_summary` on `ArenaEntry`.
+- **Fixed Invalid Blood Rules in AI Prompts & `AGENTS.md` (`AGENTS.md`, `adapters.rs`, `docs/BLOOD_FORGE_GUIDE.md`):**
+  - Removed the two hallucinated rules (`std.collections.Vec` — `Vec` is in prelude / `std.Vec<T>`; `.to_usize()` — Blood indices/lengths are `u64` with `.to_u8()`/`.to_u32()`/`.to_u64()`/`.to_i64()`), documented `std.SecureMap` and `blood rewrite --pass`, and integrated defensive security & hardware bottleneck discipline into `AGENTS.md`.
+- **Automated PR / CodeRabbit Review Ingestion Engine (`review_ingest.rs`, `redforge ingest-reviews`, `redforge_ingest_reviews`):**
+  - Added a 12-category generalized security & systems review taxonomy (`REVIEW_TAXONOMY`), embedded all 12 Gate 1.5 invariants into AI prompts (`ai_client.rs`), and added CLI (`redforge ingest-reviews`) + MCP (`redforge_ingest_reviews`) ingestion with URL/path anonymization into SQLite `verified_rules` & `dead_ends`.
+- **Dogfood #5 — Chained 3-Generation Self-Optimization of `review_ingest.rs` (7.93× speedup, beats C17 `-O3`):**
+  - Chained `Gen 0 (291.45 ms)` → `Gen 2 ([u16; 256] register, 155.29 ms, 1.88×)` → `Gen 3a (flat Aho-Corasick DFA, 40.50 ms, 7.20×)` → `Gen 3b (compact u16 4×-unrolled branchless ASCII-folding DFA, 36.76 ms, 7.93×)` while rejecting a naive zero-alloc Gen 1 hypothesis (`780.61 ms`, 0.37×) via Gate 2, beating C17 `-O3` (`40.99 ms`, 7.11×) in `#![forbid(unsafe_code)]` Rust with 100% SHA-256 bit-exactness (`a46e52ada353dff0`).
+- **Expanded Regression Suite (`38/38` tests passing):** Added 6 new unit & E2E tests covering Blood `caps: [.Stdio]` enforcement, `env_clear()` + secret-stripping isolation, live `blood profile` + `v1/ws` GC eviction, anonymized CodeRabbit MCP review ingestion, and Aho-Corasick DFA equivalence / false-positive immunity.
+
 ## v1.4.0
 - **Multi-language Differential Benchmark & Token-Economics Arena (`arena.rs`, `redforge arena`, `redforge_run_arena`):** Compare Rust (Forge + LLVM), Blood `v0.0.22`, Zig `0.14.0`, C17, C++20, and Rattle head-to-head against a single immutable SHA-256 baseline oracle, exporting Markdown & JSON reports with latency, speedup, Peak RSS, binary size, safety guarantee, AI tokens (prompt/completion/repair), and `speedup / 1k tokens`.
 - **Tier 2 Rattle Adapter (`adapters.rs`, `contract.rs`):** Added Linux x86_64 `RattleAdapter` supporting `rattle-proved` (compile-time ownership proof) vs `rattle-unproved`, strictly rejecting `rattle-unproved` under `--security-profile strict`.
