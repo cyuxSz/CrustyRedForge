@@ -10,7 +10,7 @@ Explore `P1..Pn` candidate implementations in parallel, enforce **bit-for-bit SH
 and benchmark latency, Peak RSS, binary size, hardware/Blood profiles, and AI token economics across systems languages.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/cyuxSz/CrustyRedForge/evolve.yml?branch=main&style=flat-square&label=CI%20evolve-linux&color=22c55e)](https://github.com/cyuxSz/CrustyRedForge/actions/workflows/evolve.yml)
-[![Release](https://img.shields.io/badge/release-v1.5.0-dc2626?style=flat-square)](https://github.com/cyuxSz/CrustyRedForge/releases/tag/v1.5.0)
+[![Release](https://img.shields.io/badge/release-v1.6.0-dc2626?style=flat-square)](https://github.com/cyuxSz/CrustyRedForge/releases/tag/v1.6.0)
 [![Rust](https://img.shields.io/badge/Rust-forbid(unsafe__code)-111318?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
 [![Blood](https://img.shields.io/badge/Blood-v0.0.23-b91c1c?style=flat-square)](https://github.com/anomalyco/blood/releases/tag/v0.0.23)
 [![Zig](https://img.shields.io/badge/Zig-0.14.0-f7a41d?style=flat-square&logo=zig&logoColor=white)](https://ziglang.org/)
@@ -30,7 +30,7 @@ and benchmark latency, Peak RSS, binary size, hardware/Blood profiles, and AI to
 
 <br />
 
-<img src="docs/assets/banner.png" alt="CrustyRedForge v1.5.0 — Evolutionary Multi-Language Superoptimizer & Arena" width="960" />
+<img src="docs/assets/banner.png" alt="CrustyRedForge v1.6.0 — Evolutionary Multi-Language Superoptimizer, Arena & Gate 2.5 PGO" width="960" />
 
 </div>
 
@@ -181,16 +181,23 @@ cargo run --release -p redforge-cli -- ingest-reviews \
   --target my_kernel \
   --db redforge_memory.db
 
-# 6. Evaluate any single candidate (.rs, .blood, .zig, .c, .cpp, .rtl) bit-exact
+# 6. Gate 2.5: automated compiler flag & 2-stage PGO sweep (re-verifies SHA-256 on every permutation)
+cargo run --release -p redforge-cli -- sweep \
+  --target examples/kernels/rust_baseline/src/main.rs \
+  --name kv_hash_gate25 \
+  --corpus-profile security \
+  --report-md gate25_sweep.md
+
+# 7. Evaluate any single candidate (.rs, .blood, .zig, .c, .cpp, .rtl) bit-exact
 cargo run --release -p redforge-cli -- evaluate \
   --baseline examples/kernels/rust_baseline/src/main.rs \
   --candidate examples/kernels/blood_candidate/src/main.blood \
   --security-profile strict
 
-# 7. Reclaim build artifacts & orphaned Blood v1/ws stores safely
+# 8. Reclaim build artifacts & orphaned Blood v1/ws stores safely
 cargo run --release -p redforge-cli -- clean --workdir .redforge_tmp --keep-shared-cache
 
-# 8. Launch native egui GPU interface
+# 9. Launch native egui GPU interface
 cargo run --release -p redforge-ui
 ```
 
@@ -198,18 +205,18 @@ cargo run --release -p redforge-ui
 
 ## MCP Server & AI Agents
 
-CrustyRedForge exposes a strict **JSON-RPC 2.0 MCP** server over `stdin`/`stdout` with cached `BaselineOracle` evaluation, lexer-aware pre-compile validation, secret-isolated execution, and multi-language schema discovery:
+CrustyRedForge exposes a strict **JSON-RPC 2.0 MCP** server over `stdin`/`stdout` with cached `BaselineOracle` evaluation, lexer-aware pre-compile validation, secret-isolated execution, Gate 2.5 PGO sweeps, and multi-language schema discovery:
 
 ```bash
 cargo run --release -p redforge-cli -- mcp --db redforge_memory.db
 ```
 
-- **MCP Tools (8):** `redforge_doctor`, `redforge_evaluate_candidate`, `redforge_run_evolve`, `redforge_run_arena`, `redforge_record_rule`, `redforge_ingest_reviews`, `redforge_query_memory`, `redforge_clean_workspace`.
-- **Agent Contract:** Read [`AGENTS.md`](AGENTS.md) for the verified multi-language rules (`Rust`, `Blood v0.0.23` with `caps: [.Stdio]`, `Zig 0.14`, `C17/C++20 ASan+UBSan`, `Rattle`, 12-category Gate 1.5 invariants, branchless digital-logic/SWAR patterns, and framed ABI [`contracts/abi_spec.md`](contracts/abi_spec.md)).
+- **MCP Tools (9):** `redforge_doctor`, `redforge_evaluate_candidate`, `redforge_run_evolve`, `redforge_run_arena`, `redforge_gate25_sweep`, `redforge_record_rule`, `redforge_ingest_reviews`, `redforge_query_memory`, `redforge_clean_workspace`.
+- **Agent Contract:** Read [`AGENTS.md`](AGENTS.md) for the verified multi-language rules (`Rust`, `Blood v0.0.23` with `caps: [.Stdio]`, `Zig 0.14`, `C17/C++20 ASan+UBSan`, `Rattle`, 12-category Gate 1.5 invariants, Gate 2.5 PGO sweep, branchless digital-logic/SWAR patterns, and framed ABI [`contracts/abi_spec.md`](contracts/abi_spec.md)).
 
 ### Cloud & Devcontainers
 
-- **GitHub Actions CI:** [`.github/workflows/evolve.yml`](.github/workflows/evolve.yml) installs Rust, Forge `v0.2.3`, Blood `v0.0.23`, Zig `0.14.0`, Clang, GCC, and Bubblewrap, runs all 38 workspace tests, executes the 6-way strict `redforge arena`, runs `evolve` + `clean`, and uploads `arena_report.{md,json}`, `redforge_report.json`, `redforge_memory.db`, and `exported_champion.rs`.
+- **GitHub Actions CI:** [`.github/workflows/evolve.yml`](.github/workflows/evolve.yml) installs Rust (+ `llvm-tools` for real 2-stage PGO), Forge `v0.2.3`, Blood `v0.0.23`, Zig `0.14.0`, Clang, GCC, and Bubblewrap, runs all 39 workspace tests, executes the 6-way strict `redforge arena`, runs Gate 2.5 `redforge sweep`, runs `evolve` + `clean`, and uploads `arena_report.{md,json}`, `gate25_sweep.{md,json}`, `redforge_report.json`, `redforge_memory.db`, and `exported_champion.rs`.
 - **GitHub Codespaces:** [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) provisions Ubuntu 24.04 + Rust + Forge + Blood `v0.0.23` + Zig `0.14.0` + Clang/GCC + Bubblewrap automatically.
 - **Kaggle Linux Runner:** [`cloud/kaggle_runner.ipynb`](cloud/kaggle_runner.ipynb) ready to run `redforge arena` and `redforge evolve` on `cyuxSz/CrustyRedForge`.
 

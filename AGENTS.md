@@ -1,6 +1,6 @@
-# CrustyRedForge v1.5.0 — Mandatory Agent Contract (Multi-Language Systems Superoptimizer)
+# CrustyRedForge v1.6.0 — Mandatory Agent Contract (Multi-Language Systems Superoptimizer)
 
-You are operating inside **CrustyRedForge** (`redforge`), an automated evolutionary superoptimization & differential arena engine built around pluggable `LanguageAdapter` pipelines:
+You are operating inside **CrustyRedForge** (`redforge`), an automated evolutionary superoptimization, differential Arena, and **Gate 2.5 PGO recompilation sweep** engine built around pluggable `LanguageAdapter` pipelines:
 - **Rust + Forge (`v0.2.3`) & LLVM:** `#![forbid(unsafe_code)]` enforced via `RUSTFLAGS="-F unsafe-code"` in `strict`, fast native codegen (`forge build --release`) + LLVM cross-check (`forge build --release --llvm`), shared `~/.forge/store` (BLAKE3 CoW cache).
 - **Blood (`v0.0.23`):** architectural exploration without lifetime ceremony, compile-time ownership, zero `unsafe`, compiler-enforced capability sandbox (`caps: [.Stdio]`, `test_caps: []` in `package.blood`), typed effects (`needs`/`provide`), `@budget`, `blood check` (~0.2 s), `blood profile <ENTRY> --release --alloc --heap-live --no-checksum`, `blood rewrite --pass`, and workspace-scoped `BLOOD_CACHE_DIR` with automatic orphan `v1/ws` eviction.
 - **Zig (`0.14.0`):** two-stage strict safety — Gate 1 executes `-OReleaseSafe` (bounds/overflow traps enabled) while Gate 2 benchmarks `-OReleaseFast -fstrip` (both bit-exact SHA-256 verified).

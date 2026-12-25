@@ -220,6 +220,23 @@ pub fn handle_jsonrpc_line(
                                 "db_path": { "type": "string" }
                             }
                         }
+                    },
+                    {
+                        "name": "redforge_gate25_sweep",
+                        "description": "Gate 2.5: Run automated Rust compiler flag & 2-stage PGO recompilation sweep (default_release, target_cpu_native, lto_fat_native, pgo_native) with strict bit-exact SHA-256 re-verification.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "source_path": { "type": "string", "description": "Path to Rust champion source file" },
+                                "target_name": { "type": "string", "default": "gate25_target" },
+                                "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
+                                "corpus_profile": { "type": "string", "enum": ["standard", "security", "stress"], "default": "security" },
+                                "bench_runs": { "type": "integer", "default": 5 },
+                                "bench_scale": { "type": "integer", "default": 1 },
+                                "enable_pgo": { "type": "boolean", "default": true }
+                            },
+                            "required": ["source_path"]
+                        }
                     }
                 ]
             }
@@ -558,6 +575,71 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
             };
             match res {
                 Ok(rep) => serde_json::to_value(rep).unwrap_or(json!({})),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+        "redforge_gate25_sweep" => {
+            let Some(src_path) = args.get("source_path").and_then(Value::as_str) else {
+                return json!({ "error": "missing source_path" });
+            };
+            let target_name = args
+                .get("target_name")
+                .and_then(Value::as_str)
+                .unwrap_or("gate25_target")
+                .to_string();
+            let sec_profile = match args
+                .get("security_profile")
+                .and_then(Value::as_str)
+                .unwrap_or("strict")
+            {
+                "relaxed" => crate::loop_engine::SecurityProfile::Relaxed,
+                _ => crate::loop_engine::SecurityProfile::Strict,
+            };
+            let corpus_profile = match args
+                .get("corpus_profile")
+                .and_then(Value::as_str)
+                .unwrap_or("security")
+            {
+                "security" => CorpusProfile::Security,
+                "stress" => CorpusProfile::Stress,
+                _ => CorpusProfile::Standard,
+            };
+            let bench_runs = args.get("bench_runs").and_then(Value::as_u64).unwrap_or(5) as usize;
+            let bench_scale = args
+                .get("bench_scale")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .max(1) as usize;
+            let enable_pgo = args
+                .get("enable_pgo")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let seq = MCP_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
+            let cfg = crate::gate25::Gate25Config {
+                target_name,
+                source_path: PathBuf::from(src_path),
+                workspace_dir: PathBuf::from(format!(
+                    ".redforge_mcp_tmp/g25_{}_{}",
+                    std::process::id(),
+                    seq
+                )),
+                security_profile: sec_profile,
+                corpus: CorpusConfig {
+                    profile: corpus_profile,
+                    ..Default::default()
+                },
+                warmup_runs: 1,
+                bench_runs: bench_runs.max(1),
+                bench_scale,
+                timeout_ms: 15_000,
+                weights: ScoreWeights::default(),
+                enable_pgo,
+            };
+            match crate::gate25::run_gate25_sweep(&cfg) {
+                Ok(report) => {
+                    let markdown = report.to_markdown();
+                    json!({ "report": report, "markdown": markdown })
+                }
                 Err(e) => json!({ "error": e }),
             }
         }

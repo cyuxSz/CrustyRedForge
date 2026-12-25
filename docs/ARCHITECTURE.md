@@ -1,4 +1,4 @@
-# CrustyRedForge v1.5.0 Architecture
+# CrustyRedForge v1.6.0 Architecture
 
 ```text
                 ┌──────────────────────────────────────────────────────┐
@@ -43,6 +43,6 @@
 ```
 
 ## Key Crates
-- `crates/redforge-core`: Zero-unsafe library (`adapters`, `arena`, `contract`, `corpus`, `compiler`, `profiler`, `oracle`, `memory`, `review_ingest`, `ai_client`, `loop_engine`, `mcp`) + 38 unit & E2E integration tests.
-- `crates/redforge-cli`: Headless binary (`doctor`, `evolve`, `arena`, `evaluate`, `ingest-reviews`, `clean`, `memory`, `mcp`) with `--explore` multi-language selection, rolling build & Blood `v1/ws` GC, tokenomics reporting, and cooperative `Ctrl+C` partial-champion export.
+- `crates/redforge-core`: Zero-unsafe library (`adapters`, `arena`, `contract`, `corpus`, `compiler`, `gate25`, `profiler`, `oracle`, `memory`, `review_ingest`, `ai_client`, `loop_engine`, `mcp`) + 39 unit & E2E integration tests.
+- `crates/redforge-cli`: Headless binary (`doctor`, `evolve`, `arena`, `sweep`, `evaluate`, `ingest-reviews`, `clean`, `memory`, `mcp`) with Gate 2.5 PGO sweeps, `--explore` multi-language selection, rolling build & Blood `v1/ws` GC, tokenomics reporting, and cooperative `Ctrl+C` partial-champion export.
 - `crates/redforge-ui`: Native GPU window (`egui`/`eframe`, Bayer-dithered liquid-blood theme) with 6-toolchain badges (`CARGO`, `FORGE`, `BLOOD`, `ZIG`, `C/C++`, `RATTLE`), `CORPUS`, `OUT`, `SEC`, `CLEAN`, cooperative `STOP`, Gate 1.5 alerts, and per-run token stats.

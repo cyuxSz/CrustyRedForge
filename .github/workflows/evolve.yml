@@ -1,4 +1,4 @@
-name: CrustyRedForge v1.5.0 Cloud Evolution & Multi-Language Arena CI
+name: CrustyRedForge v1.6.0 Cloud Evolution, Arena & Gate 2.5 PGO CI
 
 on:
   push:
@@ -37,11 +37,13 @@ jobs:
             ~/.cache/blood
             ~/.local/zig-linux-x86_64-0.14.0
             ~/.cargo/registry
-          key: redforge-v150-${{ runner.os }}-${{ hashFiles('Cargo.toml') }}
-          restore-keys: redforge-v150-${{ runner.os }}-
+          key: redforge-v160-${{ runner.os }}-${{ hashFiles('Cargo.toml') }}
+          restore-keys: redforge-v160-${{ runner.os }}-
 
-      - name: Install Rust toolchain
+      - name: Install Rust toolchain (with llvm-tools for Gate 2.5 PGO)
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools
 
       - name: Install Blood v0.0.23
         run: |
@@ -70,7 +72,7 @@ jobs:
           ln -sf "$HOME/.local/zig-linux-x86_64-0.14.0/zig" "$HOME/.local/bin/zig"
           echo "$HOME/.local/bin" >> $GITHUB_PATH
 
-      - name: Run Unit + Multi-Language & Security E2E Integration Tests (38 tests)
+      - name: Run Unit + Multi-Language, Security & Gate 2.5 E2E Tests (39 tests)
         run: cargo test --workspace
 
       - name: Build redforge-cli
@@ -104,6 +106,18 @@ jobs:
             --report-json arena_report.json \
             --report-md arena_report.md
 
+      - name: Run Gate 2.5 Automated Flag & 2-Stage PGO Recompilation Sweep
+        run: |
+          ./target/release/redforge sweep \
+            --target examples/kernels/rust_baseline/src/main.rs \
+            --name kv_hash_gate25 \
+            --security-profile strict \
+            --corpus-profile security \
+            --bench-runs 5 \
+            --bench-scale 6 \
+            --report-json gate25_sweep.json \
+            --report-md gate25_sweep.md
+
       - name: Run Evolutionary Verification & Benchmark Loop
         env:
           REDFORGE_PROVIDER: ${{ secrets.REDFORGE_PROVIDER }}
@@ -133,15 +147,18 @@ jobs:
         run: |
           ./target/release/redforge clean --workdir .redforge_tmp --keep-shared-cache
           ./target/release/redforge clean --workdir .redforge_arena_tmp --keep-shared-cache
+          ./target/release/redforge clean --workdir .redforge_sweep_tmp --keep-shared-cache
           ./target/release/redforge memory --db redforge_memory.db
 
-      - name: Upload Arena Report, Evolution Report, Champion & SQLite Knowledge Base
+      - name: Upload Arena, Gate 2.5 PGO Sweep, Evolution Report, Champion & SQLite DB
         uses: actions/upload-artifact@v4
         with:
-          name: redforge-v150-artifacts
+          name: redforge-v160-artifacts
           path: |
             arena_report.md
             arena_report.json
+            gate25_sweep.md
+            gate25_sweep.json
             redforge_report.json
             redforge_memory.db
             exported_champion.rs

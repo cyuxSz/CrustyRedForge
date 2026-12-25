@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.0
+- **Gate 2.5 — Automated Compiler Flag & 2-Stage PGO Recompilation Sweep (`gate25.rs`, `redforge sweep`, MCP tool #9 `redforge_gate25_sweep`):**
+  - Evaluates safe recompilation permutations on any winning Rust champion without raw `asm!`: `default_release`, `target_cpu_native` (`-C target-cpu=native`), `lto_fat_native` (`lto="fat"`, `panic="abort"`, `-C target-cpu=native`), and 2-stage corpus-trained `pgo_native` (`-C profile-generate` → `llvm-profdata merge` → `-C profile-use` with `env_clear()` training), re-verifying **100% Bit-Exact SHA-256** after every permutation.
+  - Auto-detects `llvm-profdata` in `PATH`, versioned LLVM installs, and `rustc --print sysroot` (`rustup component add llvm-tools`), skipping `pgo_native` cleanly when absent.
+  - Live verified on `kv_hash_baseline` (`496 frames × 12`, `SHA-256: 8947bd4462660cb5`): `lto_fat_native` achieved **1.31×** (`80.717 ms → 61.470 ms`, `-8.0%` Peak RSS, `-9.6%` binary size) and `pgo_native` achieved **1.17×** (`69.004 ms`), all 4/4 bit-exact with zero code modifications.
+- **GitHub Actions CI with real PGO (`.github/workflows/evolve.yml`):** Provisions `components: llvm-tools` in `dtolnay/rust-toolchain@stable`, runs live `redforge sweep`, cleans `.redforge_sweep_tmp`, and uploads `gate25_sweep.{md,json}` artifacts alongside `arena_report.{md,json}` and `redforge_memory.db` (`39/39` workspace tests).
+
 ## v1.5.0
 - **Full Blood `v0.0.23` Upgrade & Compiler-Enforced Capability Sandbox (`compiler.rs`, `adapters.rs`, `examples/kernels/blood_candidate/`):**
   - Every generated Blood candidate `package.blood` now declares `caps: [.Stdio]` and `test_caps: []`, closing filesystem, network, process, environment, clock, random, DB, host, and FFI escapes at compile time (`blood-caps[.Stdio]+check`).
