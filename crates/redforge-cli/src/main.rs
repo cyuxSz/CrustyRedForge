@@ -39,7 +39,7 @@ enum Commands {
         name: String,
         #[arg(long)]
         lang: Option<String>,
-        #[arg(long, default_value = ".redforge_tmp")]
+        #[arg(long, alias = "workspace", default_value = ".redforge_tmp")]
         workdir: PathBuf,
         #[arg(long, default_value = "redforge_memory.db")]
         db: PathBuf,
@@ -89,7 +89,7 @@ enum Commands {
         candidate: PathBuf,
         #[arg(long, default_value = "forge")]
         backend: String,
-        #[arg(long, default_value = ".redforge_eval_tmp")]
+        #[arg(long, alias = "workspace", default_value = ".redforge_eval_tmp")]
         workdir: PathBuf,
         #[arg(long, default_value_t = 7)]
         bench_runs: usize,
@@ -100,7 +100,7 @@ enum Commands {
     },
     /// Safely clean temporary build directories & stale .shared_target artifacts without touching user source files or SQLite memory
     Clean {
-        #[arg(long, default_value = ".redforge_tmp")]
+        #[arg(long, alias = "workspace", default_value = ".redforge_tmp")]
         workdir: PathBuf,
         /// Keep compiled dependency cache inside .shared_target (only sweep ephemeral candidate binaries)
         #[arg(long)]

@@ -76,7 +76,7 @@ cargo run --release -p redforge-cli -- evolve \
   --output-lang rust
 
 # Limpiador interno de compilaciones (conserva fuentes originales y SQLite)
-cargo run --release -p redforge-cli -- clean --workspace .redforge_tmp --keep-shared-cache
+cargo run --release -p redforge-cli -- clean --workdir .redforge_tmp --keep-shared-cache
 
 # Servidor MCP (JSON-RPC 2.0) para agentes IA
 cargo run --release -p redforge-cli -- mcp --db redforge_memory.db

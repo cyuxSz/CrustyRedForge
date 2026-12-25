@@ -38,7 +38,7 @@ cargo run --release -p redforge-cli -- doctor
 cargo run --release -p redforge-cli -- evolve \
   --target examples/kernels/rust_baseline/src/main.rs \
   --name kv_hash_kernel --persistent --corpus-profile security --keep-gens 2 --security-profile strict --output-lang auto --dry-run
-cargo run --release -p redforge-cli -- clean --workspace .redforge_tmp --keep-shared-cache
+cargo run --release -p redforge-cli -- clean --workdir .redforge_tmp --keep-shared-cache
 cargo run --release -p redforge-ui
 ```
 

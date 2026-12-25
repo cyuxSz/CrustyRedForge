@@ -141,7 +141,7 @@ cargo run --release -p redforge-cli -- evolve \
   --output-lang rust          # auto | rust | blood
 
 # 6. Reclaim build artifacts safely (never touches original sources or SQLite DB)
-cargo run --release -p redforge-cli -- clean --workspace .redforge_tmp --keep-shared-cache
+cargo run --release -p redforge-cli -- clean --workdir .redforge_tmp --keep-shared-cache
 
 # 7. Launch native egui GPU interface
 cargo run --release -p redforge-ui

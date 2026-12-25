@@ -102,7 +102,7 @@ jobs:
 
       - name: Verify Internal Build Cleaner & SQLite Memory
         run: |
-          ./target/release/redforge clean --workspace .redforge_tmp --keep-shared-cache
+          ./target/release/redforge clean --workdir .redforge_tmp --keep-shared-cache
           ./target/release/redforge memory --db redforge_memory.db
 
       - name: Upload Report, Champion & SQLite Knowledge Base
