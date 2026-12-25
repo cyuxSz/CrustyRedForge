@@ -708,7 +708,10 @@ pub fn compute_score_delta(base: &Telemetry, cand: &Telemetry, w: &ScoreWeights)
     }
 
     if base.binary_bytes > 0 {
-        let d_bin = pct_improve(base.binary_bytes as f64, cand.binary_bytes as f64);
+        // Clamp binary-size regression at -0.5 so cross-language ports (e.g. 110 KB Blood -> 350 KB Rust std)
+        // do not let fixed runtime size dwarf real latency or Peak RSS improvements.
+        let d_bin =
+            pct_improve(base.binary_bytes as f64, cand.binary_bytes as f64).clamp(-0.5, 0.99);
         available_weight += w.binary_size;
         weighted_sum += w.binary_size * d_bin;
     }

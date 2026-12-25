@@ -152,9 +152,10 @@ Hardware & Telemetry Digest:\n{telemetry_summary}\n\n\
 Verified rules from SQLite memory:\n{rules_text}\n\n\
 Known dead ends (DO NOT REPEAT):\n{dead_text}\n\n\
 Blood v0.0.22 compiler available on host: {blood_available}\n\n\
-Produce 2 to 3 distinct candidate rewrites (`P1`, `P2`, optionally `P3`) in STRICT JSON matching contracts/target_contract.schema.json.\n\
-- If generation == 1 and Blood is available: make P1 a clean zero-copy Blood architectural rewrite (no lifetimes, flat slices) and P2 a Rust Forge zero-alloc rewrite.\n\
-- If generation >= 2: combine/evolve insights from the active beam parents and port the winning clean architecture back into Rust (compare `forge` native backend vs `llvm` backend) with reusable scratch buffers and zero clones.\n\n\
+Produce 2 to 4 distinct candidate rewrites (`P1`, `P2`, `P3`, optionally `P4`) in STRICT JSON matching contracts/target_contract.schema.json.\n\
+Follow the iterative `Rust ⇄ Blood` ping-pong methodology:\n\
+- Odd generations (Gen 1, 3, ...) when Blood is available: include at least one clean zero-alloc Blood `v0.0.22` architectural exploration (`P1`, flat `[u8]`/`[i32; N]` stack arrays, `@overflow(wrap)`, no lifetimes) alongside fast Rust `forge` native rewrites (`P2`, `P3`) to test bold algorithmic leaps.\n\
+- Even generations (Gen 2, 4, ...): cross-pollinate the top-2 beam parents — port winning Blood layouts into Rust (`forge` native for fast iteration AND `llvm` backend for peak SIMD/LTO codegen) and optionally back-port winning Rust bitset/SoA optimizations back into Blood `v0.0.22`.\n\n\
 Current champion source code (Beam #1):\n```\n{current_best_code}\n```{secondary_section}",
         lang = current_best_lang.as_str()
     );

@@ -35,7 +35,8 @@ You are operating inside **REDFORGE**, an automated evolutionary superoptimizati
    - **Overflow checks stay ON in `--release`:** annotate wrapping hash/math functions with `@overflow(wrap)` instead of relying on unchecked wrap.
    - **`@budget(max_heap_allocs: 0)` disables inlining:** place `@budget` on test wrappers or entry harnesses, NEVER on inner hot leaf functions.
    - **Avoid accidental clones:** `Vec.get(i)` clones elements; borrow with `v[i]` or `v.get_view(i)`.
-   - **Raw binary ABI I/O:** read with `std.sys.Stdio.read_all_bytes(cap)?`, parse with `std.bytes.Reader.new(raw.view_of())` (`u32_le()`, `take(n)`), build output with `std.bytes.Bytes.with_capacity(n)` (`push_u32_le`, `push_u64_le`), write with `std.sys.Stdio.write_out(out.view_of())?`.
+   - **Raw binary ABI I/O:** read with `std.sys.Stdio.read_all_bytes(cap)?`, parse with `std.bytes.Reader.new(raw.view_of())` (`u32_le()`, `take(n)` which returns `Option<[u8]>` — pass slices as `[u8]` and index with `v[i]`), build output with `std.bytes.Bytes.with_capacity(n)` (`push_u32_le`, `push_u64_le`), write with `std.sys.Stdio.write_out(out.view_of())?`.
+   - **Comments:** use `//` for standalone/file comments; `///` doc comments MUST be directly attached to a declaration with no blank line or `blood check` will reject them.
    - **Entry signature:** `pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError }`.
    - **Static linting (optional):** `bandage` (`anveld-dev/bandage`) can analyze Blood workspaces offline (~0.2s) for dead code, unused deps, and cycles.
 
