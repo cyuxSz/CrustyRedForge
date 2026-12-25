@@ -25,6 +25,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Detect Blood v0.0.22, Forge, Cargo, perf, GNU time, and Windows RSS support
     Doctor,
