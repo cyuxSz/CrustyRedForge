@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::ai_client::AiConfig;
-use crate::compiler::{ToolchainStatus, compile_candidate};
+use crate::compiler::{ToolchainStatus, compile_candidate_with_safety};
 use crate::contract::{Backend, CandidateProposal, Language, validate_candidate};
 use crate::corpus::{Corpus, CorpusConfig};
 use crate::loop_engine::{LoopConfig, run_evolution_loop};
@@ -23,7 +23,7 @@ struct CachedOracle {
 
 #[derive(Default)]
 pub struct McpServerState {
-    oracle_cache: HashMap<(String, String), CachedOracle>,
+    oracle_cache: HashMap<(String, String, usize), CachedOracle>,
     toolchain: Option<ToolchainStatus>,
     pub cache_hits: u64,
 }
@@ -86,7 +86,7 @@ pub fn handle_jsonrpc_line(
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": "redforge-mcp", "version": "1.0.2" }
+                "serverInfo": { "name": "redforge-mcp", "version": env!("CARGO_PKG_VERSION") }
             }
         }),
         "tools/list" => json!({
@@ -113,6 +113,8 @@ pub fn handle_jsonrpc_line(
                                 "target_name": { "type": "string", "default": "mcp_kernel" },
                                 "strategy": { "type": "string", "default": "mcp_candidate" },
                                 "hypothesis": { "type": "string", "default": "Agent-proposed optimization via MCP" },
+                                "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
+                                "bench_scale": { "type": "integer", "minimum": 1, "default": 1 },
                                 "db_path": { "type": "string" },
                                 "record_memory": { "type": "boolean", "default": true }
                             }
@@ -129,6 +131,11 @@ pub fn handle_jsonrpc_line(
                                 "target_name": { "type": "string", "default": "mcp_evolve" },
                                 "generations": { "type": "integer", "default": 2 },
                                 "dry_run": { "type": "boolean", "default": true },
+                                "persistent": { "type": "boolean", "default": false },
+                                "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
+                                "output_lang": { "type": "string", "enum": ["auto", "rust", "blood"], "default": "auto" },
+                                "bench_scale": { "type": "integer", "minimum": 1, "default": 1 },
+                                "max_repairs": { "type": "integer", "minimum": 0, "default": 2 },
                                 "candidates_file": { "type": "string" },
                                 "db_path": { "type": "string" }
                             }
@@ -281,6 +288,14 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
             let db = resolve_db(args);
             let seq = MCP_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
 
+            let bench_scale = args
+                .get("bench_scale")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .max(1) as usize;
+            let max_repair_attempts =
+                args.get("max_repairs").and_then(Value::as_u64).unwrap_or(2) as u32;
+
             let cfg = LoopConfig {
                 target_name,
                 baseline_language: Language::from_path(&target),
@@ -293,11 +308,11 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 memory_db: db,
                 generations,
                 beam_width: 2,
-                max_repair_attempts: 2,
+                max_repair_attempts,
                 convergence_min_delta: 1.5,
                 warmup_runs: 1,
                 bench_runs: 5,
-                bench_scale: 1,
+                bench_scale,
                 persistent: args
                     .get("persistent")
                     .and_then(Value::as_bool)
@@ -365,6 +380,15 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 .get("hypothesis")
                 .and_then(Value::as_str)
                 .unwrap_or("Agent-proposed optimization via MCP");
+            let allow_unsafe = matches!(
+                args.get("security_profile").and_then(Value::as_str),
+                Some("relaxed")
+            );
+            let bench_scale = args
+                .get("bench_scale")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .max(1) as usize;
             let record_memory = args
                 .get("record_memory")
                 .and_then(Value::as_bool)
@@ -381,7 +405,7 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 invariants: vec!["bit-exact ABI".into()],
                 source_code: code.to_string(),
             };
-            if let Err(err) = validate_candidate(&proposal, false) {
+            if let Err(err) = validate_candidate(&proposal, allow_unsafe) {
                 return json!({
                     "error": format!("candidate rejected by contract validator: {err}"),
                     "contract_violation": true
@@ -395,7 +419,7 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 Err(e) => return json!({ "error": format!("read baseline failed: {e}") }),
             };
             let base_hash = sha256_hex(base_src.as_bytes());
-            let cache_key = (base_path.to_string(), base_hash.clone());
+            let cache_key = (base_path.to_string(), base_hash.clone(), bench_scale);
             let oracle_cached = if state.oracle_cache.contains_key(&cache_key) {
                 state.cache_hits += 1;
                 true
@@ -406,20 +430,21 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                     Language::Blood => Backend::Blood,
                 };
                 let base_dir = ws.join(format!("baseline_{}", &base_hash[..12]));
-                let base_art = match compile_candidate(
+                let base_art = match compile_candidate_with_safety(
                     &base_dir,
                     "mcp_baseline",
                     base_lang,
                     base_backend,
                     &base_src,
                     tc.forge_available,
+                    allow_unsafe,
                 ) {
                     Ok(a) => a,
                     Err(e) => return json!({ "error": format!("baseline compile failed: {e}") }),
                 };
 
                 let corpus = Corpus::generate(&CorpusConfig::default());
-                let oracle = match BaselineOracle::establish(
+                let oracle = match BaselineOracle::establish_with_scale(
                     &base_art.binary_path,
                     Some(&base_art.work_dir),
                     base_lang,
@@ -428,6 +453,7 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                     1,
                     5,
                     15_000,
+                    bench_scale,
                 ) {
                     Ok(o) => o,
                     Err(e) => return json!({ "error": format!("oracle failed: {e}") }),
@@ -456,13 +482,14 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
             let call_seq = MCP_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
             let cand_dir = ws.join(format!("cand_{}_{}", std::process::id(), call_seq));
             let cand_crate = format!("mcp_cand_{call_seq}");
-            let cand_art = match compile_candidate(
+            let cand_art = match compile_candidate_with_safety(
                 &cand_dir,
                 &cand_crate,
                 lang,
                 backend,
                 code,
                 tc.forge_available,
+                allow_unsafe,
             ) {
                 Ok(a) => a,
                 Err(e) => {

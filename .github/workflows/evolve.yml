@@ -1,4 +1,4 @@
-name: Redforge v1.0.2 Cloud Evolution & Differential CI
+name: CrustyRedForge v1.1.0 Cloud Evolution & Differential CI
 
 on:
   push:
@@ -35,8 +35,8 @@ jobs:
             ~/.forge/store
             ~/.blood
             ~/.cargo/registry
-          key: redforge-v102-${{ runner.os }}-${{ hashFiles('Cargo.toml') }}
-          restore-keys: redforge-v102-${{ runner.os }}-
+          key: redforge-v110-${{ runner.os }}-${{ hashFiles('Cargo.toml') }}
+          restore-keys: redforge-v110-${{ runner.os }}-
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -63,8 +63,10 @@ jobs:
             cargo build --release -p redforge-cli
           fi
 
-      - name: Doctor check
-        run: ./target/release/redforge doctor
+      - name: Version & Doctor check
+        run: |
+          ./target/release/redforge --version
+          ./target/release/redforge doctor
 
       - name: Verify Blood v0.0.22 candidate bit-exact against Rust baseline
         run: |
@@ -102,7 +104,7 @@ jobs:
       - name: Upload Report, Champion & SQLite Knowledge Base
         uses: actions/upload-artifact@v4
         with:
-          name: redforge-v102-artifacts
+          name: redforge-v110-artifacts
           path: |
             redforge_report.json
             redforge_memory.db

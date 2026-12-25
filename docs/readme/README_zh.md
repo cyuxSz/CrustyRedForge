@@ -22,7 +22,7 @@
 ## 工作原理
 
 <div align="center">
-  <img src="../assets/architecture.png" alt="CrustyRedForge v1.0.4 进化式优化流水线" width="960" />
+  <img src="../assets/architecture.png" alt="CrustyRedForge v1.1.0 进化式优化流水线" width="960" />
 </div>
 
 - **不可变逐位验证器（Gate 1）：** 基于二进制帧 ABI（[`contracts/abi_spec.md`](../../contracts/abi_spec.md)）对 492 个边界、属性测试与模糊测试帧锁定 SHA-256。任何单字节偏差都会自动触发 **Delta-Debugging 最小反例缩减** 与定向 **自愈修复**。

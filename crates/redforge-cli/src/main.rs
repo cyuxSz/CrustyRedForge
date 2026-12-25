@@ -2,21 +2,23 @@
 
 use clap::{Parser, Subcommand};
 use redforge_core::ai_client::AiConfig;
-use redforge_core::compiler::{ToolchainStatus, compile_candidate};
+use redforge_core::compiler::{ToolchainStatus, compile_candidate_with_safety};
 use redforge_core::contract::{Backend, Language};
 use redforge_core::corpus::{Corpus, CorpusConfig};
 use redforge_core::loop_engine::{
-    LoopConfig, ProgressEvent, run_evolution_loop_with_progress, save_outcome_json,
+    LoopConfig, ProgressEvent, run_evolution_loop_cancellable, save_outcome_json,
 };
 use redforge_core::mcp::run_mcp_stdio_server;
 use redforge_core::memory::EvolutionaryMemory;
 use redforge_core::oracle::{BaselineOracle, ScoreWeights};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Parser)]
 #[command(
     name = "redforge",
-    version = "1.0.2",
+    version = env!("CARGO_PKG_VERSION"),
     about = "Evolutionary Rust <-> Blood superoptimization harness with bit-exact verification"
 )]
 struct Cli {
@@ -85,6 +87,10 @@ enum Commands {
         workdir: PathBuf,
         #[arg(long, default_value_t = 7)]
         bench_runs: usize,
+        #[arg(long, default_value_t = 1)]
+        bench_scale: usize,
+        #[arg(long, default_value = "strict")]
+        security_profile: String,
     },
     /// Inspect verified optimization rules and dead ends stored in SQLite memory
     Memory {
@@ -170,75 +176,97 @@ fn main() {
                 weights: ScoreWeights::default(),
             };
             let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
-            let res = run_evolution_loop_with_progress(&cfg, &ai_cfg, |ev| match ev {
-                ProgressEvent::BaselineEstablished {
-                    sha256,
-                    median_ms,
-                    binary_bytes,
-                    hw_digest,
-                    ..
-                } => {
-                    println!(
-                        "[ORACLE] sha256={} | base={:.3}ms | bin={}B | hw=[{}]",
-                        &sha256[..12],
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let handler_flag = Arc::clone(&cancel_flag);
+            let _ = ctrlc::set_handler(move || {
+                if handler_flag.swap(true, Ordering::SeqCst) {
+                    eprintln!("\n[REDFORGE] Second Ctrl+C — exiting immediately.");
+                    std::process::exit(130);
+                }
+                eprintln!(
+                    "\n[REDFORGE] Ctrl+C received — finishing current step to export best champion (press Ctrl+C again to force exit)..."
+                );
+            });
+            let res = run_evolution_loop_cancellable(
+                &cfg,
+                &ai_cfg,
+                Arc::clone(&cancel_flag),
+                |ev| match ev {
+                    ProgressEvent::BaselineEstablished {
+                        sha256,
                         median_ms,
                         binary_bytes,
-                        hw_digest
-                    );
-                }
-                ProgressEvent::GenerationStarted {
-                    generation,
-                    total_generations,
-                } => {
-                    println!("=== Generation {generation}/{total_generations} ===");
-                }
-                ProgressEvent::CandidateRepairing {
-                    id,
-                    attempt,
-                    reason,
-                    ..
-                } => {
-                    println!("  [REPAIR #{attempt}] {id} -> {reason}");
-                }
-                ProgressEvent::CandidateEvaluated { candidate: c, .. } => {
-                    let gate = if c.report.gate1.passed {
-                        "BIT-EXACT OK"
-                    } else {
-                        "REJECTED"
-                    };
-                    let ms = c
-                        .report
-                        .telemetry
-                        .as_ref()
-                        .map(|t| t.median_ms)
-                        .unwrap_or(0.0);
-                    let rss = c
-                        .report
-                        .telemetry
-                        .as_ref()
-                        .map(|t| t.hw.peak_rss_kb)
-                        .unwrap_or(0);
-                    println!(
-                        "  {} [{}/{}] {:<32} | {:<12} | repairs={} | score={:+.1} | {:.3}ms | {}KB RSS",
-                        c.proposal.id,
-                        c.proposal.language.as_str(),
-                        c.compiler_used,
-                        c.proposal.strategy,
-                        gate,
-                        c.repair_attempts,
-                        c.report.score_delta,
-                        ms,
-                        rss
-                    );
-                    if let Some(hex) = &c.report.gate1.shrunk_counterexample_hex {
-                        println!("    └─ shrunk counterexample hex: {hex}");
+                        hw_digest,
+                        ..
+                    } => {
+                        println!(
+                            "[ORACLE] sha256={} | base={:.3}ms | bin={}B | hw=[{}]",
+                            &sha256[..12],
+                            median_ms,
+                            binary_bytes,
+                            hw_digest
+                        );
                     }
-                }
-                _ => {}
-            });
+                    ProgressEvent::GenerationStarted {
+                        generation,
+                        total_generations,
+                    } => {
+                        println!("=== Generation {generation}/{total_generations} ===");
+                    }
+                    ProgressEvent::CandidateRepairing {
+                        id,
+                        attempt,
+                        reason,
+                        ..
+                    } => {
+                        println!("  [REPAIR #{attempt}] {id} -> {reason}");
+                    }
+                    ProgressEvent::CandidateEvaluated { candidate: c, .. } => {
+                        let gate = if c.report.gate1.passed {
+                            "BIT-EXACT OK"
+                        } else {
+                            "REJECTED"
+                        };
+                        let ms = c
+                            .report
+                            .telemetry
+                            .as_ref()
+                            .map(|t| t.median_ms)
+                            .unwrap_or(0.0);
+                        let rss = c
+                            .report
+                            .telemetry
+                            .as_ref()
+                            .map(|t| t.hw.peak_rss_kb)
+                            .unwrap_or(0);
+                        println!(
+                            "  {} [{}/{}] {:<32} | {:<12} | repairs={} | score={:+.1} | {:.3}ms | {}KB RSS",
+                            c.proposal.id,
+                            c.proposal.language.as_str(),
+                            c.compiler_used,
+                            c.proposal.strategy,
+                            gate,
+                            c.repair_attempts,
+                            c.report.score_delta,
+                            ms,
+                            rss
+                        );
+                        if let Some(hex) = &c.report.gate1.shrunk_counterexample_hex {
+                            println!("    └─ shrunk counterexample hex: {hex}");
+                        }
+                    }
+                    _ => {}
+                },
+            );
 
             match res {
                 Ok(outcome) => {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        println!(
+                            "[REDFORGE] Stopped cleanly after {} completed generation(s).",
+                            outcome.generations.len()
+                        );
+                    }
                     if let Some(best) = &outcome.best_source_path {
                         println!(
                             "CHAMPION ({}): {:+.1} pts -> {}",
@@ -274,6 +302,8 @@ fn main() {
             backend,
             workdir,
             bench_runs,
+            bench_scale,
+            security_profile,
         } => {
             let tc = ToolchainStatus::detect();
             let base_lang = Language::from_path(&baseline);
@@ -287,6 +317,10 @@ fn main() {
                 Language::Blood => Backend::Blood,
                 Language::Rust => Backend::Forge,
             };
+            let allow_unsafe = matches!(
+                security_profile.to_ascii_lowercase().as_str(),
+                "relaxed" | "unsafe" | "max-perf"
+            );
 
             let base_code = std::fs::read_to_string(&baseline).unwrap_or_else(|e| {
                 eprintln!("failed reading baseline: {e}");
@@ -297,13 +331,14 @@ fn main() {
                 std::process::exit(1);
             });
 
-            let base_art = compile_candidate(
+            let base_art = compile_candidate_with_safety(
                 &workdir.join("baseline"),
                 "eval_baseline",
                 base_lang,
                 base_backend,
                 &base_code,
                 tc.forge_available,
+                allow_unsafe,
             )
             .unwrap_or_else(|e| {
                 eprintln!("baseline compile failed: {e}");
@@ -311,7 +346,7 @@ fn main() {
             });
 
             let corpus = Corpus::generate(&CorpusConfig::default());
-            let oracle = BaselineOracle::establish(
+            let oracle = BaselineOracle::establish_with_scale(
                 &base_art.binary_path,
                 Some(&base_art.work_dir),
                 base_lang,
@@ -320,19 +355,21 @@ fn main() {
                 1,
                 bench_runs,
                 15_000,
+                bench_scale.max(1),
             )
             .unwrap_or_else(|e| {
                 eprintln!("oracle setup failed: {e}");
                 std::process::exit(1);
             });
 
-            let cand_art = compile_candidate(
+            let cand_art = compile_candidate_with_safety(
                 &workdir.join("candidate"),
                 "eval_candidate",
                 cand_lang,
                 cand_backend,
                 &cand_code,
                 tc.forge_available,
+                allow_unsafe,
             )
             .unwrap_or_else(|e| {
                 eprintln!("candidate compile failed: {e}");

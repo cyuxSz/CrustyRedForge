@@ -27,20 +27,20 @@ Un LLM solo genera buenas hipótesis, pero no puede medir hardware real ni atrap
 - **Ping-pong iterativo `Rust ⇄ Blood` (`P1..Pn`):** explora `N` variantes por generación entre **Blood `v0.0.22`** (sin fricción de *lifetimes*, `@overflow(wrap)`, `@budget`, `blood check` ~0.2 s) y **Rust** (**Forge nativo** ~40–60 ms vs **LLVM** para máximo SIMD/LTO).
 - **Telemetría aislada de hardware (Puerta 2):** mide mediana/p95/stddev, Peak RSS, *page faults*, `perf stat` (`IPC`, `cache_misses`, `branch_misses`), `blood profile` y tamaño binario.
 - **Memoria evolutiva en SQLite:** persiste `verified_rules` y `dead_ends` entre corridas para no repetir callejones sin salida.
-- **Auto-optimizado (*dogfooding*):** CrustyRedForge optimizó su propio [`corpus.rs`](../../crates/redforge-core/src/corpus.rs) (**-26.2% latencia**, formateador decimal en stack de 20 bytes + decodificador *zero-copy* + búfer reutilizable en el *shrinker*).
+- **Auto-optimizado (*dogfooding*):** CrustyRedForge optimizó tanto su [`corpus.rs`](../../crates/redforge-core/src/corpus.rs) (**-26.2% latencia**) como su escáner de seguridad y extractor JSON en [`contract.rs`](../../crates/redforge-core/src/contract.rs) (**3.8× / -73.8% latencia**, despacho de un pase `[u16; 256]` léxico sin falsos positivos en literales/comentarios).
 
 ---
 
 ## Cómo funciona
 
 <div align="center">
-  <img src="../assets/architecture.png" alt="Diagrama del pipeline evolutivo de CrustyRedForge v1.0.4" width="960" />
+  <img src="../assets/architecture.png" alt="Diagrama del pipeline evolutivo de CrustyRedForge v1.1.0" width="960" />
 </div>
 
 1. **Baseline y Oráculo:** compila el kernel (`.rs` o `.blood`), genera 492 frames deterministas y fija el SHA-256 + métricas base.
-2. **Beam Search `P1..Pn`:** cada generación propone `N` reescrituras entre Blood `v0.0.22`, Rust/Forge y Rust/LLVM usando las reglas de SQLite.
-3. **Puerta 1 + Auto-reparación:** valida el contrato de seguridad, compila en workspace aislado con `CARGO_TARGET_DIR` compartido y exige SHA-256 idéntico bajo *watchdog* `Condvar`. Los fallos se reparan con `stderr` o `shrunk_hex`.
-4. **Puerta 2 + Selección:** mide supervivientes secuencialmente, calcula puntaje compuesto balanceado entre lenguajes y exporta el campeón en el `--output-lang` elegido.
+2. **Beam Search `P1..Pn`:** cada generación propone `N` reescrituras entre Blood `v0.0.22`, Rust/Forge y Rust/LLVM usando `verified_rules` y `dead_ends` deduplicados en SQLite.
+3. **Puerta 1 + Auto-reparación:** valida con el escáner léxico *zero-alloc* (Rust + Blood I/O/FFI), compila en workspace aislado con `CARGO_TARGET_DIR` compartido y exige SHA-256 idéntico bajo *watchdog* `Condvar`. Los fallos se reparan con `stderr` o `shrunk_hex`.
+4. **Puerta 2 + Selección:** mide supervivientes secuencialmente sobre un `TempInputFile` compartido, preserva `best_for_output_lang` ante truncamientos del beam y exporta el campeón incluso al detener con `Ctrl+C` o `STOP`.
 
 ---
 
@@ -48,16 +48,16 @@ Un LLM solo genera buenas hipótesis, pero no puede medir hardware real ni atrap
 
 | Control | Flag / UI | Opciones | Comportamiento |
 | :--- | :--- | :--- | :--- |
-| **Modo Persistente** | `--persistent` | `false` *(default)* / `true` | Estándar para tras `patience = 2` (`min_delta = 1.5`). **Persistente** sube `patience = 8`, baja `min_delta = 0.25` y corre hasta `max(generations, 25)` rondas hasta converger o `Ctrl+C` / botón `STOP`. |
-| **Perfil de Seguridad** | `--security-profile` | `strict` *(default)* / `relaxed` | **`strict`** impone `#![forbid(unsafe_code)]`, `RUSTFLAGS="-F unsafe-code"`, *sandbox* Linux y todas las invariantes de seguridad. **`relaxed`** permite `unsafe`/SIMD para rendimiento extremo manteniendo Puerta 1 bit-exacta. |
-| **Lenguaje de Salida** | `--output-lang` | `auto` *(default)* / `rust` / `blood` | Permite exploración intermedia `Rust ⇄ Blood` y exige que el campeón final se entregue optimizado en **`rust`** (ej. Blood → Rust), **`blood`** (ej. Blood → Rust → Blood) o **`auto`**. |
+| **Modo Persistente** | `--persistent` | `false` *(default)* / `true` | Estándar para tras `patience = 2` (`min_delta = 1.5`). **Persistente** sube `patience = 8`, baja `min_delta = 0.25` y corre hasta `max(generations, 25)` rondas hasta converger o `Ctrl+C` cooperativo / botón `STOP` (exportando el mejor campeón parcial). |
+| **Perfil de Seguridad** | `--security-profile` | `strict` *(default)* / `relaxed` | **`strict`** impone `#![forbid(unsafe_code)]`, `RUSTFLAGS="-F unsafe-code"`, escáner léxico Rust + Blood y *sandbox* Linux. **`relaxed`** permite `unsafe`/SIMD de extremo a extremo manteniendo Puerta 1 bit-exacta. |
+| **Lenguaje de Salida** | `--output-lang` | `auto` *(default)* / `rust` / `blood` | Permite exploración intermedia `Rust ⇄ Blood`, preserva `best_for_output_lang` a lo largo de todas las generaciones y entrega el campeón final en **`rust`**, **`blood`** o **`auto`**. |
 
 ---
 
 ## Inicio Rápido
 
 ```bash
-# Tests unitarios + E2E (15/15)
+# Tests unitarios + E2E (21/21)
 cargo test --workspace
 
 # Verificar toolchains (Blood v0.0.22, Forge v0.2.3, Cargo)

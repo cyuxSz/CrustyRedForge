@@ -96,7 +96,9 @@ impl EvolutionaryMemory {
             CREATE INDEX IF NOT EXISTS idx_candidates_run_id
                 ON candidates(run_id);
             CREATE INDEX IF NOT EXISTS idx_verified_rules_target_score
-                ON verified_rules(target_name, score_delta DESC);",
+                ON verified_rules(target_name, score_delta DESC);
+            CREATE INDEX IF NOT EXISTS idx_dead_ends_target
+                ON dead_ends(target_name, id DESC);",
         )?;
         Ok(Self { conn })
     }
@@ -230,6 +232,28 @@ impl EvolutionaryMemory {
         shrunk_hex: Option<&str>,
     ) -> Result<(), MemoryError> {
         let now = chrono::Utc::now().to_rfc3339();
+        let existing: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM dead_ends
+                 WHERE target_name = ?1 AND language = ?2
+                   AND strategy = ?3 AND failure_reason = ?4
+                 LIMIT 1",
+                params![target_name, language, strategy, failure_reason],
+                |r| r.get(0),
+            )
+            .ok();
+
+        if let Some(id) = existing {
+            self.conn.execute(
+                "UPDATE dead_ends
+                 SET shrunk_hex = COALESCE(?1, shrunk_hex), created_at = ?2
+                 WHERE id = ?3",
+                params![shrunk_hex, now, id],
+            )?;
+            return Ok(());
+        }
+
         self.conn.execute(
             "INSERT INTO dead_ends (target_name, language, strategy, failure_reason, shrunk_hex, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -330,5 +354,20 @@ mod tests {
         assert_eq!(mem.count_candidates().expect("cnt"), 1);
         assert_eq!(mem.top_rules(5).expect("rules").len(), 1);
         assert_eq!(mem.recent_dead_ends(5).expect("dead").len(), 1);
+    }
+
+    #[test]
+    fn dead_ends_deduplicate_and_preserve_shrunk_hex() {
+        let mem = EvolutionaryMemory::open(Path::new(":memory:")).expect("open");
+        mem.record_dead_end("k", "rust", "bad_opt", "bit mismatch", None)
+            .expect("d1");
+        mem.record_dead_end("k", "rust", "bad_opt", "bit mismatch", Some("deadbeef"))
+            .expect("d2");
+        mem.record_dead_end("k", "rust", "bad_opt", "bit mismatch", None)
+            .expect("d3");
+
+        let rows = mem.recent_dead_ends(10).expect("dead");
+        assert_eq!(rows.len(), 1, "identical dead ends must deduplicate");
+        assert_eq!(rows[0].shrunk_hex.as_deref(), Some("deadbeef"));
     }
 }

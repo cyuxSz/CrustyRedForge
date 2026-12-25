@@ -108,6 +108,207 @@ pub fn parse_and_validate_single(
     Ok(cand)
 }
 
+const BANNED_TOKENS: [&[u8]; 16] = [
+    b"SystemTime::now",
+    b"Instant::now",
+    b"rand::thread_rng",
+    b"std::fs",
+    b"std::net",
+    b"std::process",
+    b"std::env",
+    b"std::os",
+    b"std::thread::sleep",
+    b"include_bytes!",
+    b"include_str!",
+    b"std.sys.Fs",
+    b"std.sys.Env",
+    b"std.sys.Net",
+    b"std.sys.Process",
+    b"std.sys.Clock",
+];
+
+const fn build_first_byte_mask() -> [u16; 256] {
+    let mut table = [0u16; 256];
+    let mut idx = 0usize;
+    while idx < BANNED_TOKENS.len() {
+        let first = BANNED_TOKENS[idx][0] as usize;
+        table[first] |= 1u16 << idx;
+        idx += 1;
+    }
+    table
+}
+
+const FIRST_BYTE_MASK: [u16; 256] = build_first_byte_mask();
+
+#[inline]
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Single-pass lexer-aware scanner that skips line comments, nested block comments,
+/// raw/regular string literals, and character literals (without confusing Rust lifetimes),
+/// then checks `unsafe`/`extern` keywords and all banned Rust/Blood tokens via a compile-time
+/// `[u16; 256]` first-byte bitmask dispatch table.
+fn scan_source_for_violations(
+    src: &str,
+    lang: Language,
+    allow_unsafe_rust: bool,
+) -> Result<(), String> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+
+    while i < n {
+        let b = bytes[i];
+
+        // 1. Line comment: // ... \n
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // 2. Nested block comment: /* ... */
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < n && depth > 0 {
+                if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < n && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // 3. Rust raw string literals: r"...", r#"..."#, br#"..."#, cr#"..."#
+        if lang == Language::Rust && (i == 0 || !is_ident_byte(bytes[i - 1])) {
+            let r_end = if b == b'r' {
+                Some(i + 1)
+            } else if (b == b'b' || b == b'c') && i + 1 < n && bytes[i + 1] == b'r' {
+                Some(i + 2)
+            } else {
+                None
+            };
+            if let Some(pos) = r_end {
+                let mut hashes = 0usize;
+                while pos + hashes < n && bytes[pos + hashes] == b'#' {
+                    hashes += 1;
+                }
+                if pos + hashes < n && bytes[pos + hashes] == b'"' {
+                    i = pos + hashes + 1;
+                    while i < n {
+                        if bytes[i] == b'"' {
+                            let mut h = 0usize;
+                            while h < hashes && i + 1 + h < n && bytes[i + 1 + h] == b'#' {
+                                h += 1;
+                            }
+                            if h == hashes {
+                                i += 1 + hashes;
+                                break;
+                            }
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // 4. Regular string literals: "..."
+        if b == b'"' {
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(n);
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // 5. Character / byte literals without misparsing Rust lifetimes ('a, 'static)
+        if b == b'\'' {
+            if i + 1 < n && bytes[i + 1] == b'\\' {
+                let limit = (i + 16).min(n);
+                let mut j = i + 2;
+                if j < limit {
+                    j += 1; // skip escaped char
+                }
+                while j < limit && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                if j < limit && bytes[j] == b'\'' {
+                    i = j + 1;
+                    continue;
+                }
+            } else if let Some(ch) = src[i + 1..].chars().next()
+                && ch != '\n'
+                && ch != '\''
+            {
+                let close_idx = i + 1 + ch.len_utf8();
+                if close_idx < n && bytes[close_idx] == b'\'' {
+                    i = close_idx + 1;
+                    continue;
+                }
+            }
+        }
+
+        // 6. Keyword checks in active code (outside comments & literals)
+        let prev_is_ident = i > 0 && is_ident_byte(bytes[i - 1]);
+        if !prev_is_ident {
+            if lang == Language::Rust
+                && !allow_unsafe_rust
+                && b == b'u'
+                && bytes[i..].starts_with(b"unsafe")
+                && bytes.get(i + 6).is_none_or(|&next| !is_ident_byte(next))
+            {
+                return Err("unsafe code forbidden by strict contract".into());
+            }
+
+            if (lang == Language::Blood || !allow_unsafe_rust)
+                && b == b'e'
+                && bytes[i..].starts_with(b"extern")
+                && bytes.get(i + 6).is_none_or(|&next| !is_ident_byte(next))
+            {
+                return Err("non-deterministic or ambient I/O token forbidden: extern".into());
+            }
+
+            let mut mask = FIRST_BYTE_MASK[b as usize];
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let tok = BANNED_TOKENS[idx];
+                if bytes[i..].starts_with(tok)
+                    && bytes
+                        .get(i + tok.len())
+                        .is_none_or(|&next| !is_ident_byte(next))
+                {
+                    let tok_str = std::str::from_utf8(tok).unwrap_or("banned_token");
+                    return Err(format!(
+                        "non-deterministic or ambient I/O token forbidden: {tok_str}"
+                    ));
+                }
+            }
+        }
+
+        i += 1;
+    }
+
+    Ok(())
+}
+
 pub fn validate_candidate(
     c: &CandidateProposal,
     allow_unsafe_rust: bool,
@@ -149,36 +350,9 @@ pub fn validate_candidate(
             "source_code is too short to be a valid kernel".into(),
         ));
     }
-    if c.language == Language::Rust && !allow_unsafe_rust {
-        let has_unsafe = c.source_code.contains("unsafe ")
-            || c.source_code.contains("unsafe{")
-            || c.source_code.contains("unsafe\n");
-        if has_unsafe {
-            return Err(ContractError::Violation(
-                c.id.clone(),
-                "unsafe code forbidden by strict contract".into(),
-            ));
-        }
-    }
 
-    let banned_tokens = [
-        "SystemTime::now",
-        "Instant::now",
-        "rand::thread_rng",
-        "std::fs::write",
-        "std::fs::File",
-        "std::net::",
-        "std::process::Command",
-        "std::env::",
-        "include_bytes!",
-    ];
-    for tok in banned_tokens {
-        if c.source_code.contains(tok) {
-            return Err(ContractError::Violation(
-                c.id.clone(),
-                format!("non-deterministic or ambient I/O token forbidden: {tok}"),
-            ));
-        }
+    if let Err(reason) = scan_source_for_violations(&c.source_code, c.language, allow_unsafe_rust) {
+        return Err(ContractError::Violation(c.id.clone(), reason));
     }
     Ok(())
 }
@@ -212,27 +386,30 @@ pub fn extract_json_object(input: &str) -> &str {
     trimmed
 }
 
+/// Raw UTF-8 byte brace balancer (ASCII structural bytes `< 0x80` never occur inside
+/// multi-byte UTF-8 sequences, avoiding per-char decoding overhead).
 fn find_balanced_json_object(s: &str) -> Option<&str> {
-    let start = s.find('{')?;
+    let bytes = s.as_bytes();
+    let start = bytes.iter().position(|&b| b == b'{')?;
     let mut depth: usize = 0;
     let mut in_string = false;
     let mut escaped = false;
 
-    for (rel_idx, ch) in s[start..].char_indices() {
+    for (rel_idx, &b) in bytes[start..].iter().enumerate() {
         if in_string {
             if escaped {
                 escaped = false;
-            } else if ch == '\\' {
+            } else if b == b'\\' {
                 escaped = true;
-            } else if ch == '"' {
+            } else if b == b'"' {
                 in_string = false;
             }
             continue;
         }
-        match ch {
-            '"' => in_string = true,
-            '{' => depth += 1,
-            '}' => {
+        match b {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
                     return Some(&s[start..=start + rel_idx]);
@@ -296,5 +473,101 @@ mod tests {
         }"##;
         let cand = parse_and_validate_single(raw, false).expect("valid single");
         assert_eq!(cand.id, "P1");
+    }
+
+    #[test]
+    fn ignores_banned_tokens_inside_strings_raw_strings_and_comments() {
+        let cand = CandidateProposal {
+            id: "P1".into(),
+            language: Language::Rust,
+            backend: Backend::Forge,
+            strategy: "lexer_parser_zero_false_positive".into(),
+            hypothesis: "matches banned token names inside string literals and comments safely"
+                .into(),
+            invariants: vec!["bit-exact".into()],
+            source_code: r###"#![forbid(unsafe_code)]
+// Mentioning SystemTime::now and Instant::now in a comment is safe
+/* Nested /* std::fs::write and std::process::Command */ comment */
+fn check<'a>(s: &'a [u8]) -> bool {
+    let a = b"SystemTime::now";
+    let b = "std::env::var and unsafe { }";
+    let c = r#"include_bytes!("foo") and std::net::TcpStream"#;
+    let d = '\'';
+    s == a || b.len() + c.len() == d as usize
+}
+fn main() { let _ = check(b"ok"); }
+"###
+            .into(),
+        };
+        validate_candidate(&cand, false).expect(
+            "banned tokens inside comments and string literals must not trigger false positives",
+        );
+    }
+
+    #[test]
+    fn rejects_blood_ambient_io_and_ffi_tokens() {
+        let ok_blood = CandidateProposal {
+            id: "P1".into(),
+            language: Language::Blood,
+            backend: Backend::Blood,
+            strategy: "clean_stdio_blood".into(),
+            hypothesis: "uses std.sys.Stdio only".into(),
+            invariants: vec!["bit-exact".into()],
+            source_code: r#"pub fn main() needs { std.sys.Stdio } {
+    // comment mentioning std.sys.Fs is ignored
+    let s = "std.sys.Net"
+    let _ = s
+}"#
+            .into(),
+        };
+        validate_candidate(&ok_blood, false).expect("clean Blood Stdio candidate should pass");
+
+        for bad_snippet in [
+            "pub fn main() needs { std.sys.Fs } { let _ = 1 }",
+            "pub fn main() needs { std.sys.Env } { let _ = 1 }",
+            "pub fn main() needs { std.sys.Net } { let _ = 1 }",
+            "pub fn main() needs { std.sys.Process } { let _ = 1 }",
+            "pub fn main() needs { std.sys.Clock } { let _ = 1 }",
+            "extern \"C\" { fn puts(s: *const u8) -> i32 }\npub fn main() { let _ = 1 }",
+        ] {
+            let bad = CandidateProposal {
+                id: "P2".into(),
+                language: Language::Blood,
+                backend: Backend::Blood,
+                strategy: "bad_blood".into(),
+                hypothesis: "attempts forbidden ambient IO or FFI".into(),
+                invariants: vec!["none".into()],
+                source_code: bad_snippet.into(),
+            };
+            assert!(
+                validate_candidate(&bad, false).is_err(),
+                "Blood snippet must be rejected: {bad_snippet}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_comment_obfuscated_unsafe_and_new_rust_io_tokens() {
+        for bad_rust in [
+            "fn main() { unsafe/*bypass*/{ let _ = 1; } }",
+            "fn main() { unsafe\t{ let _ = 1; } }",
+            "fn main() { let _ = include_str!(\"Cargo.toml\"); }",
+            "use std::fs;\nfn main() { let _ = fs::read(\"x\"); }",
+            "fn main() { std::thread::sleep(std::time::Duration::from_secs(1)); }",
+        ] {
+            let bad = CandidateProposal {
+                id: "P3".into(),
+                language: Language::Rust,
+                backend: Backend::Llvm,
+                strategy: "bad_rust".into(),
+                hypothesis: "attempts bypass".into(),
+                invariants: vec!["none".into()],
+                source_code: bad_rust.into(),
+            };
+            assert!(
+                validate_candidate(&bad, false).is_err(),
+                "Rust snippet must be rejected in strict mode: {bad_rust}"
+            );
+        }
     }
 }

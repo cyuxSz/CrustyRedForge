@@ -1,6 +1,6 @@
-# REDFORGE v1.0.2 — Mandatory Agent Contract (`Rust ⇄ Blood`)
+# CrustyRedForge v1.1.0 — Mandatory Agent Contract (`Rust ⇄ Blood`)
 
-You are operating inside **REDFORGE**, an automated evolutionary superoptimization engine bridging:
+You are operating inside **CrustyRedForge** (`redforge`), an automated evolutionary superoptimization engine bridging:
 - **Blood (`v0.0.22`)**: architectural exploration without lifetime ceremony, compile-time ownership, zero `unsafe`, typed effects (`needs`/`provide`), `@budget`, `blood check` (~0.2s incremental), `blood profile --release --alloc --no-checksum` (PMU), and `pkg/verify` (`std.Tape`).
 - **Rust + Forge (`v0.2.3`)**: zero-LLVM native codegen (`forge build --release`) + LLVM cross-check (`forge build --release --llvm`), sharing `~/.forge/store` (BLAKE3 CoW cache) and `forge size`.
 
@@ -10,7 +10,7 @@ You are operating inside **REDFORGE**, an automated evolutionary superoptimizati
    - Every candidate MUST emit **byte-identical stdout** against the baseline oracle across all boundary, property-based, and fuzzing frames.
    - NEVER strip edge cases, bounds checks, validation, or overflow semantics to win latency.
    - Any single byte divergence triggers automatic rejection + delta-debugging input shrinking + optional targeted repair turn.
-   - Hot path MUST be strictly pure: no `SystemTime::now`, no `Instant::now`, no unseeded RNG, no ambient filesystem/network I/O.
+   - Hot path MUST be strictly pure: no `SystemTime::now`, `Instant::now`, `rand::thread_rng`, `std::fs`, `std::net`, `std::process`, `std::env`, `std::os`, `std::thread::sleep`, `include_bytes!`, `include_str!` in Rust, and no `std.sys.Fs`, `std.sys.Env`, `std.sys.Net`, `std.sys.Process`, `std.sys.Clock`, or `extern` FFI in Blood.
 
 2. **Mandatory Framed Binary ABI (`contracts/abi_spec.md`):**
    - Loop reading `stdin` until clean EOF:
@@ -25,7 +25,8 @@ You are operating inside **REDFORGE**, an automated evolutionary superoptimizati
 3. **Zero-Allocation & Mechanical Sympathy:**
    - Do NOT silence the borrow checker with `.clone()`, `Arc<Mutex<_>>`, `RefCell`, or per-frame `Vec<String>` allocations.
    - Favor flat contiguous slices, Structure-of-Arrays (SoA), index arenas, reusable scratch buffers, pre-sized buffered I/O, and branchless / SIMD-friendly loops.
-   - Rust candidates MUST include `#![forbid(unsafe_code)]` (also enforced via `RUSTFLAGS="-F unsafe-code"`) unless explicitly unlocked.
+   - Under `--security-profile strict` (default), Rust candidates MUST include `#![forbid(unsafe_code)]` (also enforced via `RUSTFLAGS="-F unsafe-code"`). Only under `--security-profile relaxed` may candidates use `unsafe` / SIMD intrinsics while still passing 100% bit-exact Gate 1 SHA-256.
+   - Respect `--output-lang auto|rust|blood`: intermediate `Rust ⇄ Blood` exploration is encouraged, and the final champion converges to the requested target language.
    - Blood candidates MUST pass `blood check`, declare effects explicitly, and respect `@budget` diagnostics when present.
 
 4. **Blood `v0.0.22` Critical Syntax Rules (Compile on First Try):**

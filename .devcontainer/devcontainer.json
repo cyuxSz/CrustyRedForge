@@ -1,5 +1,5 @@
 {
-  "name": "Redforge v1.0.2 (Blood v0.0.22 + Forge + Rust)",
+  "name": "CrustyRedForge v1.1.0 (Blood v0.0.22 + Forge + Rust)",
   "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
   "features": {
     "ghcr.io/devcontainers/features/rust:1": {

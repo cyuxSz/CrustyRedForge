@@ -481,3 +481,266 @@ fn memory_deduplicates_rules_and_contract_extracts_fenced_json() {
     drifted.backend = Backend::Blood;
     assert!(validate_repair_identity(&orig, &drifted).is_err());
 }
+
+#[test]
+fn mcp_initialize_version_and_tools_list_advertise_v110_options() {
+    let db = PathBuf::from(":memory:");
+    let mut state = McpServerState::default();
+
+    let init_req = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
+    let init_resp = handle_jsonrpc_line(&init_req.to_string(), &db, &mut state).expect("init");
+    assert_eq!(
+        init_resp["result"]["serverInfo"]["version"].as_str(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+
+    let list_req = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}});
+    let list_resp = handle_jsonrpc_line(&list_req.to_string(), &db, &mut state).expect("list");
+    let tools = list_resp["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+
+    let evolve_tool = tools
+        .iter()
+        .find(|t| t["name"] == "redforge_run_evolve")
+        .expect("redforge_run_evolve present");
+    let evolve_props = evolve_tool["inputSchema"]["properties"]
+        .as_object()
+        .expect("evolve properties");
+    for key in [
+        "persistent",
+        "security_profile",
+        "output_lang",
+        "bench_scale",
+        "max_repairs",
+    ] {
+        assert!(
+            evolve_props.contains_key(key),
+            "redforge_run_evolve schema must advertise `{key}`"
+        );
+    }
+
+    let eval_tool = tools
+        .iter()
+        .find(|t| t["name"] == "redforge_evaluate_candidate")
+        .expect("redforge_evaluate_candidate present");
+    let eval_props = eval_tool["inputSchema"]["properties"]
+        .as_object()
+        .expect("eval properties");
+    assert!(eval_props.contains_key("security_profile"));
+    assert!(eval_props.contains_key("bench_scale"));
+}
+
+#[test]
+fn e2e_relaxed_security_profile_and_graceful_partial_cancellation() {
+    use redforge_core::loop_engine::{
+        OutputLanguage, SecurityProfile, run_evolution_loop, run_evolution_loop_cancellable,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let root = repo_root();
+    let baseline = root.join("examples/kernels/rust_baseline/src/main.rs");
+    let tmp = std::env::temp_dir().join(format!("redforge_v110_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    // Bit-exact candidate that uses a tiny `unsafe` block (must fail Strict, pass Relaxed)
+    let unsafe_candidate_src = r##"use std::io::{self, BufReader, BufWriter, Read, Write};
+
+fn parse_u64_strict(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() { return None; }
+    let mut acc: u64 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() { return None; }
+        acc = acc.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+    }
+    Some(acc)
+}
+
+fn process_frame(frame: &[u8], out: &mut [u8; 24]) {
+    let mut count: u64 = 0;
+    let mut sum: u64 = 0;
+    let mut hash: u64 = 0xCBF2_9CE4_8422_2325;
+    for part in frame.split(|&b| b == b';' || b == b'\n') {
+        if part.is_empty() { continue; }
+        if let Some(eq) = part.iter().position(|&b| b == b'=') {
+            if eq > 0 {
+                count += 1;
+                let key = &part[..eq];
+                for i in 0..key.len() {
+                    let b = unsafe { *key.get_unchecked(i) };
+                    hash ^= b as u64;
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+                }
+                if let Some(v) = parse_u64_strict(&part[eq + 1..]) {
+                    sum = sum.wrapping_add(v);
+                }
+            }
+        }
+    }
+    out[0..8].copy_from_slice(&count.to_le_bytes());
+    out[8..16].copy_from_slice(&sum.to_le_bytes());
+    out[16..24].copy_from_slice(&hash.to_le_bytes());
+}
+
+fn main() -> io::Result<()> {
+    let mut reader = BufReader::with_capacity(64 * 1024, io::stdin().lock());
+    let mut writer = BufWriter::with_capacity(64 * 1024, io::stdout().lock());
+    let mut len_buf = [0u8; 4];
+    let mut frame = Vec::with_capacity(4096);
+    let mut out = [0u8; 24];
+    loop {
+        match reader.read_exact(&mut len_buf) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e),
+        }
+        let len = u32::from_le_bytes(len_buf) as usize;
+        frame.resize(len, 0);
+        reader.read_exact(&mut frame)?;
+        process_frame(&frame, &mut out);
+        writer.write_all(&24u32.to_le_bytes())?;
+        writer.write_all(&out)?;
+    }
+    writer.flush()
+}
+"##;
+
+    let cand_json = json!({
+        "generation": 1,
+        "candidates": [{
+            "id": "P1",
+            "language": "rust",
+            "backend": "llvm",
+            "strategy": "unchecked_key_hash_relaxed",
+            "hypothesis": "uses get_unchecked inside relaxed security profile while staying bit-exact",
+            "invariants": ["bit-exact FNV1a + u64 overflow parity"],
+            "source_code": unsafe_candidate_src
+        }]
+    });
+    let cand_file = tmp.join("relaxed_cand.json");
+    std::fs::write(&cand_file, cand_json.to_string()).expect("write cand json");
+
+    let base_cfg = |profile: SecurityProfile, gens: u32, ws_name: &str| LoopConfig {
+        target_name: "v110_relaxed_test".into(),
+        baseline_source: baseline.clone(),
+        baseline_language: Language::Rust,
+        workspace_dir: tmp.join(ws_name),
+        memory_db: tmp.join("v110_mem.db"),
+        generations: gens,
+        beam_width: 1,
+        max_repair_attempts: 0,
+        convergence_min_delta: 0.0,
+        warmup_runs: 0,
+        bench_runs: 1,
+        bench_scale: 1,
+        persistent: false,
+        security_profile: profile,
+        output_language: OutputLanguage::Rust,
+        timeout_ms: 15_000,
+        corpus: CorpusConfig {
+            seed: 7,
+            property_cases: 8,
+            fuzz_cases: 8,
+            max_payload_bytes: 256,
+            custom_corpus_dir: None,
+        },
+        weights: ScoreWeights::default(),
+    };
+
+    let ai_file = AiConfig::from_env(false, Some(cand_file));
+
+    // Strict profile MUST reject the unsafe candidate
+    let strict_res =
+        run_evolution_loop(&base_cfg(SecurityProfile::Strict, 1, "ws_strict"), &ai_file);
+    assert!(
+        strict_res.is_err(),
+        "strict profile must reject unsafe candidate"
+    );
+
+    // Relaxed profile MUST accept, compile, and verify Gate 1 bit-exact!
+    let relaxed_out = run_evolution_loop(
+        &base_cfg(SecurityProfile::Relaxed, 1, "ws_relaxed"),
+        &ai_file,
+    )
+    .expect("relaxed profile must compile and verify unsafe bit-exact candidate");
+    assert_eq!(relaxed_out.generations.len(), 1);
+    assert!(relaxed_out.generations[0].candidates[0].report.gate1.passed);
+
+    // Graceful mid-run cancellation after Gen 1 MUST return Ok(partial outcome) instead of Err
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let flag_cb = Arc::clone(&cancel_flag);
+    let ai_dry = AiConfig::from_env(true, None);
+    let partial = run_evolution_loop_cancellable(
+        &base_cfg(SecurityProfile::Strict, 3, "ws_cancel"),
+        &ai_dry,
+        cancel_flag,
+        move |ev| {
+            if matches!(ev, ProgressEvent::GenerationFinished { .. }) {
+                flag_cb.store(true, Ordering::SeqCst);
+            }
+        },
+    )
+    .expect("cancelling after Gen 1 must return partial best champion cleanly");
+    assert_eq!(
+        partial.generations.len(),
+        1,
+        "loop must stop cleanly right after Gen 1 when cancelled"
+    );
+    assert!(partial.best_source_code.is_some());
+
+    // OutputLanguage::Blood preservation across beam_width=1 truncation (when Blood v0.0.22 is installed)
+    let tc = redforge_core::compiler::ToolchainStatus::detect();
+    if tc.blood_available {
+        let blood_src =
+            std::fs::read_to_string(root.join("examples/kernels/blood_candidate/src/main.blood"))
+                .expect("read blood example");
+        let mixed_json = json!({
+            "generation": 1,
+            "candidates": [
+                {
+                    "id": "P1",
+                    "language": "rust",
+                    "backend": "llvm",
+                    "strategy": "fast_rust_competitor",
+                    "hypothesis": "fast rust version",
+                    "invariants": ["bit-exact"],
+                    "source_code": unsafe_candidate_src.replace("unsafe { *key.get_unchecked(i) }", "key[i]")
+                },
+                {
+                    "id": "P2",
+                    "language": "blood",
+                    "backend": "blood",
+                    "strategy": "target_blood_output",
+                    "hypothesis": "blood v0.0.22 bit-exact implementation",
+                    "invariants": ["bit-exact"],
+                    "source_code": blood_src
+                }
+            ]
+        });
+        let mixed_file = tmp.join("mixed_lang.json");
+        std::fs::write(&mixed_file, mixed_json.to_string()).expect("write mixed");
+
+        let mut cfg_blood = base_cfg(SecurityProfile::Strict, 1, "ws_out_blood");
+        cfg_blood.beam_width = 1;
+        cfg_blood.output_language = OutputLanguage::Blood;
+        let out_blood =
+            run_evolution_loop(&cfg_blood, &AiConfig::from_env(false, Some(mixed_file)))
+                .expect("output_lang=blood evolution should succeed");
+        assert_eq!(
+            out_blood.best_language,
+            Language::Blood,
+            "best_for_output_lang must preserve Blood champion even when beam_width=1"
+        );
+        assert!(
+            out_blood
+                .best_source_path
+                .as_ref()
+                .is_some_and(|p| p.exists()),
+            "best_for_output_lang work_dir must be protected from cleanup"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

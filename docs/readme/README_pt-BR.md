@@ -22,7 +22,7 @@ e reduza latência, Peak RSS e tamanho binário com perfis de segurança e lingu
 ## Como funciona
 
 <div align="center">
-  <img src="../assets/architecture.png" alt="Pipeline evolutivo do CrustyRedForge v1.0.4" width="960" />
+  <img src="../assets/architecture.png" alt="Pipeline evolutivo do CrustyRedForge v1.1.0" width="960" />
 </div>
 
 - **Oráculo imutável bit-a-bit (Gate 1):** compila o kernel base sob o ABI binário ([`contracts/abi_spec.md`](../../contracts/abi_spec.md)) e trava o SHA-256 em 492 frames determinísticos e de *fuzzing*. Divergências disparam **delta-debugging** e turnos de **auto-reparo**.

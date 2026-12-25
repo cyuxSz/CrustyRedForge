@@ -95,11 +95,12 @@ pub fn generate_candidates(
     learned_rules: &[LearnedRule],
     dead_ends: &[DeadEnd],
     blood_available: bool,
+    allow_unsafe_rust: bool,
 ) -> Result<CandidateBatch, String> {
     if let Some(path) = &cfg.candidates_file {
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("failed reading candidates file {}: {e}", path.display()))?;
-        return parse_and_validate_batch(&raw, false).map_err(|e| e.to_string());
+        return parse_and_validate_batch(&raw, allow_unsafe_rust).map_err(|e| e.to_string());
     }
 
     if cfg.dry_run || cfg.api_key.is_none() {
@@ -161,10 +162,11 @@ Current champion source code (Beam #1):\n```\n{current_best_code}\n```{secondary
     );
 
     let raw_content = dispatch_llm(cfg, system_prompt, &user_prompt)?;
-    parse_and_validate_batch(&raw_content, false).map_err(|e| e.to_string())
+    parse_and_validate_batch(&raw_content, allow_unsafe_rust).map_err(|e| e.to_string())
 }
 
 /// Self-healing repair turn: feeds exact compiler stderr or shrunk Gate 1 counterexample back to the LLM.
+#[allow(clippy::too_many_arguments)]
 pub fn repair_candidate(
     cfg: &AiConfig,
     failing: &CandidateProposal,
@@ -173,6 +175,7 @@ pub fn repair_candidate(
     diagnostic: &str,
     shrunk_hex: Option<&str>,
     baseline_code: &str,
+    allow_unsafe_rust: bool,
 ) -> Result<CandidateProposal, String> {
     if !cfg.has_live_llm() {
         return Err("repair requires live LLM credentials".into());
@@ -201,7 +204,7 @@ Reference baseline source code (for exact semantics):\n```\n{baseline_code}\n```
     );
 
     let raw_content = dispatch_llm(cfg, system_prompt, &user_prompt)?;
-    parse_and_validate_single(&raw_content, false).map_err(|e| e.to_string())
+    parse_and_validate_single(&raw_content, allow_unsafe_rust).map_err(|e| e.to_string())
 }
 
 fn build_http_agent() -> ureq::Agent {

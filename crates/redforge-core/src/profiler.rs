@@ -88,12 +88,12 @@ pub fn parse_stderr_gpu_markers(stderr: &str) -> (Option<f64>, Option<u64>) {
     (gpu_ms, vram_kb)
 }
 
-struct TempInputFile {
+pub(crate) struct TempInputFile {
     path: PathBuf,
 }
 
 impl TempInputFile {
-    fn create(data: &[u8]) -> Option<Self> {
+    pub(crate) fn create(data: &[u8]) -> Option<Self> {
         let seq = PROFILER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
             "redforge_prof_in_{}_{}.bin",
@@ -104,7 +104,7 @@ impl TempInputFile {
         Some(Self { path })
     }
 
-    fn open_stdio(&self) -> Option<Stdio> {
+    pub(crate) fn open_stdio(&self) -> Option<Stdio> {
         File::open(&self.path).ok().map(Stdio::from)
     }
 }
@@ -241,30 +241,55 @@ pub fn collect_hardware_profile(
     budget_warnings: Vec<String>,
     timeout_ms: u64,
 ) -> HardwareProfile {
+    let Some(tmp_in) = TempInputFile::create(wire_input) else {
+        let mut prof = HardwareProfile::default();
+        let (gpu_ms, vram_kb) = parse_stderr_gpu_markers(stderr_sample);
+        prof.gpu_ms = gpu_ms;
+        prof.vram_kb = vram_kb;
+        prof.blood_budget_warnings = budget_warnings;
+        return prof;
+    };
+    collect_hardware_profile_with_file(
+        binary,
+        work_dir,
+        language,
+        &tmp_in,
+        stderr_sample,
+        budget_warnings,
+        timeout_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_hardware_profile_with_file(
+    binary: &Path,
+    work_dir: Option<&Path>,
+    language: Language,
+    tmp_in: &TempInputFile,
+    stderr_sample: &str,
+    budget_warnings: Vec<String>,
+    timeout_ms: u64,
+) -> HardwareProfile {
     let mut prof = HardwareProfile::default();
     let (gpu_ms, vram_kb) = parse_stderr_gpu_markers(stderr_sample);
     prof.gpu_ms = gpu_ms;
     prof.vram_kb = vram_kb;
     prof.blood_budget_warnings = budget_warnings;
 
-    let Some(tmp_in) = TempInputFile::create(wire_input) else {
-        return prof;
-    };
-
     if Path::new("/usr/bin/time").exists() {
-        collect_linux_gnu_time(&mut prof, binary, &tmp_in, timeout_ms);
+        collect_linux_gnu_time(&mut prof, binary, tmp_in, timeout_ms);
     } else if cfg!(windows)
-        && let Some(rss_kb) = measure_windows_peak_rss_kb(binary, &tmp_in, timeout_ms)
+        && let Some(rss_kb) = measure_windows_peak_rss_kb(binary, tmp_in, timeout_ms)
     {
         prof.peak_rss_kb = rss_kb;
     }
 
-    collect_linux_perf(&mut prof, binary, &tmp_in, timeout_ms);
+    collect_linux_perf(&mut prof, binary, tmp_in, timeout_ms);
 
     if language == Language::Blood
         && let Some(wd) = work_dir
     {
-        prof.blood_profile_summary = collect_blood_profile_summary(wd, &tmp_in, timeout_ms);
+        prof.blood_profile_summary = collect_blood_profile_summary(wd, tmp_in, timeout_ms);
     }
 
     prof

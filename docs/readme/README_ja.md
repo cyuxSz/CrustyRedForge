@@ -22,7 +22,7 @@
 ## 仕組み
 
 <div align="center">
-  <img src="../assets/architecture.png" alt="CrustyRedForge v1.0.4 パイプライン図" width="960" />
+  <img src="../assets/architecture.png" alt="CrustyRedForge v1.1.0 パイプライン図" width="960" />
 </div>
 
 - **不変ビット完全一致オラクル（Gate 1）：** バイナリフレーム ABI（[`contracts/abi_spec.md`](../../contracts/abi_spec.md)）で 492 フレームの SHA-256 を固定。1 バイトでも異なれば **Delta-Debugging による最小反例縮小** と **自己修復ターン** を自動実行します。

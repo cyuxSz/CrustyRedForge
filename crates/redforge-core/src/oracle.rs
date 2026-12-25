@@ -1,8 +1,13 @@
 #![forbid(unsafe_code)]
 
 use crate::contract::Language;
-use crate::corpus::{Corpus, decode_frames, encode_frames, shrink_failing_input};
-use crate::profiler::{HardwareProfile, collect_hardware_profile, kill_process_by_pid};
+use crate::corpus::{
+    Corpus, decode_frame_slices, decode_frames, encode_frames, shrink_failing_input,
+};
+use crate::profiler::{
+    HardwareProfile, TempInputFile, collect_hardware_profile, collect_hardware_profile_with_file,
+    kill_process_by_pid,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -289,6 +294,94 @@ pub fn run_binary_once(
     })
 }
 
+/// Runs a binary reading stdin directly from an existing `TempInputFile` (zero per-iteration clones
+/// or writer threads) with zero-polling `child.wait()` timing and a Condvar watchdog thread.
+fn run_binary_once_from_file(
+    binary: &Path,
+    stdin_file: &TempInputFile,
+    timeout_ms: u64,
+) -> Result<RunCapture, String> {
+    let stdin_stdio = stdin_file
+        .open_stdio()
+        .ok_or_else(|| "failed opening shared stdin temp file".to_string())?;
+    let t0 = Instant::now();
+    let mut cmd = build_sandboxed_command(binary, timeout_ms);
+    let mut child = cmd
+        .stdin(stdin_stdio)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn {}: {e}", binary.display()))?;
+
+    let pid = child.id();
+
+    let mut stdout_pipe = child.stdout.take();
+    let stdout_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe.take() {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let mut stderr_pipe = child.stderr.take();
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe.take() {
+            let _ = r.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    });
+
+    let done_pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let deadline = Duration::from_millis(timeout_ms.max(250));
+
+    let wd_done = Arc::clone(&done_pair);
+    let wd_timed_out = Arc::clone(&timed_out);
+    let watchdog = thread::spawn(move || {
+        let (lock, cvar) = &*wd_done;
+        let Ok(guard) = lock.lock() else {
+            return;
+        };
+        let (finished, _) = cvar
+            .wait_timeout_while(guard, deadline, |done| !*done)
+            .unwrap_or_else(|e| e.into_inner());
+        if !*finished {
+            wd_timed_out.store(true, Ordering::SeqCst);
+            kill_process_by_pid(pid);
+        }
+    });
+
+    let status = child.wait().map_err(|e| format!("wait error: {e}"))?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    {
+        let (lock, cvar) = &*done_pair;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        }
+    }
+    let _ = watchdog.join();
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+
+    if timed_out.load(Ordering::SeqCst) {
+        return Err(format!("timeout exceeded ({timeout_ms} ms) — killed"));
+    }
+
+    if !status.success() {
+        return Err(format!("non-zero exit ({:?}): {}", status.code(), stderr));
+    }
+
+    Ok(RunCapture {
+        stdout,
+        stderr,
+        elapsed_ms,
+    })
+}
+
 pub fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
@@ -307,18 +400,24 @@ pub fn benchmark_binary(
     timeout_ms: u64,
     budget_warnings: Vec<String>,
 ) -> Result<(Vec<u8>, Telemetry), String> {
+    let shared_in = TempInputFile::create(wire_input);
+    let run_once = || match &shared_in {
+        Some(tf) => run_binary_once_from_file(binary, tf, timeout_ms),
+        None => run_binary_once(binary, wire_input, timeout_ms),
+    };
+
     let mut last_out = Vec::new();
     let mut last_stderr = String::new();
 
     for _ in 0..warmup {
-        let cap = run_binary_once(binary, wire_input, timeout_ms)?;
+        let cap = run_once()?;
         last_out = cap.stdout;
         last_stderr = cap.stderr;
     }
 
     let mut samples = Vec::with_capacity(iterations.max(1));
     for _ in 0..iterations.max(1) {
-        let cap = run_binary_once(binary, wire_input, timeout_ms)?;
+        let cap = run_once()?;
         if !last_out.is_empty() && cap.stdout != last_out {
             return Err("non-deterministic output detected across repeated runs!".into());
         }
@@ -336,15 +435,26 @@ pub fn benchmark_binary(
     let variance = samples.iter().map(|s| (s - mean).powi(2)).sum::<f64>() / (samples.len() as f64);
     let stddev_ms = variance.sqrt();
 
-    let hw = collect_hardware_profile(
-        binary,
-        work_dir,
-        language,
-        wire_input,
-        &last_stderr,
-        budget_warnings,
-        timeout_ms,
-    );
+    let hw = match &shared_in {
+        Some(tf) => collect_hardware_profile_with_file(
+            binary,
+            work_dir,
+            language,
+            tf,
+            &last_stderr,
+            budget_warnings,
+            timeout_ms,
+        ),
+        None => collect_hardware_profile(
+            binary,
+            work_dir,
+            language,
+            wire_input,
+            &last_stderr,
+            budget_warnings,
+            timeout_ms,
+        ),
+    };
 
     Ok((
         last_out,
@@ -595,13 +705,13 @@ impl BaselineOracle {
             return None;
         }
 
-        let failing_idx = match decode_frames(actual_raw) {
+        let failing_idx = match decode_frame_slices(actual_raw) {
             Ok(actual_frames) => {
                 if let Some(idx) = self
                     .expected_frames
                     .iter()
                     .zip(actual_frames.iter())
-                    .position(|(exp, act)| exp != act)
+                    .position(|(exp, act)| exp.as_slice() != *act)
                 {
                     Some(idx)
                 } else if actual_frames.len() < self.expected_frames.len() {
@@ -624,8 +734,11 @@ impl BaselineOracle {
 
         let initial_input = corpus.frames.get(failing_idx)?.clone();
 
+        let mut single_wire = Vec::with_capacity(4 + initial_input.len());
         let shrunk = shrink_failing_input(initial_input, |payload| {
-            let single_wire = encode_frames(&[payload.to_vec()]);
+            single_wire.clear();
+            single_wire.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            single_wire.extend_from_slice(payload);
             let Ok(exp) = run_binary_once(&self.binary_path, &single_wire, self.timeout_ms) else {
                 return false;
             };

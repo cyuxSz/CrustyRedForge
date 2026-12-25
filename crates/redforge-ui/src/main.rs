@@ -328,9 +328,13 @@ impl eframe::App for RedforgeApp {
                                 .strong(),
                         );
                         ui.label(
-                            RichText::new("v1.0.4 · RUST ⇄ BLOOD · P1..Pn")
-                                .font(FontId::new(12.0, FontFamily::Monospace))
-                                .color(TEXT_MUTED),
+                            RichText::new(concat!(
+                                "v",
+                                env!("CARGO_PKG_VERSION"),
+                                " · RUST ⇄ BLOOD · P1..Pn"
+                            ))
+                            .font(FontId::new(12.0, FontFamily::Monospace))
+                            .color(TEXT_MUTED),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             badge(ui, "BLOOD", self.toolchain.blood_available);
@@ -1044,7 +1048,11 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 700.0])
             .with_min_inner_size([720.0, 500.0])
-            .with_title("CRUSTYREDFORGE v1.0.2 — Rust ⇄ Blood"),
+            .with_title(concat!(
+                "CRUSTYREDFORGE v",
+                env!("CARGO_PKG_VERSION"),
+                " — Rust ⇄ Blood"
+            )),
         ..Default::default()
     };
     eframe::run_native(

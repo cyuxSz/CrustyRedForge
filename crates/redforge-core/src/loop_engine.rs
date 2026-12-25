@@ -4,8 +4,7 @@ use crate::ai_client::{
     AiConfig, TokenUsage, generate_candidates, repair_candidate, session_token_usage,
 };
 use crate::compiler::{
-    CompileArtifact, ToolchainStatus, cleanup_losing_candidates, compile_candidate,
-    compile_candidate_with_safety,
+    CompileArtifact, ToolchainStatus, cleanup_losing_candidates, compile_candidate_with_safety,
 };
 use crate::contract::{Backend, CandidateProposal, Language};
 use crate::corpus::{Corpus, CorpusConfig};
@@ -273,13 +272,15 @@ where
         Language::Blood => Backend::Blood,
     };
 
-    let base_art = compile_candidate(
+    let allow_unsafe = cfg.security_profile.allow_unsafe_rust();
+    let base_art = compile_candidate_with_safety(
         &base_dir,
         "redforge_baseline",
         cfg.baseline_language,
         base_backend,
         &baseline_code,
         toolchain.forge_available,
+        allow_unsafe,
     )
     .map_err(|e| format!("baseline compile failed: {e}"))?;
 
@@ -327,6 +328,19 @@ where
         work_dir: Some(base_dir),
         hw_digest: baseline_hw_digest.clone(),
     }];
+    let mut best_for_output_lang: Option<BeamEntry> = cfg
+        .output_language
+        .target_lang()
+        .and_then(|req| beam.iter().find(|b| b.lang == req).cloned());
+    let collect_keep_dirs = |beam: &[BeamEntry], best_target: &Option<BeamEntry>| -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = beam.iter().filter_map(|b| b.work_dir.clone()).collect();
+        if let Some(wd) = best_target.as_ref().and_then(|b| b.work_dir.clone())
+            && !dirs.contains(&wd)
+        {
+            dirs.push(wd);
+        }
+        dirs
+    };
     let mut history = Vec::new();
     const CONVERGENCE_PATIENCE: u32 = 2;
     const PERSISTENT_PATIENCE: u32 = 8;
@@ -345,14 +359,16 @@ where
     } else {
         cfg.generations.max(1)
     };
-    let allow_unsafe = cfg.security_profile.allow_unsafe_rust();
     let mut stagnant_gens: u32 = 0;
 
     type CandidatePrepErr = Box<(CandidateProposal, String, Vec<PathBuf>)>;
 
     for generation in 1..=total_generations {
         if is_cancelled() {
-            return Err("Evolution cycle cancelled by user".into());
+            if history.is_empty() {
+                return Err("Evolution cycle cancelled by user".into());
+            }
+            break;
         }
 
         emit(ProgressEvent::GenerationStarted {
@@ -437,6 +453,7 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
             &learned,
             &dead_ends,
             toolchain.blood_available,
+            allow_unsafe,
         )?;
 
         // Phase A (Parallel): Compile + Gate 1 Bit-Exact + Self-Healing Repair Loop
@@ -550,6 +567,7 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                                     &reason,
                                     gate1.shrunk_counterexample_hex.as_deref(),
                                     base_code_ref,
+                                    allow_unsafe,
                                 ) {
                                     Ok(fixed) => {
                                         if validate_repair_identity(&proposal, &fixed).is_ok() {
@@ -600,6 +618,7 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                                     &err_str,
                                     None,
                                     base_code_ref,
+                                    allow_unsafe,
                                 ) {
                                     Ok(fixed) => {
                                         if validate_repair_identity(&proposal, &fixed).is_ok() {
@@ -644,9 +663,12 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
         }
 
         if is_cancelled() {
-            let keep_dirs: Vec<PathBuf> = beam.iter().filter_map(|b| b.work_dir.clone()).collect();
+            let keep_dirs = collect_keep_dirs(&beam, &best_for_output_lang);
             cleanup_losing_candidates(&gen_created_dirs, &keep_dirs);
-            return Err("Evolution cycle cancelled by user".into());
+            if history.is_empty() {
+                return Err("Evolution cycle cancelled by user".into());
+            }
+            break;
         }
 
         for (prop, msg, _) in compile_errors {
@@ -663,13 +685,12 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
         let mut evaluated = Vec::with_capacity(prepared.len());
         let prev_best_score = beam[0].score;
         let prev_best_lang = beam[0].lang;
+        let mut cancelled_in_gen = false;
 
         for prep in prepared {
             if is_cancelled() {
-                let keep_dirs: Vec<PathBuf> =
-                    beam.iter().filter_map(|b| b.work_dir.clone()).collect();
-                cleanup_losing_candidates(&gen_created_dirs, &keep_dirs);
-                return Err("Evolution cycle cancelled by user".into());
+                cancelled_in_gen = true;
+                break;
             }
 
             let report = oracle.benchmark_gate2(
@@ -741,14 +762,23 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                     );
                 }
 
-                beam.push(BeamEntry {
+                let entry = BeamEntry {
                     lang: prep.proposal.language,
                     code: prep.proposal.source_code.clone(),
                     score: report.score_delta,
                     source_path: Some(prep.src_file.clone()),
                     work_dir: Some(prep.artifact.work_dir.clone()),
                     hw_digest: tel.hw.format_digest(),
-                });
+                };
+                if let Some(req) = cfg.output_language.target_lang()
+                    && entry.lang == req
+                    && best_for_output_lang
+                        .as_ref()
+                        .is_none_or(|prev| entry.score > prev.score)
+                {
+                    best_for_output_lang = Some(entry.clone());
+                }
+                beam.push(entry);
             }
 
             let ev = EvaluatedCandidate {
@@ -770,32 +800,41 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
         beam.dedup_by(|a, b| a.code == b.code && a.lang == b.lang);
         beam.truncate(cfg.beam_width.max(1));
 
-        // Clean up losing candidate directories from this generation, keeping only winning beam dirs
-        let keep_dirs: Vec<PathBuf> = beam.iter().filter_map(|b| b.work_dir.clone()).collect();
+        // Clean up losing candidate directories from this generation, keeping winning beam + requested output_lang champion dirs
+        let keep_dirs = collect_keep_dirs(&beam, &best_for_output_lang);
         cleanup_losing_candidates(&gen_created_dirs, &keep_dirs);
 
-        let gen_winner = evaluated
-            .iter()
-            .filter(|e| e.report.gate1.passed)
-            .max_by(|a, b| a.report.score_delta.total_cmp(&b.report.score_delta));
+        if !evaluated.is_empty() || !cancelled_in_gen {
+            let gen_winner = evaluated
+                .iter()
+                .filter(|e| e.report.gate1.passed)
+                .max_by(|a, b| a.report.score_delta.total_cmp(&b.report.score_delta));
 
-        let winner_id = gen_winner.map(|w| w.proposal.id.clone());
-        let winner_score = gen_winner
-            .map(|w| w.report.score_delta)
-            .unwrap_or(beam[0].score);
+            let winner_id = gen_winner.map(|w| w.proposal.id.clone());
+            let winner_score = gen_winner
+                .map(|w| w.report.score_delta)
+                .unwrap_or(beam[0].score);
+
+            let summary = GenerationSummary {
+                generation,
+                candidates: evaluated,
+                winner_id,
+                winner_score,
+            };
+            emit(ProgressEvent::GenerationFinished {
+                summary: summary.clone(),
+            });
+            history.push(summary);
+        }
+
+        if cancelled_in_gen {
+            if history.is_empty() {
+                return Err("Evolution cycle cancelled by user".into());
+            }
+            break;
+        }
+
         let improvement = beam[0].score - prev_best_score;
-
-        let summary = GenerationSummary {
-            generation,
-            candidates: evaluated,
-            winner_id,
-            winner_score,
-        };
-        emit(ProgressEvent::GenerationFinished {
-            summary: summary.clone(),
-        });
-        history.push(summary);
-
         if generation > 1 {
             if improvement < effective_min_delta {
                 stagnant_gens += 1;
@@ -811,7 +850,11 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
     let best = cfg
         .output_language
         .target_lang()
-        .and_then(|req| beam.iter().find(|b| b.lang == req))
+        .and_then(|req| {
+            best_for_output_lang
+                .as_ref()
+                .or_else(|| beam.iter().find(|b| b.lang == req))
+        })
         .unwrap_or(&beam[0]);
     let outcome = LoopOutcome {
         target_name: cfg.target_name.clone(),
