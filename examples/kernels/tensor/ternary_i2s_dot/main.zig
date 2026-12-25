@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const I2S_LUT: [256][4]i8 = blk: {
+    @setEvalBranchQuota(4000);
     var lut: [256][4]i8 = undefined;
     for (0..256) |b| {
         const bu: u8 = @intCast(b);
