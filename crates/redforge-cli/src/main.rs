@@ -123,6 +123,13 @@ enum Commands {
         report_json: Option<PathBuf>,
         #[arg(long)]
         report_md: Option<PathBuf>,
+        /// Gate 1/2 verification mode: `bit-exact` (default) or `float-tol`
+        #[arg(long, default_value = "bit-exact")]
+        oracle_mode: String,
+        #[arg(long, default_value_t = 1e-4)]
+        max_rel_err: f32,
+        #[arg(long, default_value_t = 1e-5)]
+        max_abs_err: f32,
     },
     /// Evaluate a single candidate file bit-for-bit against a baseline file (supports Rust, Blood, Zig, C, C++, Rattle)
     Evaluate {
@@ -142,6 +149,12 @@ enum Commands {
         security_profile: String,
         #[arg(long, default_value = "standard")]
         corpus_profile: String,
+        #[arg(long, default_value = "bit-exact")]
+        oracle_mode: String,
+        #[arg(long, default_value_t = 1e-4)]
+        max_rel_err: f32,
+        #[arg(long, default_value_t = 1e-5)]
+        max_abs_err: f32,
     },
     /// Safely clean temporary build directories & stale .shared_target artifacts without touching user source files or SQLite memory
     Clean {
@@ -197,6 +210,22 @@ fn parse_corpus_profile(s: &str) -> CorpusProfile {
         "stress" | "dos" => CorpusProfile::Stress,
         "tensor" | "ml" => CorpusProfile::Tensor,
         _ => CorpusProfile::Standard,
+    }
+}
+
+fn parse_oracle_mode(
+    s: &str,
+    max_rel_err: f32,
+    max_abs_err: f32,
+) -> redforge_core::oracle::OracleMode {
+    match s.to_ascii_lowercase().as_str() {
+        "float-tol" | "float_tol" | "bounded" | "bounded_float_tolerance" => {
+            redforge_core::oracle::OracleMode::BoundedFloatTolerance {
+                max_rel_err,
+                max_abs_err,
+            }
+        }
+        _ => redforge_core::oracle::OracleMode::BitExactSha256,
     }
 }
 
@@ -278,6 +307,9 @@ fn main() {
             workdir,
             report_json,
             report_md,
+            oracle_mode,
+            max_rel_err,
+            max_abs_err,
         } => {
             let parsed_langs = parse_lang_csv(&langs);
             let languages = if parsed_langs.is_empty() {
@@ -313,6 +345,7 @@ fn main() {
                     ..Default::default()
                 },
                 weights: ScoreWeights::default(),
+                oracle_mode: parse_oracle_mode(&oracle_mode, max_rel_err, max_abs_err),
             };
             let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
             match run_arena(&arena_cfg, &ai_cfg, &source_entries) {
@@ -581,6 +614,9 @@ fn main() {
             bench_scale,
             security_profile,
             corpus_profile,
+            oracle_mode,
+            max_rel_err,
+            max_abs_err,
         } => {
             let tc = ToolchainStatus::detect();
             let base_lang = Language::from_path(&baseline);
@@ -592,6 +628,7 @@ fn main() {
                 .filter(|b| b.is_compatible_with(cand_lang))
                 .unwrap_or_else(|| adapter_for(cand_lang).default_backend(&tc));
             let allow_unsafe = parse_security_profile(&security_profile).allow_unsafe_rust();
+            let mode = parse_oracle_mode(&oracle_mode, max_rel_err, max_abs_err);
 
             let base_code = std::fs::read_to_string(&baseline).unwrap_or_else(|e| {
                 eprintln!("failed reading baseline: {e}");
@@ -650,13 +687,14 @@ fn main() {
                 std::process::exit(1);
             });
 
-            let gate1 = oracle.verify_gate1_with_policy(
+            let gate1 = oracle.verify_gate1_with_mode(
                 cand_art.gate1_binary(),
                 &corpus,
                 cand_lang,
                 !allow_unsafe,
+                mode,
             );
-            let report = oracle.benchmark_gate2_with_quality(
+            let report = oracle.benchmark_gate2_with_mode(
                 &cand_art.binary_path,
                 Some(&cand_art.work_dir),
                 cand_lang,
@@ -668,6 +706,7 @@ fn main() {
                 gate1,
                 cand_art.budget_warnings.clone(),
                 cand_art.warning_count,
+                mode,
             );
             let out = serde_json::json!({
                 "language": cand_lang.as_str(),

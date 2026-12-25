@@ -1,0 +1,125 @@
+name: CrustyRedForge Tensor Kernels CPU Benchmark CI
+
+on:
+  push:
+    branches: [exp/tensor-kernels]
+  pull_request:
+    branches: [main, exp/tensor-kernels]
+  workflow_dispatch:
+
+jobs:
+  tensor-kernels-cpu:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system tools (Clang, GCC, LLD, GNU time, Bubblewrap)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang gcc g++ lld time xz-utils bubblewrap
+
+      - name: Cache Forge store, Zig & Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.forge/store
+            ~/.local/zig-linux-x86_64-0.14.0
+            ~/.cargo/registry
+          key: redforge-tensor-${{ runner.os }}-${{ hashFiles('Cargo.toml') }}
+          restore-keys: redforge-tensor-${{ runner.os }}-
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Forge compiler
+        run: |
+          if [ ! -x "$HOME/.forge/bin/forge" ]; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh
+          fi
+          echo "$HOME/.forge/bin" >> $GITHUB_PATH
+
+      - name: Install Zig 0.14.0
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          if [ ! -x "$HOME/.local/zig-linux-x86_64-0.14.0/zig" ]; then
+            curl -fsSL https://ziglang.org/download/0.14.0/zig-linux-x86_64-0.14.0.tar.xz -o /tmp/zig.tar.xz
+            tar -xf /tmp/zig.tar.xz -C "$HOME/.local"
+            rm -f /tmp/zig.tar.xz
+          fi
+          ln -sf "$HOME/.local/zig-linux-x86_64-0.14.0/zig" "$HOME/.local/bin/zig"
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+      - name: Run Clippy & Dual-Oracle / Tensor Unit Tests
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --lib -p redforge-core
+
+      - name: Build redforge-cli
+        run: cargo build --release -p redforge-cli
+
+      - name: Arena 1 — ternary_i2s_dot (BitNet 1.58-bit I2_S, BitExactSha256)
+        run: |
+          ./target/release/redforge arena \
+            --target examples/kernels/tensor/ternary_i2s_dot/rust_baseline.rs \
+            --name ternary_i2s_dot \
+            --corpus-profile tensor \
+            --oracle-mode bit-exact \
+            --entry rust:forge:examples/kernels/tensor/ternary_i2s_dot/rust_swar_lut.rs \
+            --entry rust:llvm:examples/kernels/tensor/ternary_i2s_dot/rust_swar_lut.rs \
+            --entry zig:zig-fast:examples/kernels/tensor/ternary_i2s_dot/main.zig \
+            --entry c:clang:examples/kernels/tensor/ternary_i2s_dot/main.c \
+            --security-profile strict \
+            --bench-runs 7 \
+            --bench-scale 15 \
+            --workdir /tmp/rf_ci_tensor_1 \
+            --report-md tensor_arena_ternary_i2s.md \
+            --report-json tensor_arena_ternary_i2s.json
+
+      - name: Arena 2 — q4_0_dequant_dot (Q4_0 x Q8_0, BoundedFloatTolerance)
+        run: |
+          ./target/release/redforge arena \
+            --target examples/kernels/tensor/q4_0_dequant_dot/rust_baseline.rs \
+            --name q4_0_dequant_dot \
+            --corpus-profile tensor \
+            --oracle-mode float-tol \
+            --max-rel-err 1e-4 \
+            --max-abs-err 1e-5 \
+            --entry rust:forge:examples/kernels/tensor/q4_0_dequant_dot/rust_int_block.rs \
+            --entry rust:llvm:examples/kernels/tensor/q4_0_dequant_dot/rust_int_block.rs \
+            --entry zig:zig-fast:examples/kernels/tensor/q4_0_dequant_dot/main.zig \
+            --entry c:clang:examples/kernels/tensor/q4_0_dequant_dot/main.c \
+            --security-profile strict \
+            --bench-runs 7 \
+            --bench-scale 15 \
+            --workdir /tmp/rf_ci_tensor_2 \
+            --report-md tensor_arena_q4_0.md \
+            --report-json tensor_arena_q4_0.json
+
+      - name: Arena 3 — moe_topk_router (MoE Top-4 Gating, BoundedFloatTolerance)
+        run: |
+          ./target/release/redforge arena \
+            --target examples/kernels/tensor/moe_topk_router/rust_baseline.rs \
+            --name moe_topk_router \
+            --corpus-profile tensor \
+            --oracle-mode float-tol \
+            --max-rel-err 1e-4 \
+            --max-abs-err 1e-5 \
+            --entry rust:forge:examples/kernels/tensor/moe_topk_router/rust_stack_topk.rs \
+            --entry rust:llvm:examples/kernels/tensor/moe_topk_router/rust_stack_topk.rs \
+            --entry zig:zig-fast:examples/kernels/tensor/moe_topk_router/main.zig \
+            --entry c:clang:examples/kernels/tensor/moe_topk_router/main.c \
+            --security-profile strict \
+            --bench-runs 7 \
+            --bench-scale 15 \
+            --workdir /tmp/rf_ci_tensor_3 \
+            --report-md tensor_arena_moe_topk.md \
+            --report-json tensor_arena_moe_topk.json
+
+      - name: Upload Tensor Arena Benchmark Artifacts (Zero Secrets)
+        uses: actions/upload-artifact@v4
+        with:
+          name: tensor-arena-cpu-reports
+          path: |
+            tensor_arena_*.md
+            tensor_arena_*.json

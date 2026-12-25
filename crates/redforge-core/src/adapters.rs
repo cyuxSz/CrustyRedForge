@@ -392,6 +392,9 @@ fn compile_c_family(
                     "-o",
                 ])
                 .arg(&asan_bin);
+            if !cfg!(windows) {
+                asan_cmd.arg("-lm");
+            }
             crate::compiler::strip_secret_env_vars(&mut asan_cmd);
             let asan_out = asan_cmd.output()?;
             let diag = format!(
@@ -432,7 +435,7 @@ fn compile_c_family(
         ])
         .arg(&opt_bin);
     if !cfg!(windows) {
-        opt_cmd.arg("-s");
+        opt_cmd.args(["-lm", "-s"]);
     }
     crate::compiler::strip_secret_env_vars(&mut opt_cmd);
     let opt_out = opt_cmd.output()?;

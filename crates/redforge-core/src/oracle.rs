@@ -109,6 +109,7 @@ pub struct BaselineOracle {
     gate1_wire: Vec<u8>,
     bench_wire: Vec<u8>,
     expected_bench_sha256: String,
+    expected_bench_raw: Option<Vec<u8>>,
     shared_gate1_in: Option<TempInputFile>,
     shared_bench_in: Option<TempInputFile>,
 }
@@ -751,7 +752,10 @@ impl BaselineOracle {
         )?;
 
         let expected_bench_sha256 = sha256_hex(&bench_raw);
-        let expected_raw = expected_raw.unwrap_or(bench_raw);
+        let (expected_raw, expected_bench_raw) = match expected_raw {
+            Some(g1) => (g1, Some(bench_raw)),
+            None => (bench_raw, None),
+        };
         let expected_frames = decode_frames(&expected_raw)?;
         if expected_frames.len() != corpus.frames.len() {
             return Err(format!(
@@ -773,6 +777,7 @@ impl BaselineOracle {
             gate1_wire,
             bench_wire,
             expected_bench_sha256,
+            expected_bench_raw,
             shared_gate1_in,
             shared_bench_in,
         })
@@ -941,6 +946,39 @@ impl BaselineOracle {
         budget_warnings: Vec<String>,
         warning_count: u32,
     ) -> EvalReport {
+        self.benchmark_gate2_with_mode(
+            candidate_bin,
+            work_dir,
+            language,
+            binary_bytes,
+            corpus,
+            warmup,
+            iterations,
+            weights,
+            gate1,
+            budget_warnings,
+            warning_count,
+            OracleMode::BitExactSha256,
+        )
+    }
+
+    /// Gate 2 with explicit `OracleMode` verification on the optimized Gate 2 binary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn benchmark_gate2_with_mode(
+        &self,
+        candidate_bin: &Path,
+        work_dir: Option<&Path>,
+        language: Language,
+        binary_bytes: u64,
+        corpus: &Corpus,
+        warmup: usize,
+        iterations: usize,
+        weights: &ScoreWeights,
+        mut gate1: Gate1Result,
+        budget_warnings: Vec<String>,
+        warning_count: u32,
+        mode: OracleMode,
+    ) -> EvalReport {
         if !gate1.passed {
             return EvalReport {
                 gate1,
@@ -968,21 +1006,60 @@ impl BaselineOracle {
             budget_warnings,
         ) {
             Ok((bench_out, mut telemetry)) => {
-                if sha256_hex(&bench_out) != self.expected_bench_sha256 {
-                    return EvalReport {
-                        gate1: Gate1Result {
-                            passed: false,
-                            output_sha256: sha256_hex(&bench_out),
-                            frames_checked: corpus.frames.len(),
-                            failure_reason: Some(
-                                "non-deterministic output during benchmark".into(),
-                            ),
-                            shrunk_counterexample_hex: None,
-                            float_telemetry: None,
-                        },
-                        telemetry: None,
-                        score_delta: -100.0,
-                    };
+                match mode {
+                    OracleMode::BitExactSha256 => {
+                        if sha256_hex(&bench_out) != self.expected_bench_sha256 {
+                            return EvalReport {
+                                gate1: Gate1Result {
+                                    passed: false,
+                                    output_sha256: sha256_hex(&bench_out),
+                                    frames_checked: corpus.frames.len(),
+                                    failure_reason: Some(
+                                        "non-deterministic output during benchmark".into(),
+                                    ),
+                                    shrunk_counterexample_hex: None,
+                                    float_telemetry: None,
+                                },
+                                telemetry: None,
+                                score_delta: -100.0,
+                            };
+                        }
+                    }
+                    OracleMode::BoundedFloatTolerance {
+                        max_rel_err,
+                        max_abs_err,
+                    } => {
+                        let exp_ref = self
+                            .expected_bench_raw
+                            .as_deref()
+                            .unwrap_or(&self.expected_raw);
+                        match verify_f32_stream_tolerance(
+                            exp_ref,
+                            &bench_out,
+                            max_rel_err,
+                            max_abs_err,
+                        ) {
+                            Ok(ft) => {
+                                gate1.float_telemetry = Some(ft);
+                            }
+                            Err(reason) => {
+                                return EvalReport {
+                                    gate1: Gate1Result {
+                                        passed: false,
+                                        output_sha256: sha256_hex(&bench_out),
+                                        frames_checked: corpus.frames.len(),
+                                        failure_reason: Some(format!(
+                                            "Gate 2 float tolerance failure: {reason}"
+                                        )),
+                                        shrunk_counterexample_hex: None,
+                                        float_telemetry: None,
+                                    },
+                                    telemetry: None,
+                                    score_delta: -100.0,
+                                };
+                            }
+                        }
+                    }
                 }
                 telemetry.warning_count = warning_count;
                 let base_rss = self.baseline_telemetry.hw.peak_rss_kb;

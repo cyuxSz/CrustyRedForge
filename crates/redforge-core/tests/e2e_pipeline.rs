@@ -1143,6 +1143,7 @@ fn arena_multilanguage_differential_e2e_and_mcp_arena_tool() {
             profile: Default::default(),
         },
         weights: ScoreWeights::default(),
+        oracle_mode: Default::default(),
     };
 
     let report = run_arena(&arena_cfg, &AiConfig::from_env(true, None), &entries)
