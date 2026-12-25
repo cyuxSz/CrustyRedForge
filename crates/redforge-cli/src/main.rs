@@ -143,6 +143,34 @@ enum Commands {
         #[arg(long, default_value = "standard")]
         corpus_profile: String,
     },
+    /// Gate 2.5: automated Rust compiler flag & PGO recompilation sweep (`target-cpu=native`, `lto=fat`, PGO) with SHA-256 verification
+    Sweep {
+        #[arg(long)]
+        target: PathBuf,
+        #[arg(long, default_value = "gate25_target")]
+        name: String,
+        #[arg(long, default_value = "strict")]
+        security_profile: String,
+        #[arg(long, default_value = "standard")]
+        corpus_profile: String,
+        #[arg(long)]
+        corpus_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 7)]
+        bench_runs: usize,
+        #[arg(long, default_value_t = 1)]
+        bench_scale: usize,
+        #[arg(long, default_value_t = 15000)]
+        timeout_ms: u64,
+        /// Skip 2-stage Profile-Guided Optimization even if `llvm-profdata` is installed
+        #[arg(long)]
+        no_pgo: bool,
+        #[arg(long, alias = "workspace", default_value = ".redforge_sweep_tmp")]
+        workdir: PathBuf,
+        #[arg(long)]
+        report_json: Option<PathBuf>,
+        #[arg(long)]
+        report_md: Option<PathBuf>,
+    },
     /// Safely clean temporary build directories & stale .shared_target artifacts without touching user source files or SQLite memory
     Clean {
         #[arg(long, alias = "workspace", default_value = ".redforge_tmp")]
@@ -740,6 +768,59 @@ fn main() {
                 std::process::exit(1);
             }
         },
+        Commands::Sweep {
+            target,
+            name,
+            security_profile,
+            corpus_profile,
+            corpus_dir,
+            bench_runs,
+            bench_scale,
+            timeout_ms,
+            no_pgo,
+            workdir,
+            report_json,
+            report_md,
+        } => {
+            let cfg = redforge_core::gate25::Gate25Config {
+                target_name: name,
+                source_path: target,
+                workspace_dir: workdir,
+                security_profile: parse_security_profile(&security_profile),
+                corpus: CorpusConfig {
+                    custom_corpus_dir: corpus_dir,
+                    profile: parse_corpus_profile(&corpus_profile),
+                    ..Default::default()
+                },
+                warmup_runs: 1,
+                bench_runs: bench_runs.max(1),
+                bench_scale: bench_scale.max(1),
+                timeout_ms,
+                weights: ScoreWeights::default(),
+                enable_pgo: !no_pgo,
+            };
+            match redforge_core::gate25::run_gate25_sweep(&cfg) {
+                Ok(report) => {
+                    let md = report.to_markdown();
+                    println!("{md}");
+                    if let Some(p) = report_md
+                        && let Err(e) = std::fs::write(&p, &md)
+                    {
+                        eprintln!("failed writing sweep Markdown: {e}");
+                    }
+                    if let Some(p) = report_json
+                        && let Ok(js) = serde_json::to_string_pretty(&report)
+                        && let Err(e) = std::fs::write(&p, js)
+                    {
+                        eprintln!("failed writing sweep JSON: {e}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("REDFORGE SWEEP ERROR: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Commands::Mcp { db } => {
             if let Err(e) = run_mcp_stdio_server(db) {
                 eprintln!("MCP server error: {e}");

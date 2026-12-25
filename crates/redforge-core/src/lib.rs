@@ -6,6 +6,7 @@ pub mod arena;
 pub mod compiler;
 pub mod contract;
 pub mod corpus;
+pub mod gate25;
 pub mod loop_engine;
 pub mod mcp;
 pub mod memory;
