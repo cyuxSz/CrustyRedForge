@@ -50,6 +50,12 @@ enum Commands {
         bench_runs: usize,
         #[arg(long, default_value_t = 1)]
         bench_scale: usize,
+        /// Relentless optimization mode: raises patience (8), lowers convergence delta (0.25), and runs up to max(generations, 25) rounds until convergence or Ctrl+C
+        #[arg(long)]
+        persistent: bool,
+        /// Security profile: `strict` (default, #![forbid(unsafe_code)] + all security invariants) or `relaxed` (permits unsafe/SIMD max-perf while keeping Gate 1 bit-exact SHA-256)
+        #[arg(long, default_value = "strict")]
+        security_profile: String,
         #[arg(long, default_value_t = 15000)]
         timeout_ms: u64,
         #[arg(long)]
@@ -108,6 +114,8 @@ fn main() {
             max_repairs,
             bench_runs,
             bench_scale,
+            persistent,
+            security_profile,
             timeout_ms,
             corpus_dir,
             candidates_file,
@@ -120,8 +128,16 @@ fn main() {
                 Some("rust") => Language::Rust,
                 _ => Language::from_path(&target),
             };
-            let mut corpus_cfg = CorpusConfig::default();
-            corpus_cfg.custom_corpus_dir = corpus_dir;
+            let sec_profile = match security_profile.to_ascii_lowercase().as_str() {
+                "relaxed" | "unsafe" | "max-perf" => {
+                    redforge_core::loop_engine::SecurityProfile::Relaxed
+                }
+                _ => redforge_core::loop_engine::SecurityProfile::Strict,
+            };
+            let corpus_cfg = CorpusConfig {
+                custom_corpus_dir: corpus_dir,
+                ..Default::default()
+            };
 
             let cfg = LoopConfig {
                 target_name: name,
@@ -136,6 +152,8 @@ fn main() {
                 warmup_runs: 1,
                 bench_runs,
                 bench_scale: bench_scale.max(1),
+                persistent,
+                security_profile: sec_profile,
                 timeout_ms,
                 corpus: corpus_cfg,
                 weights: ScoreWeights::default(),

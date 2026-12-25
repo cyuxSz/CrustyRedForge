@@ -298,6 +298,18 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 warmup_runs: 1,
                 bench_runs: 5,
                 bench_scale: 1,
+                persistent: args
+                    .get("persistent")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                security_profile: match args
+                    .get("security_profile")
+                    .and_then(Value::as_str)
+                    .unwrap_or("strict")
+                {
+                    "relaxed" => crate::loop_engine::SecurityProfile::Relaxed,
+                    _ => crate::loop_engine::SecurityProfile::Strict,
+                },
                 timeout_ms: 15_000,
                 corpus: CorpusConfig::default(),
                 weights: ScoreWeights::default(),

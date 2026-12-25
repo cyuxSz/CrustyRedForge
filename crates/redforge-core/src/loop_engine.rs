@@ -5,6 +5,7 @@ use crate::ai_client::{
 };
 use crate::compiler::{
     CompileArtifact, ToolchainStatus, cleanup_losing_candidates, compile_candidate,
+    compile_candidate_with_safety,
 };
 use crate::contract::{Backend, CandidateProposal, Language};
 use crate::corpus::{Corpus, CorpusConfig};
@@ -19,6 +20,31 @@ use std::thread;
 
 fn default_bench_scale() -> usize {
     1
+}
+
+/// Controls security boundaries during evolutionary optimization.
+/// - `Strict` (default): enforces `#![forbid(unsafe_code)]`, `-F unsafe-code`, and all security invariants.
+/// - `Relaxed`: permits `unsafe` Rust / low-level SIMD intrinsics for maximum throughput while still
+///   requiring 100% bit-for-bit Gate 1 SHA-256 equivalence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecurityProfile {
+    #[default]
+    Strict,
+    Relaxed,
+}
+
+impl SecurityProfile {
+    pub fn allow_unsafe_rust(self) -> bool {
+        matches!(self, Self::Relaxed)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Relaxed => "relaxed",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +62,10 @@ pub struct LoopConfig {
     pub bench_runs: usize,
     #[serde(default = "default_bench_scale")]
     pub bench_scale: usize,
+    #[serde(default)]
+    pub persistent: bool,
+    #[serde(default)]
+    pub security_profile: SecurityProfile,
     pub timeout_ms: u64,
     pub corpus: CorpusConfig,
     pub weights: ScoreWeights,
@@ -77,6 +107,7 @@ pub struct LoopOutcome {
 }
 
 /// Real-time progress events consumed by `redforge-ui` or streaming CLI loggers.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ProgressEvent {
     BaselineEstablished {
@@ -265,16 +296,35 @@ where
     }];
     let mut history = Vec::new();
     const CONVERGENCE_PATIENCE: u32 = 2;
+    const PERSISTENT_PATIENCE: u32 = 8;
+    let patience = if cfg.persistent {
+        PERSISTENT_PATIENCE
+    } else {
+        CONVERGENCE_PATIENCE
+    };
+    let effective_min_delta = if cfg.persistent {
+        cfg.convergence_min_delta.min(0.25)
+    } else {
+        cfg.convergence_min_delta
+    };
+    let total_generations = if cfg.persistent {
+        cfg.generations.max(25)
+    } else {
+        cfg.generations.max(1)
+    };
+    let allow_unsafe = cfg.security_profile.allow_unsafe_rust();
     let mut stagnant_gens: u32 = 0;
 
-    for generation in 1..=cfg.generations {
+    type CandidatePrepErr = Box<(CandidateProposal, String, Vec<PathBuf>)>;
+
+    for generation in 1..=total_generations {
         if is_cancelled() {
             return Err("Evolution cycle cancelled by user".into());
         }
 
         emit(ProgressEvent::GenerationStarted {
             generation,
-            total_generations: cfg.generations,
+            total_generations,
         });
 
         let learned = memory.top_rules(8).unwrap_or_default();
@@ -302,8 +352,24 @@ where
             })
             .unwrap_or_default();
 
+        let mode_note = match (cfg.persistent, cfg.security_profile) {
+            (true, SecurityProfile::Relaxed) => {
+                "Mode: PERSISTENT + RELAXED SECURITY (relentless max-perf optimization; unsafe/SIMD allowed; Gate 1 bit-exact SHA-256 still mandatory)"
+            }
+            (true, SecurityProfile::Strict) => {
+                "Mode: PERSISTENT + STRICT SECURITY (relentless optimization while preserving #![forbid(unsafe_code)] and all security/bounds/Unicode invariants)"
+            }
+            (false, SecurityProfile::Relaxed) => {
+                "Mode: STANDARD + RELAXED SECURITY (unsafe/SIMD allowed; Gate 1 bit-exact SHA-256 mandatory)"
+            }
+            (false, SecurityProfile::Strict) => {
+                "Mode: STANDARD + STRICT SECURITY (#![forbid(unsafe_code)], preserve all security/bounds/Unicode invariants)"
+            }
+        };
+
         let telemetry_summary = format!(
-            "Baseline: median={:.3}ms (p95={:.3}ms, std={:.3}ms), bin={}B, hw=[{}]\n\
+            "{mode_note}\n\
+Baseline: median={:.3}ms (p95={:.3}ms, std={:.3}ms), bin={}B, hw=[{}]\n\
 Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
             oracle.baseline_telemetry.median_ms,
             oracle.baseline_telemetry.p95_ms,
@@ -331,125 +397,118 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
         let mut compile_errors: Vec<(CandidateProposal, String, Vec<PathBuf>)> = Vec::new();
         let mut prepared: Vec<PreparedCandidate> = Vec::new();
 
-        let results: Vec<Result<PreparedCandidate, (CandidateProposal, String, Vec<PathBuf>)>> =
-            thread::scope(|s| {
-                let mut handles = Vec::new();
-                for initial_proposal in batch.candidates {
-                    let ws = cfg.workspace_dir.clone();
-                    let forge_ok = toolchain.forge_available;
-                    let blood_ok = toolchain.blood_available;
-                    let max_repairs = cfg.max_repair_attempts;
-                    let oracle_ref = &oracle;
-                    let corpus_ref = &corpus;
-                    let ai_ref = ai_cfg;
-                    let base_code_ref = &baseline_code;
-                    let emitter_clone = Arc::clone(&emitter);
-                    let cancel_clone = Arc::clone(&cancel_flag);
+        let results: Vec<Result<PreparedCandidate, CandidatePrepErr>> = thread::scope(|s| {
+            let mut handles = Vec::new();
+            for initial_proposal in batch.candidates {
+                let ws = cfg.workspace_dir.clone();
+                let forge_ok = toolchain.forge_available;
+                let blood_ok = toolchain.blood_available;
+                let max_repairs = cfg.max_repair_attempts;
+                let oracle_ref = &oracle;
+                let corpus_ref = &corpus;
+                let ai_ref = ai_cfg;
+                let base_code_ref = &baseline_code;
+                let emitter_clone = Arc::clone(&emitter);
+                let cancel_clone = Arc::clone(&cancel_flag);
 
-                    handles.push(s.spawn(move || {
-                        let emit_local = |ev: ProgressEvent| {
-                            if let Ok(mut cb) = emitter_clone.lock() {
-                                cb(ev);
-                            }
-                        };
+                handles.push(s.spawn(move || {
+                    let emit_local = |ev: ProgressEvent| {
+                        if let Ok(mut cb) = emitter_clone.lock() {
+                            cb(ev);
+                        }
+                    };
 
-                        let mut proposal = initial_proposal;
-                        let mut created_dirs = Vec::new();
-                        if proposal.language == Language::Blood && !blood_ok {
-                            return Err((
+                    let mut proposal = initial_proposal;
+                    let mut created_dirs = Vec::new();
+                    if proposal.language == Language::Blood && !blood_ok {
+                        return Err(Box::new((
+                            proposal,
+                            "blood compiler not installed on host".into(),
+                            created_dirs,
+                        )));
+                    }
+
+                    let mut attempt: u32 = 0;
+                    loop {
+                        if cancel_clone.load(Ordering::Relaxed) {
+                            return Err(Box::new((
                                 proposal,
-                                "blood compiler not installed on host".into(),
+                                "cancelled by user".into(),
                                 created_dirs,
-                            ));
+                            )));
                         }
 
-                        let mut attempt: u32 = 0;
-                        loop {
-                            if cancel_clone.load(Ordering::Relaxed) {
-                                return Err((proposal, "cancelled by user".into(), created_dirs));
-                            }
+                        let cand_dir =
+                            ws.join(format!("gen_{generation}_{}_r{attempt}", proposal.id));
+                        created_dirs.push(cand_dir.clone());
+                        let crate_name =
+                            format!("rf_g{}_{}", generation, proposal.id.to_lowercase());
+                        let src_file = match proposal.language {
+                            Language::Rust => cand_dir.join("src/main.rs"),
+                            Language::Blood => cand_dir.join("src/main.blood"),
+                        };
 
-                            let cand_dir =
-                                ws.join(format!("gen_{generation}_{}_r{attempt}", proposal.id));
-                            created_dirs.push(cand_dir.clone());
-                            let crate_name =
-                                format!("rf_g{}_{}", generation, proposal.id.to_lowercase());
-                            let src_file = match proposal.language {
-                                Language::Rust => cand_dir.join("src/main.rs"),
-                                Language::Blood => cand_dir.join("src/main.blood"),
-                            };
+                        match compile_candidate_with_safety(
+                            &cand_dir,
+                            &crate_name,
+                            proposal.language,
+                            proposal.backend,
+                            &proposal.source_code,
+                            forge_ok,
+                            allow_unsafe,
+                        ) {
+                            Ok(artifact) => {
+                                emit_local(ProgressEvent::CandidateCompiled {
+                                    generation,
+                                    id: proposal.id.clone(),
+                                    language: proposal.language.as_str().into(),
+                                    compiler_used: artifact.compiler_used.clone(),
+                                    compile_ms: artifact.compile_ms,
+                                });
 
-                            match compile_candidate(
-                                &cand_dir,
-                                &crate_name,
-                                proposal.language,
-                                proposal.backend,
-                                &proposal.source_code,
-                                forge_ok,
-                            ) {
-                                Ok(artifact) => {
-                                    emit_local(ProgressEvent::CandidateCompiled {
-                                        generation,
-                                        id: proposal.id.clone(),
-                                        language: proposal.language.as_str().into(),
-                                        compiler_used: artifact.compiler_used.clone(),
-                                        compile_ms: artifact.compile_ms,
+                                let gate1 =
+                                    oracle_ref.verify_gate1(&artifact.binary_path, corpus_ref);
+                                if gate1.passed
+                                    || attempt >= max_repairs
+                                    || !ai_ref.has_live_llm()
+                                    || cancel_clone.load(Ordering::Relaxed)
+                                {
+                                    return Ok(PreparedCandidate {
+                                        proposal,
+                                        artifact,
+                                        src_file,
+                                        gate1,
+                                        repair_attempts: attempt,
+                                        created_dirs,
                                     });
+                                }
 
-                                    let gate1 =
-                                        oracle_ref.verify_gate1(&artifact.binary_path, corpus_ref);
-                                    if gate1.passed
-                                        || attempt >= max_repairs
-                                        || !ai_ref.has_live_llm()
-                                        || cancel_clone.load(Ordering::Relaxed)
-                                    {
-                                        return Ok(PreparedCandidate {
-                                            proposal,
-                                            artifact,
-                                            src_file,
-                                            gate1,
-                                            repair_attempts: attempt,
-                                            created_dirs,
-                                        });
-                                    }
+                                // Gate 1 failed and we have repair turns remaining
+                                let reason = gate1
+                                    .failure_reason
+                                    .clone()
+                                    .unwrap_or_else(|| "bit-for-bit divergence".into());
+                                attempt += 1;
+                                emit_local(ProgressEvent::CandidateRepairing {
+                                    generation,
+                                    id: proposal.id.clone(),
+                                    attempt,
+                                    reason: reason.clone(),
+                                });
 
-                                    // Gate 1 failed and we have repair turns remaining
-                                    let reason = gate1
-                                        .failure_reason
-                                        .clone()
-                                        .unwrap_or_else(|| "bit-for-bit divergence".into());
-                                    attempt += 1;
-                                    emit_local(ProgressEvent::CandidateRepairing {
-                                        generation,
-                                        id: proposal.id.clone(),
-                                        attempt,
-                                        reason: reason.clone(),
-                                    });
-
-                                    match repair_candidate(
-                                        ai_ref,
-                                        &proposal,
-                                        attempt,
-                                        "GATE_1_BIT_MISMATCH",
-                                        &reason,
-                                        gate1.shrunk_counterexample_hex.as_deref(),
-                                        base_code_ref,
-                                    ) {
-                                        Ok(fixed) => {
-                                            if validate_repair_identity(&proposal, &fixed).is_ok() {
-                                                proposal = fixed;
-                                            } else {
-                                                return Ok(PreparedCandidate {
-                                                    proposal,
-                                                    artifact,
-                                                    src_file,
-                                                    gate1,
-                                                    repair_attempts: attempt,
-                                                    created_dirs,
-                                                });
-                                            }
-                                        }
-                                        Err(_) => {
+                                match repair_candidate(
+                                    ai_ref,
+                                    &proposal,
+                                    attempt,
+                                    "GATE_1_BIT_MISMATCH",
+                                    &reason,
+                                    gate1.shrunk_counterexample_hex.as_deref(),
+                                    base_code_ref,
+                                ) {
+                                    Ok(fixed) => {
+                                        if validate_repair_identity(&proposal, &fixed).is_ok() {
+                                            proposal = fixed;
+                                        } else {
                                             return Ok(PreparedCandidate {
                                                 proposal,
                                                 artifact,
@@ -460,55 +519,68 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                                             });
                                         }
                                     }
-                                }
-                                Err(err) => {
-                                    let err_str = err.to_string();
-                                    if attempt >= max_repairs
-                                        || !ai_ref.has_live_llm()
-                                        || cancel_clone.load(Ordering::Relaxed)
-                                    {
-                                        return Err((proposal, err_str, created_dirs));
+                                    Err(_) => {
+                                        return Ok(PreparedCandidate {
+                                            proposal,
+                                            artifact,
+                                            src_file,
+                                            gate1,
+                                            repair_attempts: attempt,
+                                            created_dirs,
+                                        });
                                     }
-                                    attempt += 1;
-                                    emit_local(ProgressEvent::CandidateRepairing {
-                                        generation,
-                                        id: proposal.id.clone(),
-                                        attempt,
-                                        reason: "compile error".into(),
-                                    });
-                                    match repair_candidate(
-                                        ai_ref,
-                                        &proposal,
-                                        attempt,
-                                        "COMPILE_ERROR",
-                                        &err_str,
-                                        None,
-                                        base_code_ref,
-                                    ) {
-                                        Ok(fixed) => {
-                                            if validate_repair_identity(&proposal, &fixed).is_ok() {
-                                                proposal = fixed;
-                                            } else {
-                                                return Err((
-                                                    proposal,
-                                                    format!("{err_str} (repair drifted identity)"),
-                                                    created_dirs,
-                                                ));
-                                            }
+                                }
+                            }
+                            Err(err) => {
+                                let err_str = err.to_string();
+                                if attempt >= max_repairs
+                                    || !ai_ref.has_live_llm()
+                                    || cancel_clone.load(Ordering::Relaxed)
+                                {
+                                    return Err(Box::new((proposal, err_str, created_dirs)));
+                                }
+                                attempt += 1;
+                                emit_local(ProgressEvent::CandidateRepairing {
+                                    generation,
+                                    id: proposal.id.clone(),
+                                    attempt,
+                                    reason: "compile error".into(),
+                                });
+                                match repair_candidate(
+                                    ai_ref,
+                                    &proposal,
+                                    attempt,
+                                    "COMPILE_ERROR",
+                                    &err_str,
+                                    None,
+                                    base_code_ref,
+                                ) {
+                                    Ok(fixed) => {
+                                        if validate_repair_identity(&proposal, &fixed).is_ok() {
+                                            proposal = fixed;
+                                        } else {
+                                            return Err(Box::new((
+                                                proposal,
+                                                format!("{err_str} (repair drifted identity)"),
+                                                created_dirs,
+                                            )));
                                         }
-                                        Err(_) => return Err((proposal, err_str, created_dirs)),
+                                    }
+                                    Err(_) => {
+                                        return Err(Box::new((proposal, err_str, created_dirs)));
                                     }
                                 }
                             }
                         }
-                    }));
-                }
+                    }
+                }));
+            }
 
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("worker thread panicked"))
-                    .collect()
-            });
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("worker thread panicked"))
+                .collect()
+        });
 
         let mut gen_created_dirs: Vec<PathBuf> = Vec::new();
         for res in results {
@@ -517,7 +589,8 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                     gen_created_dirs.extend(p.created_dirs.iter().cloned());
                     prepared.push(p);
                 }
-                Err((prop, msg, dirs)) => {
+                Err(boxed) => {
+                    let (prop, msg, dirs) = *boxed;
                     gen_created_dirs.extend(dirs.iter().cloned());
                     compile_errors.push((prop, msg, dirs));
                 }
@@ -678,9 +751,9 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
         history.push(summary);
 
         if generation > 1 {
-            if improvement < cfg.convergence_min_delta {
+            if improvement < effective_min_delta {
                 stagnant_gens += 1;
-                if stagnant_gens >= CONVERGENCE_PATIENCE {
+                if stagnant_gens >= patience {
                     break;
                 }
             } else {

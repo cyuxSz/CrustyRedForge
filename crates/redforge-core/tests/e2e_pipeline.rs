@@ -51,6 +51,8 @@ fn e2e_dry_run_evolution_and_shrinker_rejection() {
         warmup_runs: 1,
         bench_runs: 2,
         bench_scale: 2,
+        persistent: false,
+        security_profile: redforge_core::loop_engine::SecurityProfile::Strict,
         timeout_ms: 15_000,
         corpus: CorpusConfig {
             seed: 42,

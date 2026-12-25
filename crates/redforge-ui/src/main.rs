@@ -57,6 +57,8 @@ struct RedforgeApp {
     generations: u32,
     max_repairs: u32,
     dry_run: bool,
+    persistent: bool,
+    security_profile: redforge_core::loop_engine::SecurityProfile,
     running: bool,
     cancel_flag: Arc<AtomicBool>,
     tab: ActiveTab,
@@ -89,6 +91,8 @@ impl RedforgeApp {
             generations: 2,
             max_repairs: 2,
             dry_run: true,
+            persistent: false,
+            security_profile: redforge_core::loop_engine::SecurityProfile::Strict,
             running: false,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             tab: ActiveTab::Cycle,
@@ -138,6 +142,8 @@ impl RedforgeApp {
             warmup_runs: 1,
             bench_runs: 5,
             bench_scale: 1,
+            persistent: self.persistent,
+            security_profile: self.security_profile,
             timeout_ms: 15_000,
             corpus: CorpusConfig::default(),
             weights: ScoreWeights::default(),
@@ -319,7 +325,7 @@ impl eframe::App for RedforgeApp {
                                 .strong(),
                         );
                         ui.label(
-                            RichText::new("v1.0.2 · RUST ⇄ BLOOD · P1..Pn")
+                            RichText::new("v1.0.3 · RUST ⇄ BLOOD · P1..Pn")
                                 .font(FontId::new(12.0, FontFamily::Monospace))
                                 .color(TEXT_MUTED),
                         );
@@ -337,7 +343,7 @@ impl eframe::App for RedforgeApp {
 
                     // Control card
                     card_frame().show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new("TARGET")
                                     .font(FontId::monospace(11.0))
@@ -345,21 +351,52 @@ impl eframe::App for RedforgeApp {
                             );
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.target_path)
-                                    .desired_width(320.0),
+                                    .desired_width(280.0),
                             );
                             ui.label(
                                 RichText::new("GEN")
                                     .font(FontId::monospace(11.0))
                                     .color(TEXT_MUTED),
                             );
-                            ui.add(egui::DragValue::new(&mut self.generations).range(1..=10));
+                            ui.add(egui::DragValue::new(&mut self.generations).range(1..=100));
                             ui.label(
                                 RichText::new("FIX")
                                     .font(FontId::monospace(11.0))
                                     .color(TEXT_MUTED),
                             );
-                            ui.add(egui::DragValue::new(&mut self.max_repairs).range(0..=4));
+                            ui.add(egui::DragValue::new(&mut self.max_repairs).range(0..=5));
                             ui.checkbox(&mut self.dry_run, "Dry-Run");
+                            ui.checkbox(&mut self.persistent, "Persistent");
+                            let is_strict = matches!(
+                                self.security_profile,
+                                redforge_core::loop_engine::SecurityProfile::Strict
+                            );
+                            let sec_btn = egui::Button::new(
+                                RichText::new(if is_strict {
+                                    "SEC: STRICT"
+                                } else {
+                                    "SEC: RELAXED"
+                                })
+                                .font(FontId::monospace(10.5))
+                                .color(if is_strict {
+                                    PASS_EMERALD
+                                } else {
+                                    WARN_AMBER
+                                }),
+                            )
+                            .fill(SURFACE_CARD)
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if is_strict { PASS_EMERALD } else { WARN_AMBER },
+                            ))
+                            .corner_radius(CornerRadius::same(2));
+                            if ui.add_enabled(!self.running, sec_btn).clicked() {
+                                self.security_profile = if is_strict {
+                                    redforge_core::loop_engine::SecurityProfile::Relaxed
+                                } else {
+                                    redforge_core::loop_engine::SecurityProfile::Strict
+                                };
+                            }
                             let btn = egui::Button::new(
                                 RichText::new(if self.running {
                                     "EVOLVING..."
@@ -370,7 +407,7 @@ impl eframe::App for RedforgeApp {
                                 .color(TEXT_PRIMARY),
                             )
                             .fill(BLOOD_CRIMSON)
-                            .corner_radius(CornerRadius::same(4));
+                            .corner_radius(CornerRadius::same(2));
                             if ui.add_enabled(!self.running, btn).clicked() {
                                 self.trigger_run(ctx);
                             }
@@ -382,7 +419,7 @@ impl eframe::App for RedforgeApp {
                                 )
                                 .fill(SURFACE_CARD)
                                 .stroke(Stroke::new(1.0_f32, WARN_AMBER))
-                                .corner_radius(CornerRadius::same(4));
+                                .corner_radius(CornerRadius::same(2));
                                 if ui.add(stop_btn).clicked() {
                                     self.request_cancel();
                                 }

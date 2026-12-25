@@ -10,7 +10,7 @@ Explore `P1..Pn` candidate implementations in parallel, enforce **bit-for-bit SH
 and minimize latency, Peak RSS, and binary size with zero `unsafe`.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/cyuxSz/CrustyRedForge/evolve.yml?branch=main&style=flat-square&label=CI%20evolve-linux&color=22c55e)](https://github.com/cyuxSz/CrustyRedForge/actions/workflows/evolve.yml)
-[![Release](https://img.shields.io/badge/release-v1.0.2-dc2626?style=flat-square)](https://github.com/cyuxSz/CrustyRedForge/releases/tag/v1.0.2)
+[![Release](https://img.shields.io/badge/release-v1.0.3-dc2626?style=flat-square)](https://github.com/cyuxSz/CrustyRedForge/releases/tag/v1.0.3)
 [![Rust](https://img.shields.io/badge/Rust-forbid(unsafe__code)-111318?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
 [![Blood](https://img.shields.io/badge/Blood-v0.0.22-b91c1c?style=flat-square)](https://github.com/anomalyco/blood/releases/tag/v0.0.22)
 [![Forge](https://img.shields.io/badge/Forge-v0.2.3-1f2937?style=flat-square)](https://github.com/0xtlt/forge)
@@ -111,7 +111,7 @@ cargo run --release -p redforge-cli -- evaluate \
   --candidate examples/kernels/blood_candidate/src/main.blood \
   --backend blood
 
-# 4. Run evolutionary superoptimization (offline dry-run or live LLM via REDFORGE_API_KEY)
+# 4. Run evolutionary superoptimization (standard or relentless --persistent mode)
 cargo run --release -p redforge-cli -- evolve \
   --target examples/kernels/rust_baseline/src/main.rs \
   --name kv_hash_kernel \
@@ -120,7 +120,14 @@ cargo run --release -p redforge-cli -- evolve \
   --export-champion exported_champion.rs \
   --dry-run
 
-# 5. Launch native egui GPU interface
+# 4b. Persistent mode with strict security (default) vs relaxed max-perf (unsafe/SIMD allowed, bit-exact Gate 1 still mandatory)
+cargo run --release -p redforge-cli -- evolve \
+  --target examples/kernels/rust_baseline/src/main.rs \
+  --name kv_hash_kernel \
+  --persistent \
+  --security-profile strict   # or: --security-profile relaxed
+
+# 5. Launch native egui GPU interface (with Persistent & SEC: STRICT/RELAXED controls)
 cargo run --release -p redforge-ui
 ```
 
