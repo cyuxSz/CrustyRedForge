@@ -27,7 +27,7 @@ and minimize latency, Peak RSS, and binary size with zero `unsafe`.
 
 <br />
 
-<img src="docs/assets/banner.jpg" alt="CrustyRedForge — Evolutionary Rust ⇄ Blood Superoptimizer" width="960" />
+<img src="docs/assets/banner.png" alt="CrustyRedForge — Evolutionary Rust ⇄ Blood Superoptimizer" width="960" />
 
 </div>
 
@@ -35,10 +35,10 @@ and minimize latency, Peak RSS, and binary size with zero `unsafe`.
 
 ## What CrustyRedForge does
 
-Optimizing hot-path systems code usually forces a trade-off between safety, exploration speed, and compiler feedback. **CrustyRedForge** automates the full **`Rust ⇄ Blood`** superoptimization loop:
+Optimizing hot-path systems code usually forces a trade-off between safety, exploration speed, and compiler feedback. **CrustyRedForge** automates the full **`Rust ⇄ Blood`** superoptimization loop (`Blood1 → Rust1 (Forge) → Blood2 → ... → LLVM`):
 
 - **Immutable Bit-Exact Oracle (Gate 1):** Compiles your baseline kernel under a deterministic framed binary ABI ([`contracts/abi_spec.md`](contracts/abi_spec.md)) and locks a SHA-256 digest across 492 boundary, property-based, and mutational fuzzing frames. Any single-byte mismatch triggers **delta-debugging input shrinking** and targeted **self-healing repair turns**.
-- **Multi-Candidate Exploration (`P1..Pn`):** Generates `N` diverse candidates per generation across **Blood `v0.0.22`** (fast architectural exploration with typed effects, `@overflow(wrap)`, `@budget`, and ~0.2s `blood check`) and **Rust** (comparing **Forge native** `forge build --release` vs **LLVM** `forge build --release --llvm`), strictly enforcing `#![forbid(unsafe_code)]` via `RUSTFLAGS="-F unsafe-code"`.
+- **Multi-Candidate Exploration (`P1..Pn`):** Generates `N` diverse candidates per generation across **Blood `v0.0.22`** (fast architectural exploration with typed effects, `@overflow(wrap)`, `@budget`, and ~0.2s `blood check`) and **Rust** (comparing **Forge native** `forge build --release` for ~40–60 ms incremental builds vs **LLVM** `forge build --release --llvm` for peak SIMD/LTO speed), strictly enforcing `#![forbid(unsafe_code)]` via `RUSTFLAGS="-F unsafe-code"`.
 - **Isolated Hardware Telemetry (Gate 2):** Measures `min`/`median`/`p95`/`stddev`, Peak RSS, minor/major page faults (`/usr/bin/time` or Windows RSS fallback), `perf stat` (`instructions`, `cycles`, `IPC`, `cache_misses`, `branch_misses`), `blood profile`, `@budget`, and stripped binary size.
 - **Persistent Evolutionary Memory (`SQLite`):** Saves `verified_rules` and `dead_ends` across runs so future generations build on proven wins and never repeat failed mutations.
 - **CLI, MCP Server & Native GPU UI:** Run headless in CI/Codespaces/Kaggle (`redforge evolve`), plug directly into coding agents via JSON-RPC 2.0 (`redforge mcp`), or drive runs visually with `redforge-ui` (`egui`).
@@ -48,9 +48,9 @@ Optimizing hot-path systems code usually forces a trade-off between safety, expl
 ## UI Preview (`redforge-ui`)
 
 <div align="center">
-  <img src="docs/assets/ui-preview.jpg" alt="CrustyRedForge native UI preview" width="960" />
+  <img src="docs/assets/ui-preview.png" alt="CrustyRedForge native Bayer-dithered UI" width="960" />
   <br />
-  <sub><em>Editorial dark-mode visual direction for <code>redforge-ui</code> (native <code>egui</code> desktop interface inspired by <a href="https://blood-lang.org/">blood-lang.org</a> — live <code>P1..Pn</code> beam search progress, bit-exact SHA-256 oracle status, cooperative STOP/CANCEL, hardware telemetry, and SQLite memory browser).</em></sub>
+  <sub><em><code>redforge-ui</code> (native <code>egui</code> desktop interface in `#![forbid(unsafe_code)]` Rust): Option F emblem, vertical <code>P1..Pn</code> Bayer-dithered glossy liquid-blood beam lines (0 textures, 0 heap allocs/frame, 0% CPU when idle), vertical oracle line, cooperative STOP/CANCEL, hardware telemetry, and SQLite memory browser.</em></sub>
 </div>
 
 ---
