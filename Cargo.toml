@@ -4,6 +4,7 @@ members = [
     "crates/redforge-core",
     "crates/redforge-cli",
     "crates/redforge-ui",
+    "crates/redforge-tensor",
 ]
 
 [workspace.package]

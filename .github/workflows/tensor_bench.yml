@@ -50,10 +50,11 @@ jobs:
           ln -sf "$HOME/.local/zig-linux-x86_64-0.14.0/zig" "$HOME/.local/bin/zig"
           echo "$HOME/.local/bin" >> $GITHUB_PATH
 
-      - name: Run Clippy & Dual-Oracle / Tensor Unit Tests
+      - name: Run Clippy, Dual-Oracle & 50-Prompt Greedy Parity Tests
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --lib -p redforge-core
+          cargo test -p redforge-tensor --release -- --nocapture
 
       - name: Build redforge-cli
         run: cargo build --release -p redforge-cli
