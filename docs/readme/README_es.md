@@ -4,16 +4,16 @@
 
 # CrustyRedForge
 
-**Motor evolutivo de superoptimización `Rust ⇄ Blood` — creado para ingenieros de sistemas y agentes de IA.**
+**Motor evolutivo multi-lenguaje (`Rust ⇄ Blood ⇄ Zig ⇄ C/C++ ⇄ Rattle`) de superoptimización y Arena diferencial — para ingenieros de sistemas y agentes de IA.**
 
-Explora candidatos `P1..Pn` en paralelo, exige **equivalencia bit-a-bit por SHA-256**,<br />
-y minimiza latencia, Peak RSS y tamaño binario con perfiles de seguridad y lenguaje de salida configurables.
+Explora candidatos `P1..Pn` en paralelo, exige **equivalencia bit-a-bit por SHA-256 + verificación de seguridad en 2 fases**,<br />
+y mide latencia, Peak RSS, tamaño binario y economía de tokens de IA entre lenguajes de sistemas.
 
 <sub>[English](../../README.md) · **Español** · [Português (Brasil)](README_pt-BR.md) · [简体中文](README_zh.md) · [日本語](README_ja.md)</sub>
 
 <br />
 
-<img src="../assets/banner.png" alt="CrustyRedForge Banner" width="960" />
+<img src="../assets/banner.png" alt="CrustyRedForge v1.4.0 Banner" width="960" />
 
 </div>
 
@@ -21,67 +21,60 @@ y minimiza latencia, Peak RSS y tamaño binario con perfiles de seguridad y leng
 
 ## ¿Por qué CrustyRedForge (y no solo IA)?
 
-Un LLM solo genera buenas hipótesis, pero no puede medir hardware real ni atrapar divergencias silenciosas de un bit. **CrustyRedForge** cierra el ciclo con verificación determinista:
+Un LLM solo genera buenas hipótesis, pero no puede medir hardware real ni atrapar divergencias silenciosas o fugas de memoria. **CrustyRedForge** cierra el ciclo con verificación determinista y seguridad en 2 fases:
 
-- **Oráculo inmutable bit-a-bit (Puerta 1):** compila tu kernel base bajo el ABI binario ([`contracts/abi_spec.md`](../../contracts/abi_spec.md)) y fija un SHA-256 sobre frames deterministas, *fuzzing* y perfiles adversariales (`--corpus-profile standard|security|stress`: Unicode bidi/tags/C1, escapes ANSI, IDs dispersos y streams de 32 KiB). Cualquier divergencia dispara **delta-debugging** y turnos de **auto-reparación** preservando `(id, language, backend)`.
-- **Ping-pong iterativo `Rust ⇄ Blood` (`P1..Pn`):** explora `N` variantes por generación con temperatura adaptativa por estancamiento (`0.25 → 0.72`) entre **Blood `v0.0.22`** y **Rust** (**Forge nativo** vs **LLVM**), guiado por patrones *branchless* de **decodificadores, MUX y compuertas SWAR**.
-- **Puerta 1.5 + Telemetría aislada (Puerta 2):** penaliza warnings del compilador (`-2 pts` c/u, tope `-10`) y regresiones anti-DoS de Peak RSS (`>2.5×`, `-25 pts`), midiendo mediana/p95/stddev/jitter% sobre `TempInputFile` cacheados, `perf stat`, `blood profile` y tamaño binario.
-- **GC deslizante cada 2 generaciones + SQLite por objetivo:** borra automáticamente compilaciones y binarios en `.shared_target` más viejos que `--keep-gens 2` (sin tocar nunca `baseline/`, campeones activos ni fuentes originales), incluye `redforge clean` + `redforge_clean_workspace`, y aísla `verified_rules`/`dead_ends` por objetivo.
-- **Auto-optimizado (*dogfooding* 3×):** optimizó [`corpus.rs`](../../crates/redforge-core/src/corpus.rs) (**-26.2%**) y dos veces [`contract.rs`](../../crates/redforge-core/src/contract.rs): **3.8×** (`v1.1.0`) y otro **3.11× / -67.9%** (`v1.2.0`) con decodificador de 256 bits `[u64; 4]` + SWAR de 8 bytes seguro (`#![forbid(unsafe_code)]`) que superó a SSE2 `unsafe` (`30.86 ms` vs `32.61 ms`).
+- **Oráculo inmutable bit-a-bit (Puerta 1):** compila tu kernel base bajo el ABI binario ([`contracts/abi_spec.md`](../../contracts/abi_spec.md)) y fija un SHA-256 sobre frames deterministas, *fuzzing* y perfiles adversariales (`--corpus-profile standard|security|stress`: Unicode bidi/tags/C1, escapes ANSI, IDs dispersos y streams de 32 KiB). Cualquier fallo dispara **delta-debugging** y **auto-reparación** preservando `(id, language, backend)`.
+- **Adaptadores conectables (`LanguageAdapter`) y seguridad en 2 fases:** soporta **Rust** (`Forge` + `LLVM` con `-F unsafe-code`), **Blood `v0.0.22`** (`blood check` + `@budget`), **Zig `0.14.0`** (`-OReleaseSafe` en Puerta 1 → `-OReleaseFast` en Puerta 2), **C17 / C++20** (`ASan+UBSan` en Puerta 1 → `-O3` en Puerta 2) y **Rattle** (`rattle-proved` obligatorio en `strict`).
+- **Arena multi-lenguaje (`redforge arena`):** enfrenta múltiples lenguajes contra el mismo oráculo SHA-256 generando tablas Markdown/JSON con Latencia, Speedup, Peak RSS, Binario, Garantía de Seguridad y **Tokenomics** (`prompt`, `completion`, `repair`, `speedup / 1k tokens`).
+- **Puerta 1.5 + GC deslizante + SQLite por objetivo:** penaliza warnings (`-2 pts` en Rust/Blood/Zig/Clang/GCC) y picos anti-DoS de Peak RSS (`>2.5×`, `-25 pts`), borra compilaciones viejas (`--keep-gens 2`) sin tocar nunca tus archivos originales, e incluye `redforge clean` + `redforge_clean_workspace`.
+- **Auto-optimizado (*dogfooding* 4×):** optimizó [`corpus.rs`](../../crates/redforge-core/src/corpus.rs) (**-26.2%**), dos veces [`contract.rs`](../../crates/redforge-core/src/contract.rs) (**3.8×** y **3.11×** superando SSE2 `unsafe`) y [`compiler.rs::count_compiler_warnings`](../../crates/redforge-core/src/compiler.rs) (**7.16×** en `v1.4.0`, superando incluso a C17 `-O3` con Rust `#![forbid(unsafe_code)]` gracias al feedback del Arena).
 
 ---
 
 ## Cómo funciona
 
 <div align="center">
-  <img src="../assets/architecture.png" alt="Diagrama del pipeline evolutivo de CrustyRedForge v1.2.0" width="960" />
+  <img src="../assets/architecture.png" alt="Diagrama del pipeline multi-lenguaje de CrustyRedForge v1.4.0" width="960" />
 </div>
 
-1. **Baseline y Oráculo cacheado:** compila el kernel (`.rs` o `.blood`), genera el corpus (`standard|security|stress`), pre-codifica los wires en `TempInputFile` cacheados y fija el SHA-256 + métricas base.
-2. **Beam Search `P1..Pn` adaptativo:** consulta `verified_rules` (priorizando el objetivo) y `dead_ends` aislados en SQLite, subiendo temperatura ante estancamiento.
-3. **Puerta 1 + Auto-reparación + Puerta 1.5:** valida con el escáner léxico `[u64; 4]` + SWAR 8 B, compila en workspace aislado con `CARGO_TARGET_DIR` compartido, cuenta warnings y exige SHA-256 idéntico bajo *watchdog* `Condvar`.
-4. **Puerta 2 + GC cada 2 generaciones:** mide supervivientes secuencialmente, aplica Gate 1.5 (warnings + anti-DoS RSS), limpia artefactos antiguos (`--keep-gens 2`), preserva `best_for_output_lang` y exporta el campeón incluso al detener con `Ctrl+C` o `STOP`.
+## Arena Verificado — `kv_hash_kernel` (`strict` · `security` · SHA-256 `8947bd4462660cb5`)
 
----
-
-## Modos, Perfiles de Seguridad, Corpus y GC
-
-| Control | Flag / UI | Opciones | Comportamiento |
-| :--- | :--- | :--- | :--- |
-| **Modo Persistente** | `--persistent` | `false` *(default)* / `true` | Estándar para tras `patience = 2` (`min_delta = 1.5`). **Persistente** sube `patience = 8`, baja `min_delta = 0.25`, escala temperatura por estancamiento y corre hasta `max(generations, 25)` rondas hasta converger o `Ctrl+C` / `STOP`. |
-| **Perfil de Seguridad** | `--security-profile` | `strict` *(default)* / `relaxed` | **`strict`** impone `#![forbid(unsafe_code)]`, `RUSTFLAGS="-F unsafe-code"`, escáner léxico Rust + Blood y *sandbox* Linux. **`relaxed`** permite `unsafe`/SIMD de extremo a extremo manteniendo Puerta 1 bit-exacta. |
-| **Lenguaje de Salida** | `--output-lang` | `auto` *(default)* / `rust` / `blood` | Permite exploración intermedia `Rust ⇄ Blood`, preserva `best_for_output_lang` en todas las generaciones y entrega el campeón final en **`rust`**, **`blood`** o **`auto`**. |
-| **Corpus Adversarial** | `--corpus-profile` | `standard` *(default)* / `security` / `stress` | Agrega sondas de seguridad (Unicode bidi/tags/C1, escapes ANSI, rutas) y estrés anti-DoS (IDs dispersos `10_000_000` / `u64::MAX`, streams de 32 KiB). |
-| **GC de Compilaciones** | `--keep-gens` / `clean` | `2` *(default)* / `0..N` | Borra artefactos y binarios de `.shared_target` más viejos que `gen - keep_gens` sin tocar nunca `baseline/` ni archivos originales. `redforge clean` limpia bajo demanda. |
-
----
+| Lenguaje | Backend | Seguridad | Gate 1 | Mediana | Speedup | Peak RSS | Binario | Score |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `rust` *(base)* | `forge-native` | `forbid(unsafe)` | `BIT-EXACT ✓` | `67.942 ms` | `0.96×` | `1,204 KB` | `349,792 B` | `-4.3` |
+| `blood` | `blood-0.0.22` | `blood-check+@budget` | `BIT-EXACT ✓` | `24.018 ms` | **2.72×** | `8,328 KB` | `111,472 B` | `-53.4` |
+| `zig` | `zig-0.14.0-safe->fast` | `zig-ReleaseSafe->Fast` | `BIT-EXACT ✓` | `21.592 ms` | **3.02×** | **`128 KB`** | `21,168 B` | **`+77.3`** |
+| `c` | `clang-c17-asan->O3` | `C-ASan+UBSan->O3` | `BIT-EXACT ✓` | **`20.472 ms`** | **3.19×** | `512 KB` | **`14,576 B`** | **`+66.6`** |
+| `cpp` | `clang++-c++20-asan->O3` | `C++-ASan+UBSan->O3` | `BIT-EXACT ✓` | `21.372 ms` | **3.05×** | `1,664 KB` | `14,688 B` | `+30.3` |
 
 ## Inicio Rápido
 
 ```bash
-# Tests unitarios + E2E (27/27)
+# Tests unitarios + E2E multi-lenguaje (32/32)
 cargo test --workspace
 
-# Verificar toolchains (Blood v0.0.22, Forge v0.2.3, Cargo)
+# Verificar toolchains (Rust, Forge, Blood, Zig, Clang/GCC, Rattle)
 cargo run --release -p redforge-cli -- doctor
 
-# Modo persistente + corpus de estrés + GC cada 2 gens + salida en Rust
+# Correr el Arena multi-lenguaje de 6 entradas (bit-exacto)
+cargo run --release -p redforge-cli -- arena \
+  --target examples/kernels/rust_baseline/src/main.rs \
+  --entry rust:forge:examples/kernels/rust_baseline/src/main.rs \
+  --entry blood:blood:examples/kernels/blood_candidate/src/main.blood \
+  --entry zig:zig-fast:examples/kernels/zig_candidate/src/main.zig \
+  --entry c:clang:examples/kernels/c_candidate/src/main.c \
+  --entry cpp:clang:examples/kernels/cpp_candidate/src/main.cpp \
+  --security-profile strict --corpus-profile security
+
+# Evolución multi-lenguaje convergiendo a Rust strict
 cargo run --release -p redforge-cli -- evolve \
-  --target examples/kernels/blood_candidate/src/main.blood \
-  --name mi_kernel \
-  --persistent \
-  --corpus-profile stress \
-  --keep-gens 2 \
-  --security-profile strict \
-  --output-lang rust
+  --target examples/kernels/rust_baseline/src/main.rs \
+  --explore rust,blood,zig,c --output-lang rust --security-profile strict \
+  --corpus-profile security --keep-gens 2 --dry-run
 
-# Limpiador interno de compilaciones (conserva fuentes originales y SQLite)
+# Limpiador interno, servidor MCP (7 herramientas) e interfaz GPU (egui)
 cargo run --release -p redforge-cli -- clean --workdir .redforge_tmp --keep-shared-cache
-
-# Servidor MCP (JSON-RPC 2.0) para agentes IA
 cargo run --release -p redforge-cli -- mcp --db redforge_memory.db
-
-# Interfaz nativa GPU (egui)
 cargo run --release -p redforge-ui
 ```
 

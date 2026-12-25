@@ -1,17 +1,20 @@
 #![forbid(unsafe_code)]
 
 use clap::{Parser, Subcommand};
+use redforge_core::adapters::adapter_for;
 use redforge_core::ai_client::AiConfig;
-use redforge_core::compiler::{ToolchainStatus, clean_workspace, compile_candidate_with_safety};
+use redforge_core::arena::{ArenaConfig, run_arena, save_arena_json, save_arena_markdown};
+use redforge_core::compiler::{ToolchainStatus, clean_workspace, compile_candidate_with_toolchain};
 use redforge_core::contract::{Backend, Language};
 use redforge_core::corpus::{Corpus, CorpusConfig, CorpusProfile};
 use redforge_core::loop_engine::{
-    LoopConfig, ProgressEvent, run_evolution_loop_cancellable, save_outcome_json,
+    LoopConfig, OutputLanguage, ProgressEvent, SecurityProfile, run_evolution_loop_cancellable,
+    save_outcome_json,
 };
 use redforge_core::mcp::run_mcp_stdio_server;
 use redforge_core::memory::EvolutionaryMemory;
 use redforge_core::oracle::{BaselineOracle, ScoreWeights};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -19,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[command(
     name = "redforge",
     version = env!("CARGO_PKG_VERSION"),
-    about = "Evolutionary Rust <-> Blood superoptimization harness with bit-exact verification"
+    about = "Evolutionary multi-language (Rust/Blood/Zig/C/C++/Rattle) superoptimization harness with bit-exact verification"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -29,9 +32,9 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Commands {
-    /// Detect Blood v0.0.22, Forge, Cargo, perf, GNU time, and Windows RSS support
+    /// Detect Rust, Forge, Blood, Zig, Clang/GCC, Rattle, perf, GNU time, and Windows RSS support
     Doctor,
-    /// Run the evolutionary Rust <-> Blood verification and optimization loop
+    /// Run the evolutionary cross-language verification and optimization loop
     Evolve {
         #[arg(long)]
         target: PathBuf,
@@ -39,6 +42,9 @@ enum Commands {
         name: String,
         #[arg(long)]
         lang: Option<String>,
+        /// Comma-separated exploration languages (e.g. `rust,blood,zig,c`); defaults to available `rust,blood`
+        #[arg(long)]
+        explore: Option<String>,
         #[arg(long, alias = "workspace", default_value = ".redforge_tmp")]
         workdir: PathBuf,
         #[arg(long, default_value = "redforge_memory.db")]
@@ -56,10 +62,10 @@ enum Commands {
         /// Relentless optimization mode: raises patience (8), lowers convergence delta (0.25), and runs up to max(generations, 25) rounds until convergence or Ctrl+C
         #[arg(long)]
         persistent: bool,
-        /// Security profile: `strict` (default, #![forbid(unsafe_code)] + all security invariants) or `relaxed` (permits unsafe/SIMD max-perf while keeping Gate 1 bit-exact SHA-256)
+        /// Security profile: `strict` (default, #![forbid(unsafe_code)] + ASan/UBSan/ReleaseSafe Gate 1) or `relaxed` (permits unsafe/SIMD max-perf while keeping Gate 1 bit-exact SHA-256)
         #[arg(long, default_value = "strict")]
         security_profile: String,
-        /// Target final output language after intermediate `Rust ⇄ Blood` exploration: `auto` (default), `rust`, or `blood`
+        /// Target final output language after intermediate exploration: `auto` (default), `rust`, `blood`, `zig`, `c`, `cpp`, or `rattle`
         #[arg(long, default_value = "auto")]
         output_lang: String,
         /// Adversarial corpus profile: `standard` (default), `security` (Unicode/bidi/ANSI/paths/sparse-ID), or `stress` (adds 32 KiB streaming probe)
@@ -81,14 +87,51 @@ enum Commands {
         #[arg(long)]
         export_champion: Option<PathBuf>,
     },
-    /// Evaluate a single candidate file bit-for-bit against a baseline file
+    /// Compare multiple languages (Rust, Blood, Zig, C, C++, Rattle) head-to-head against one immutable SHA-256 oracle
+    Arena {
+        #[arg(long)]
+        target: PathBuf,
+        #[arg(long, default_value = "arena_kernel")]
+        name: String,
+        /// Comma-separated languages to benchmark (default: `rust,blood,zig,c`)
+        #[arg(long, default_value = "rust,blood,zig,c")]
+        langs: String,
+        /// Explicit candidate source files: `<path>`, `<lang>:<path>`, or `<lang>:<backend>:<path>` (repeatable)
+        #[arg(long = "entry")]
+        entries: Vec<String>,
+        #[arg(long, default_value = "strict")]
+        security_profile: String,
+        #[arg(long, default_value = "standard")]
+        corpus_profile: String,
+        #[arg(long)]
+        corpus_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 7)]
+        bench_runs: usize,
+        #[arg(long, default_value_t = 1)]
+        bench_scale: usize,
+        #[arg(long, default_value_t = 2)]
+        max_repairs: u32,
+        #[arg(long, default_value_t = 15000)]
+        timeout_ms: u64,
+        #[arg(long)]
+        candidates_file: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, alias = "workspace", default_value = ".redforge_arena_tmp")]
+        workdir: PathBuf,
+        #[arg(long)]
+        report_json: Option<PathBuf>,
+        #[arg(long)]
+        report_md: Option<PathBuf>,
+    },
+    /// Evaluate a single candidate file bit-for-bit against a baseline file (supports Rust, Blood, Zig, C, C++, Rattle)
     Evaluate {
         #[arg(long)]
         baseline: PathBuf,
         #[arg(long)]
         candidate: PathBuf,
-        #[arg(long, default_value = "forge")]
-        backend: String,
+        #[arg(long)]
+        backend: Option<String>,
         #[arg(long, alias = "workspace", default_value = ".redforge_eval_tmp")]
         workdir: PathBuf,
         #[arg(long, default_value_t = 7)]
@@ -97,6 +140,8 @@ enum Commands {
         bench_scale: usize,
         #[arg(long, default_value = "strict")]
         security_profile: String,
+        #[arg(long, default_value = "standard")]
+        corpus_profile: String,
     },
     /// Safely clean temporary build directories & stale .shared_target artifacts without touching user source files or SQLite memory
     Clean {
@@ -118,6 +163,60 @@ enum Commands {
         #[arg(long, default_value = "redforge_memory.db")]
         db: PathBuf,
     },
+}
+
+fn parse_security_profile(s: &str) -> SecurityProfile {
+    match s.to_ascii_lowercase().as_str() {
+        "relaxed" | "unsafe" | "max-perf" => SecurityProfile::Relaxed,
+        _ => SecurityProfile::Strict,
+    }
+}
+
+fn parse_corpus_profile(s: &str) -> CorpusProfile {
+    match s.to_ascii_lowercase().as_str() {
+        "security" | "sec" => CorpusProfile::Security,
+        "stress" | "dos" => CorpusProfile::Stress,
+        _ => CorpusProfile::Standard,
+    }
+}
+
+fn parse_lang_csv(csv: &str) -> Vec<Language> {
+    let mut out = Vec::new();
+    for part in csv.split(',') {
+        if let Some(lang) = Language::from_str_opt(part)
+            && !out.contains(&lang)
+        {
+            out.push(lang);
+        }
+    }
+    out
+}
+
+/// Parses `--entry <path>`, `--entry <lang>:<path>`, or `--entry <lang>:<backend>:<path>`.
+fn parse_arena_entry(spec: &str) -> Result<(Language, Option<Backend>, PathBuf), String> {
+    let parts: Vec<&str> = spec.splitn(3, ':').collect();
+    if parts.len() == 3
+        && let Some(lang) = Language::from_str_opt(parts[0])
+        && let Some(backend) = Backend::from_str_opt(parts[1])
+    {
+        if !backend.is_compatible_with(lang) {
+            return Err(format!(
+                "backend `{}` is not compatible with language `{}` in --entry `{spec}`",
+                backend.as_str(),
+                lang.as_str()
+            ));
+        }
+        return Ok((lang, Some(backend), PathBuf::from(parts[2])));
+    }
+    if parts.len() >= 2
+        && let Some(lang) = Language::from_str_opt(parts[0])
+    {
+        let rest = &spec[parts[0].len() + 1..];
+        return Ok((lang, None, PathBuf::from(rest)));
+    }
+    let path = PathBuf::from(spec);
+    let lang = Language::from_path(Path::new(spec));
+    Ok((lang, None, path))
 }
 
 fn main() {
@@ -142,10 +241,85 @@ fn main() {
                 rep.reclaimed_bytes
             );
         }
+        Commands::Arena {
+            target,
+            name,
+            langs,
+            entries,
+            security_profile,
+            corpus_profile,
+            corpus_dir,
+            bench_runs,
+            bench_scale,
+            max_repairs,
+            timeout_ms,
+            candidates_file,
+            dry_run,
+            workdir,
+            report_json,
+            report_md,
+        } => {
+            let parsed_langs = parse_lang_csv(&langs);
+            let languages = if parsed_langs.is_empty() {
+                vec![Language::Rust, Language::Blood, Language::Zig, Language::C]
+            } else {
+                parsed_langs
+            };
+            let mut source_entries = Vec::with_capacity(entries.len());
+            for raw in &entries {
+                match parse_arena_entry(raw) {
+                    Ok(parsed) => source_entries.push(parsed),
+                    Err(e) => {
+                        eprintln!("ARENA ENTRY ERROR: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            let arena_cfg = ArenaConfig {
+                target_name: name,
+                baseline_language: Language::from_path(&target),
+                baseline_source: target,
+                languages,
+                workspace_dir: workdir,
+                security_profile: parse_security_profile(&security_profile),
+                max_repair_attempts: max_repairs,
+                warmup_runs: 1,
+                bench_runs: bench_runs.max(1),
+                bench_scale: bench_scale.max(1),
+                timeout_ms,
+                corpus: CorpusConfig {
+                    custom_corpus_dir: corpus_dir,
+                    profile: parse_corpus_profile(&corpus_profile),
+                    ..Default::default()
+                },
+                weights: ScoreWeights::default(),
+            };
+            let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
+            match run_arena(&arena_cfg, &ai_cfg, &source_entries) {
+                Ok(report) => {
+                    println!("{}", report.to_markdown());
+                    if let Some(p) = report_json
+                        && let Err(e) = save_arena_json(&report, &p)
+                    {
+                        eprintln!("failed writing arena JSON: {e}");
+                    }
+                    if let Some(p) = report_md
+                        && let Err(e) = save_arena_markdown(&report, &p)
+                    {
+                        eprintln!("failed writing arena Markdown: {e}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("REDFORGE ARENA ERROR: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Commands::Evolve {
             target,
             name,
             lang,
+            explore,
             workdir,
             db,
             generations,
@@ -165,27 +339,15 @@ fn main() {
             report_json,
             export_champion,
         } => {
-            let baseline_language = match lang.as_deref() {
-                Some("blood") => Language::Blood,
-                Some("rust") => Language::Rust,
-                _ => Language::from_path(&target),
-            };
-            let sec_profile = match security_profile.to_ascii_lowercase().as_str() {
-                "relaxed" | "unsafe" | "max-perf" => {
-                    redforge_core::loop_engine::SecurityProfile::Relaxed
-                }
-                _ => redforge_core::loop_engine::SecurityProfile::Strict,
-            };
-            let out_lang = match output_lang.to_ascii_lowercase().as_str() {
-                "rust" | "rs" => redforge_core::loop_engine::OutputLanguage::Rust,
-                "blood" => redforge_core::loop_engine::OutputLanguage::Blood,
-                _ => redforge_core::loop_engine::OutputLanguage::Auto,
-            };
-            let c_profile = match corpus_profile.to_ascii_lowercase().as_str() {
-                "security" | "sec" => CorpusProfile::Security,
-                "stress" | "dos" => CorpusProfile::Stress,
-                _ => CorpusProfile::Standard,
-            };
+            let baseline_language = lang
+                .as_deref()
+                .and_then(Language::from_str_opt)
+                .unwrap_or_else(|| Language::from_path(&target));
+            let explore_languages = explore.as_deref().map(parse_lang_csv).unwrap_or_default();
+            let sec_profile = parse_security_profile(&security_profile);
+            let out_lang =
+                OutputLanguage::from_str_opt(&output_lang).unwrap_or(OutputLanguage::Auto);
+            let c_profile = parse_corpus_profile(&corpus_profile);
             let corpus_cfg = CorpusConfig {
                 custom_corpus_dir: corpus_dir,
                 profile: c_profile,
@@ -196,6 +358,7 @@ fn main() {
                 target_name: name,
                 baseline_source: target,
                 baseline_language,
+                explore_languages,
                 workspace_dir: workdir,
                 memory_db: db,
                 generations,
@@ -289,10 +452,11 @@ fn main() {
                             String::new()
                         };
                         println!(
-                            "  {} [{}/{}] {:<32} | {:<12} | repairs={} | score={:+.1} | {:.3}ms | {}KB RSS{}",
+                            "  {} [{}/{} · {}] {:<28} | {:<12} | repairs={} | score={:+.1} | {:.3}ms | {}KB RSS{}",
                             c.proposal.id,
                             c.proposal.language.as_str(),
                             c.compiler_used,
+                            c.safety_guarantee,
                             c.proposal.strategy,
                             gate,
                             c.repair_attempts,
@@ -332,6 +496,33 @@ fn main() {
                             cfg.gc_keep_window
                         );
                     }
+                    if outcome.token_usage.total_tokens() > 0 {
+                        let total_calls: u64 = outcome
+                            .token_usage
+                            .per_language
+                            .values()
+                            .map(|s| u64::from(s.calls))
+                            .sum();
+                        println!(
+                            "[TOKENS] total={} (prompt={}, completion={}, repair={}, calls={})",
+                            outcome.token_usage.total_tokens(),
+                            outcome.token_usage.prompt_tokens,
+                            outcome.token_usage.completion_tokens,
+                            outcome.token_usage.repair_tokens,
+                            total_calls
+                        );
+                        for (lang_k, st) in &outcome.token_usage.per_language {
+                            println!(
+                                "  └─ {}: {} tok (in={}, out={}, repair={}, calls={})",
+                                lang_k,
+                                st.total_tokens(),
+                                st.prompt_tokens,
+                                st.completion_tokens,
+                                st.repair_tokens,
+                                st.calls
+                            );
+                        }
+                    }
                     if let Some(best) = &outcome.best_source_path {
                         println!(
                             "CHAMPION ({}): {:+.1} pts -> {}",
@@ -369,23 +560,18 @@ fn main() {
             bench_runs,
             bench_scale,
             security_profile,
+            corpus_profile,
         } => {
             let tc = ToolchainStatus::detect();
             let base_lang = Language::from_path(&baseline);
             let cand_lang = Language::from_path(&candidate);
-            let cand_backend = match (cand_lang, backend.as_str()) {
-                (Language::Blood, _) => Backend::Blood,
-                (Language::Rust, "llvm") => Backend::Llvm,
-                _ => Backend::Forge,
-            };
-            let base_backend = match base_lang {
-                Language::Blood => Backend::Blood,
-                Language::Rust => Backend::Forge,
-            };
-            let allow_unsafe = matches!(
-                security_profile.to_ascii_lowercase().as_str(),
-                "relaxed" | "unsafe" | "max-perf"
-            );
+            let base_backend = adapter_for(base_lang).default_backend(&tc);
+            let cand_backend = backend
+                .as_deref()
+                .and_then(Backend::from_str_opt)
+                .filter(|b| b.is_compatible_with(cand_lang))
+                .unwrap_or_else(|| adapter_for(cand_lang).default_backend(&tc));
+            let allow_unsafe = parse_security_profile(&security_profile).allow_unsafe_rust();
 
             let base_code = std::fs::read_to_string(&baseline).unwrap_or_else(|e| {
                 eprintln!("failed reading baseline: {e}");
@@ -396,13 +582,13 @@ fn main() {
                 std::process::exit(1);
             });
 
-            let base_art = compile_candidate_with_safety(
+            let base_art = compile_candidate_with_toolchain(
                 &workdir.join("baseline"),
                 "eval_baseline",
                 base_lang,
                 base_backend,
                 &base_code,
-                tc.forge_available,
+                &tc,
                 allow_unsafe,
             )
             .unwrap_or_else(|e| {
@@ -410,7 +596,10 @@ fn main() {
                 std::process::exit(1);
             });
 
-            let corpus = Corpus::generate(&CorpusConfig::default());
+            let corpus = Corpus::generate(&CorpusConfig {
+                profile: parse_corpus_profile(&corpus_profile),
+                ..Default::default()
+            });
             let oracle = BaselineOracle::establish_with_scale(
                 &base_art.binary_path,
                 Some(&base_art.work_dir),
@@ -427,13 +616,13 @@ fn main() {
                 std::process::exit(1);
             });
 
-            let cand_art = compile_candidate_with_safety(
+            let cand_art = compile_candidate_with_toolchain(
                 &workdir.join("candidate"),
                 "eval_candidate",
                 cand_lang,
                 cand_backend,
                 &cand_code,
-                tc.forge_available,
+                &tc,
                 allow_unsafe,
             )
             .unwrap_or_else(|e| {
@@ -441,7 +630,13 @@ fn main() {
                 std::process::exit(1);
             });
 
-            let report = oracle.evaluate_candidate(
+            let gate1 = oracle.verify_gate1_with_policy(
+                cand_art.gate1_binary(),
+                &corpus,
+                cand_lang,
+                !allow_unsafe,
+            );
+            let report = oracle.benchmark_gate2_with_quality(
                 &cand_art.binary_path,
                 Some(&cand_art.work_dir),
                 cand_lang,
@@ -450,12 +645,20 @@ fn main() {
                 1,
                 bench_runs,
                 &ScoreWeights::default(),
+                gate1,
                 cand_art.budget_warnings.clone(),
+                cand_art.warning_count,
             );
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report).unwrap_or_default()
-            );
+            let out = serde_json::json!({
+                "language": cand_lang.as_str(),
+                "backend": cand_backend.as_str(),
+                "compiler_used": cand_art.compiler_used,
+                "safety_guarantee": cand_art.safety_guarantee,
+                "compile_ms": cand_art.compile_ms,
+                "baseline_sha256": oracle.expected_sha256,
+                "report": report,
+            });
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
         }
         Commands::Memory { db, limit } => match EvolutionaryMemory::open(&db) {
             Ok(mem) => {

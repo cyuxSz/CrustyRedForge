@@ -141,11 +141,45 @@ fn detect_linux_sandbox() -> LinuxSandbox {
     })
 }
 
-fn build_sandboxed_command(binary: &Path, timeout_ms: u64) -> Command {
+/// Execution policy for untrusted candidate binaries.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RunPolicy {
+    /// Disable `RLIMIT_AS` virtual address space cap (required for ASan shadow memory, Zig, Rattle).
+    /// CPU time limit (`--cpu`), network isolation (`--unshare-net`), and Gate 1.5 Peak RSS anti-DoS remain active.
+    pub disable_as_limit: bool,
+    /// Set strict halt-on-error options for Clang/GCC ASan + UBSan binaries.
+    pub asan_mode: bool,
+}
+
+impl RunPolicy {
+    pub fn for_gate1(language: Language, strict: bool) -> Self {
+        let disable_as_limit =
+            crate::adapters::adapter_for(language).needs_relaxed_as_limit(strict);
+        let asan_mode = strict && matches!(language, Language::C | Language::Cpp);
+        Self {
+            disable_as_limit,
+            asan_mode,
+        }
+    }
+
+    pub fn for_gate2(language: Language) -> Self {
+        let disable_as_limit = crate::adapters::adapter_for(language).needs_relaxed_as_limit(false);
+        Self {
+            disable_as_limit,
+            asan_mode: false,
+        }
+    }
+}
+
+fn build_sandboxed_command_with_policy(
+    binary: &Path,
+    timeout_ms: u64,
+    policy: RunPolicy,
+) -> Command {
     let cpu_secs = (timeout_ms.div_ceil(1000)).max(2);
-    // 2 GiB virtual address space cap for untrusted candidate binaries
+    // 2 GiB virtual address space cap for standard Rust/Blood binaries; bypassed for ASan/Zig/Rattle.
     let as_bytes: u64 = 2 * 1024 * 1024 * 1024;
-    match detect_linux_sandbox() {
+    let mut cmd = match detect_linux_sandbox() {
         LinuxSandbox::BwrapAndPrlimit => {
             let mut cmd = Command::new("bwrap");
             cmd.args([
@@ -160,21 +194,19 @@ fn build_sandboxed_command(binary: &Path, timeout_ms: u64) -> Command {
                 "--die-with-parent",
                 "--",
                 "prlimit",
-                &format!("--as={as_bytes}"),
-                &format!("--cpu={cpu_secs}"),
-                "--",
-            ])
-            .arg(binary);
+            ]);
+            if !policy.disable_as_limit {
+                cmd.arg(format!("--as={as_bytes}"));
+            }
+            cmd.args([&format!("--cpu={cpu_secs}"), "--"]).arg(binary);
             cmd
         }
         LinuxSandbox::PrlimitOnly => {
             let mut cmd = Command::new("prlimit");
-            cmd.args([
-                &format!("--as={as_bytes}"),
-                &format!("--cpu={cpu_secs}"),
-                "--",
-            ])
-            .arg(binary);
+            if !policy.disable_as_limit {
+                cmd.arg(format!("--as={as_bytes}"));
+            }
+            cmd.args([&format!("--cpu={cpu_secs}"), "--"]).arg(binary);
             cmd
         }
         LinuxSandbox::BwrapOnly => {
@@ -195,7 +227,15 @@ fn build_sandboxed_command(binary: &Path, timeout_ms: u64) -> Command {
             cmd
         }
         LinuxSandbox::None => Command::new(binary),
+    };
+    if policy.asan_mode {
+        cmd.env(
+            "ASAN_OPTIONS",
+            "detect_leaks=0:halt_on_error=1:abort_on_error=0",
+        )
+        .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1");
     }
+    cmd
 }
 
 /// Repeats a framed wire stream `scale` times so Gate 2 measurements exceed process startup noise.
@@ -218,8 +258,17 @@ pub fn run_binary_once(
     wire_input: &[u8],
     timeout_ms: u64,
 ) -> Result<RunCapture, String> {
+    run_binary_once_with_policy(binary, wire_input, timeout_ms, RunPolicy::default())
+}
+
+pub fn run_binary_once_with_policy(
+    binary: &Path,
+    wire_input: &[u8],
+    timeout_ms: u64,
+    policy: RunPolicy,
+) -> Result<RunCapture, String> {
     let t0 = Instant::now();
-    let mut cmd = build_sandboxed_command(binary, timeout_ms);
+    let mut cmd = build_sandboxed_command_with_policy(binary, timeout_ms, policy);
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -307,16 +356,17 @@ pub fn run_binary_once(
 
 /// Runs a binary reading stdin directly from an existing `TempInputFile` (zero per-iteration clones
 /// or writer threads) with zero-polling `child.wait()` timing and a Condvar watchdog thread.
-fn run_binary_once_from_file(
+fn run_binary_once_from_file_with_policy(
     binary: &Path,
     stdin_file: &TempInputFile,
     timeout_ms: u64,
+    policy: RunPolicy,
 ) -> Result<RunCapture, String> {
     let stdin_stdio = stdin_file
         .open_stdio()
         .ok_or_else(|| "failed opening shared stdin temp file".to_string())?;
     let t0 = Instant::now();
-    let mut cmd = build_sandboxed_command(binary, timeout_ms);
+    let mut cmd = build_sandboxed_command_with_policy(binary, timeout_ms, policy);
     let mut child = cmd
         .stdin(stdin_stdio)
         .stdout(Stdio::piped())
@@ -439,9 +489,10 @@ fn benchmark_binary_with_file(
     timeout_ms: u64,
     budget_warnings: Vec<String>,
 ) -> Result<(Vec<u8>, Telemetry), String> {
+    let policy = RunPolicy::for_gate2(language);
     let run_once = || match shared_in {
-        Some(tf) => run_binary_once_from_file(binary, tf, timeout_ms),
-        None => run_binary_once(binary, wire_input, timeout_ms),
+        Some(tf) => run_binary_once_from_file_with_policy(binary, tf, timeout_ms, policy),
+        None => run_binary_once_with_policy(binary, wire_input, timeout_ms, policy),
     };
 
     let mut last_out = Vec::new();
@@ -560,12 +611,17 @@ impl BaselineOracle {
         let gate1_wire = corpus.encode_wire();
         let shared_gate1_in = TempInputFile::create(&gate1_wire);
 
+        let base_policy = RunPolicy::for_gate2(language);
         let expected_raw = if scale == 1 {
             None
         } else {
             let cap = match &shared_gate1_in {
-                Some(tf) => run_binary_once_from_file(binary_path, tf, timeout_ms)?,
-                None => run_binary_once(binary_path, &gate1_wire, timeout_ms)?,
+                Some(tf) => {
+                    run_binary_once_from_file_with_policy(binary_path, tf, timeout_ms, base_policy)?
+                }
+                None => {
+                    run_binary_once_with_policy(binary_path, &gate1_wire, timeout_ms, base_policy)?
+                }
             };
             Some(cap.stdout)
         };
@@ -625,9 +681,28 @@ impl BaselineOracle {
 
     /// Gate 1 only (can run concurrently across candidates, reusing cached wire & temp file).
     pub fn verify_gate1(&self, candidate_bin: &Path, corpus: &Corpus) -> Gate1Result {
+        self.verify_gate1_with_policy(candidate_bin, corpus, Language::Rust, true)
+    }
+
+    /// Gate 1 with language-aware sandbox & sanitizer policy (ASan+UBSan for C/C++, ReleaseSafe for Zig).
+    pub fn verify_gate1_with_policy(
+        &self,
+        candidate_bin: &Path,
+        corpus: &Corpus,
+        language: Language,
+        strict: bool,
+    ) -> Gate1Result {
+        let policy = RunPolicy::for_gate1(language, strict);
         let cap = match &self.shared_gate1_in {
-            Some(tf) => run_binary_once_from_file(candidate_bin, tf, self.timeout_ms),
-            None => run_binary_once(candidate_bin, &self.gate1_wire, self.timeout_ms),
+            Some(tf) => {
+                run_binary_once_from_file_with_policy(candidate_bin, tf, self.timeout_ms, policy)
+            }
+            None => run_binary_once_with_policy(
+                candidate_bin,
+                &self.gate1_wire,
+                self.timeout_ms,
+                policy,
+            ),
         };
         let cap = match cap {
             Ok(c) => c,

@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
+use crate::adapters::adapter_for;
 use crate::ai_client::AiConfig;
-use crate::compiler::{ToolchainStatus, clean_workspace, compile_candidate_with_safety};
+use crate::arena::{ArenaConfig, run_arena};
+use crate::compiler::{ToolchainStatus, clean_workspace, compile_candidate_with_toolchain};
 use crate::contract::{Backend, CandidateProposal, Language, validate_candidate};
 use crate::corpus::{Corpus, CorpusConfig, CorpusProfile};
 use crate::loop_engine::{LoopConfig, run_evolution_loop};
@@ -37,7 +39,7 @@ impl McpServerState {
 }
 
 /// JSON-RPC 2.0 Model Context Protocol (MCP) stdio server with full SQLite memory persistence.
-/// Allows Antigravity, Gemini CLI, or Claude Code to run bit-exact Rust <-> Blood evaluations directly.
+/// Allows Antigravity, Gemini CLI, or Claude Code to run bit-exact multi-language evaluations directly.
 pub fn run_mcp_stdio_server(default_db: PathBuf) -> io::Result<()> {
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();
@@ -96,20 +98,20 @@ pub fn handle_jsonrpc_line(
                 "tools": [
                     {
                         "name": "redforge_doctor",
-                        "description": "Detect installed Blood v0.0.22, Forge, Cargo, perf, GNU time, and Windows RSS support.",
+                        "description": "Detect installed Rust/Cargo, Forge, Blood, Zig, Clang/GCC, Rattle, perf, GNU time, and Windows RSS support.",
                         "inputSchema": { "type": "object", "properties": {} }
                     },
                     {
                         "name": "redforge_evaluate_candidate",
-                        "description": "Compile a Rust (Forge/LLVM) or Blood candidate, benchmark it bit-for-bit against a baseline kernel, and persist results/rules/dead_ends to SQLite memory.",
+                        "description": "Compile a Rust, Blood, Zig, C, C++, or Rattle candidate, verify bit-for-bit (ASan+UBSan or ReleaseSafe in strict mode), benchmark it, and persist results to SQLite memory.",
                         "inputSchema": {
                             "type": "object",
                             "required": ["baseline_path", "candidate_code", "language", "backend"],
                             "properties": {
                                 "baseline_path": { "type": "string" },
                                 "candidate_code": { "type": "string" },
-                                "language": { "type": "string", "enum": ["rust", "blood"] },
-                                "backend": { "type": "string", "enum": ["forge", "llvm", "blood"] },
+                                "language": { "type": "string", "enum": ["rust", "blood", "zig", "c", "cpp", "rattle"] },
+                                "backend": { "type": "string", "enum": ["forge", "llvm", "blood", "zig-safe", "zig-fast", "clang", "gcc", "rattle-proved", "rattle-unproved"] },
                                 "target_name": { "type": "string", "default": "mcp_kernel" },
                                 "strategy": { "type": "string", "default": "mcp_candidate" },
                                 "hypothesis": { "type": "string", "default": "Agent-proposed optimization via MCP" },
@@ -122,7 +124,7 @@ pub fn handle_jsonrpc_line(
                     },
                     {
                         "name": "redforge_run_evolve",
-                        "description": "Run a multi-generation evolutionary cycle on a target kernel with rolling build GC and persist all findings to SQLite.",
+                        "description": "Run a multi-generation evolutionary cycle across selected languages with rolling build GC and per-language tokenomics.",
                         "inputSchema": {
                             "type": "object",
                             "required": ["target_path"],
@@ -133,13 +135,32 @@ pub fn handle_jsonrpc_line(
                                 "dry_run": { "type": "boolean", "default": true },
                                 "persistent": { "type": "boolean", "default": false },
                                 "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
-                                "output_lang": { "type": "string", "enum": ["auto", "rust", "blood"], "default": "auto" },
+                                "output_lang": { "type": "string", "enum": ["auto", "rust", "blood", "zig", "c", "cpp", "rattle"], "default": "auto" },
+                                "explore_languages": { "type": "array", "items": { "type": "string", "enum": ["rust", "blood", "zig", "c", "cpp", "rattle"] } },
                                 "corpus_profile": { "type": "string", "enum": ["standard", "security", "stress"], "default": "standard" },
                                 "gc_keep_window": { "type": "integer", "minimum": 1, "default": 2 },
                                 "bench_scale": { "type": "integer", "minimum": 1, "default": 1 },
                                 "max_repairs": { "type": "integer", "minimum": 0, "default": 2 },
                                 "candidates_file": { "type": "string" },
                                 "db_path": { "type": "string" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "redforge_run_arena",
+                        "description": "Run a multi-language empirical benchmark & token-economics arena comparing Rust, Blood, Zig, C, C++, and Rattle against one immutable SHA-256 oracle.",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["target_path"],
+                            "properties": {
+                                "target_path": { "type": "string" },
+                                "target_name": { "type": "string", "default": "mcp_arena" },
+                                "languages": { "type": "array", "items": { "type": "string", "enum": ["rust", "blood", "zig", "c", "cpp", "rattle"] } },
+                                "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
+                                "corpus_profile": { "type": "string", "enum": ["standard", "security", "stress"], "default": "standard" },
+                                "bench_scale": { "type": "integer", "minimum": 1, "default": 1 },
+                                "candidates_file": { "type": "string" },
+                                "dry_run": { "type": "boolean", "default": true }
                             }
                         }
                     },
@@ -322,10 +343,22 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 _ => CorpusProfile::Standard,
             };
 
+            let explore_languages: Vec<Language> = args
+                .get("explore_languages")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter_map(Language::from_str_opt)
+                        .collect()
+                })
+                .unwrap_or_default();
+
             let cfg = LoopConfig {
                 target_name,
                 baseline_language: Language::from_path(&target),
                 baseline_source: target,
+                explore_languages,
                 workspace_dir: PathBuf::from(format!(
                     ".redforge_mcp_tmp/evolve_{}_{}",
                     std::process::id(),
@@ -351,15 +384,12 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                     "relaxed" => crate::loop_engine::SecurityProfile::Relaxed,
                     _ => crate::loop_engine::SecurityProfile::Strict,
                 },
-                output_language: match args
-                    .get("output_lang")
-                    .and_then(Value::as_str)
-                    .unwrap_or("auto")
-                {
-                    "rust" => crate::loop_engine::OutputLanguage::Rust,
-                    "blood" => crate::loop_engine::OutputLanguage::Blood,
-                    _ => crate::loop_engine::OutputLanguage::Auto,
-                },
+                output_language: crate::loop_engine::OutputLanguage::from_str_opt(
+                    args.get("output_lang")
+                        .and_then(Value::as_str)
+                        .unwrap_or("auto"),
+                )
+                .unwrap_or(crate::loop_engine::OutputLanguage::Auto),
                 gc_keep_window,
                 timeout_ms: 15_000,
                 corpus: CorpusConfig {
@@ -371,6 +401,96 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
             let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
             match run_evolution_loop(&cfg, &ai_cfg) {
                 Ok(outcome) => serde_json::to_value(outcome).unwrap_or(json!({})),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+        "redforge_run_arena" => {
+            let Some(target_path) = args.get("target_path").and_then(Value::as_str) else {
+                return json!({ "error": "missing target_path" });
+            };
+            let target = PathBuf::from(target_path);
+            let target_name = args
+                .get("target_name")
+                .and_then(Value::as_str)
+                .unwrap_or("mcp_arena")
+                .to_string();
+            let languages: Vec<Language> = args
+                .get("languages")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter_map(Language::from_str_opt)
+                        .collect()
+                })
+                .filter(|v: &Vec<Language>| !v.is_empty())
+                .unwrap_or_else(|| {
+                    vec![Language::Rust, Language::Blood, Language::Zig, Language::C]
+                });
+            let sec_profile = match args
+                .get("security_profile")
+                .and_then(Value::as_str)
+                .unwrap_or("strict")
+            {
+                "relaxed" => crate::loop_engine::SecurityProfile::Relaxed,
+                _ => crate::loop_engine::SecurityProfile::Strict,
+            };
+            let corpus_profile = match args
+                .get("corpus_profile")
+                .and_then(Value::as_str)
+                .unwrap_or("standard")
+            {
+                "security" => CorpusProfile::Security,
+                "stress" => CorpusProfile::Stress,
+                _ => CorpusProfile::Standard,
+            };
+            let bench_runs = args
+                .get("bench_runs")
+                .and_then(Value::as_u64)
+                .unwrap_or(5)
+                .max(1) as usize;
+            let bench_scale = args
+                .get("bench_scale")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .max(1) as usize;
+            let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
+            let candidates_file = args
+                .get("candidates_file")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+            let seq = MCP_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
+            let arena_cfg = ArenaConfig {
+                target_name,
+                baseline_language: Language::from_path(&target),
+                baseline_source: target,
+                languages,
+                workspace_dir: PathBuf::from(format!(
+                    ".redforge_mcp_tmp/arena_{}_{}",
+                    std::process::id(),
+                    seq
+                )),
+                security_profile: sec_profile,
+                max_repair_attempts: 2,
+                warmup_runs: 1,
+                bench_runs,
+                bench_scale,
+                timeout_ms: 15_000,
+                corpus: CorpusConfig {
+                    profile: corpus_profile,
+                    ..Default::default()
+                },
+                weights: ScoreWeights::default(),
+            };
+            let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
+            match run_arena(&arena_cfg, &ai_cfg, &[]) {
+                Ok(report) => {
+                    let markdown = report.to_markdown();
+                    json!({
+                        "report": report,
+                        "markdown": markdown
+                    })
+                }
                 Err(e) => json!({ "error": e }),
             }
         }
@@ -394,23 +514,18 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
             let Some(code) = args.get("candidate_code").and_then(Value::as_str) else {
                 return json!({ "error": "missing candidate_code" });
             };
-            let lang = match args
+            let tc = state.toolchain();
+            let lang = args
                 .get("language")
                 .and_then(Value::as_str)
-                .unwrap_or("rust")
-            {
-                "blood" => Language::Blood,
-                _ => Language::Rust,
-            };
-            let backend = match args
+                .and_then(Language::from_str_opt)
+                .unwrap_or(Language::Rust);
+            let backend = args
                 .get("backend")
                 .and_then(Value::as_str)
-                .unwrap_or("forge")
-            {
-                "blood" => Backend::Blood,
-                "llvm" => Backend::Llvm,
-                _ => Backend::Forge,
-            };
+                .and_then(Backend::from_str_opt)
+                .filter(|b| b.is_compatible_with(lang))
+                .unwrap_or_else(|| adapter_for(lang).default_backend(&tc));
             let target_name = args
                 .get("target_name")
                 .and_then(Value::as_str)
@@ -455,7 +570,6 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 });
             }
 
-            let tc = state.toolchain();
             let ws = PathBuf::from(".redforge_mcp_tmp");
             let base_src = match std::fs::read_to_string(base_path) {
                 Ok(s) => s,
@@ -468,18 +582,15 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 true
             } else {
                 let base_lang = Language::from_path(Path::new(base_path));
-                let base_backend = match base_lang {
-                    Language::Rust => Backend::Forge,
-                    Language::Blood => Backend::Blood,
-                };
+                let base_backend = adapter_for(base_lang).default_backend(&tc);
                 let base_dir = ws.join(format!("baseline_{}", &base_hash[..12]));
-                let base_art = match compile_candidate_with_safety(
+                let base_art = match compile_candidate_with_toolchain(
                     &base_dir,
                     "mcp_baseline",
                     base_lang,
                     base_backend,
                     &base_src,
-                    tc.forge_available,
+                    &tc,
                     allow_unsafe,
                 ) {
                     Ok(a) => a,
@@ -525,13 +636,13 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
             let call_seq = MCP_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
             let cand_dir = ws.join(format!("cand_{}_{}", std::process::id(), call_seq));
             let cand_crate = format!("mcp_cand_{call_seq}");
-            let cand_art = match compile_candidate_with_safety(
+            let cand_art = match compile_candidate_with_toolchain(
                 &cand_dir,
                 &cand_crate,
                 lang,
                 backend,
                 code,
-                tc.forge_available,
+                &tc,
                 allow_unsafe,
             ) {
                 Ok(a) => a,
@@ -546,7 +657,13 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 }
             };
 
-            let report = cached.oracle.evaluate_candidate(
+            let gate1 = cached.oracle.verify_gate1_with_policy(
+                cand_art.gate1_binary(),
+                &cached.corpus,
+                lang,
+                !allow_unsafe,
+            );
+            let report = cached.oracle.benchmark_gate2_with_quality(
                 &cand_art.binary_path,
                 Some(&cand_art.work_dir),
                 lang,
@@ -555,7 +672,9 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 1,
                 5,
                 &ScoreWeights::default(),
+                gate1,
                 cand_art.budget_warnings.clone(),
+                cand_art.warning_count,
             );
             let _ = std::fs::remove_dir_all(&cand_dir);
 
@@ -629,6 +748,7 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
 
             json!({
                 "compiler_used": cand_art.compiler_used,
+                "safety_guarantee": cand_art.safety_guarantee,
                 "compile_ms": cand_art.compile_ms,
                 "baseline_sha256": cached.oracle.expected_sha256,
                 "baseline_ms": cached.oracle.baseline_telemetry.median_ms,

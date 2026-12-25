@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
+pub mod adapters;
 pub mod ai_client;
+pub mod arena;
 pub mod compiler;
 pub mod contract;
 pub mod corpus;

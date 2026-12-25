@@ -1,46 +1,47 @@
-# CrustyRedForge v1.2.0 Architecture
+# CrustyRedForge v1.4.0 Architecture
 
 ```text
-                ┌──────────────────────────────────────┐
-                │  Baseline Kernel (.rs or .blood)     │
-                └──────────────────┬───────────────────┘
-                                   ▼
-                ┌──────────────────────────────────────┐
-                │  Deterministic + Adversarial Corpus  │
-                │  (standard | security | stress)      │
-                └──────────────────┬───────────────────┘
-                                   ▼
-                ┌──────────────────────────────────────┐
-                │  Immutable Oracle (SHA-256 + Cached  │
-                │  Wires & Shared TempInputFile)       │
-                └──────────────────┬───────────────────┘
-                                   ▼
-   ┌───────────────────► Beam Search Cycle (Gen 1..G) ◄──────────────────┐
-   │                               │                                     │
-   │  1. Target-Scoped SQLite      │  2. Adaptive-Temp AI / MCP / DryRun │
-   │     (target-first rules +     │     P1..Pn (Blood v0.0.22, Forge,   │
-   │      isolated dead_ends)      │     LLVM; digital-logic + SIMD)     │
-   │                               ▼                                     │
-   │  3. Parallel Contract + Compile + Gate 1 + Self-Healing Repair      │
-   │     - 256-bit [u64;4] decoder + 8B SWAR lexer-aware scanner         │
-   │     - Actionable compiler warning counter (Gate 1.5)                │
-   │     - Timeout watchdog (zero-polling child.wait + Condvar)          │
-   │     - Zero-copy decode_frame_slices + delta-debugging shrinker      │
-   │     - Up to K targeted repair turns preserving (id, lang, backend)  │
-   │                               ▼                                     │
-   │  4. Sequential Isolated Gate 2 Telemetry (Cached TempInputFile)     │
-   │     - Median/p95/stddev/jitter%, Peak RSS + anti-DoS (>2.5x) guard  │
-   │     - Linux `perf stat` (instructions, cycles, IPC, cache-misses)   │
-   │     - Blood `blood profile` + `@budget` diagnostics                 │
-   │     - Optional GPU stderr markers (`gpu_ms`, `vram_kb`)             │
-   │     - Binary size (`strip` + `forge size`, balanced cross-lang cap) │
-   │                               ▼                                     │
-   │  5. Weighted Score + Gate 1.5, Rolling 2-Gen GC & Target Export ────┘
-   │     (--persistent, --security-profile, --output-lang, --keep-gens)  │
-   └────────────────── Persist Verified Rules & Dead Ends (SQLite) ──────┘
+                ┌──────────────────────────────────────────────────────┐
+                │  Baseline Kernel (.rs/.blood/.zig/.c/.cpp/.rtl)      │
+                └──────────────────────────┬───────────────────────────┘
+                                           ▼
+                ┌──────────────────────────────────────────────────────┐
+                │  Deterministic + Adversarial Corpus                  │
+                │  (standard | security | stress + --corpus-dir)       │
+                └──────────────────────────┬───────────────────────────┘
+                                           ▼
+                ┌──────────────────────────────────────────────────────┐
+                │  Immutable Oracle (SHA-256 + Cached Gate 1/2 Wires   │
+                │  & Shared TempInputFile + Per-Adapter RunPolicy)     │
+                └──────────────┬────────────────────────┬──────────────┘
+                               ▼                        ▼
+        ┌──────────────────────────────────┐   ┌───────────────────────────────────┐
+        │   Evolution Loop (evolve)        │   │   Differential Arena (arena)      │
+        │   Beam Search P1..Pn (Gen 1..G)  │   │   Head-to-Head Multi-Language     │
+        └──────────────┬───────────────────┘   └────────────────┬──────────────────┘
+                       └──────────────────┬─────────────────────┘
+                                          ▼
+        ┌──────────────────────────────────────────────────────────────────────┐
+        │  Pluggable LanguageAdapter Registry (`adapters.rs`)                  │
+        │  - RustAdapter   : Forge native / LLVM (`-F unsafe-code` in strict)  │
+        │  - BloodAdapter  : `blood check` + `--release --lto=thin` + `@budget`│
+        │  - ZigAdapter    : 2-stage `-OReleaseSafe` (G1) -> `-OReleaseFast`   │
+        │  - C/CppAdapter  : 2-stage ASan+UBSan (G1) -> `-O3 -DNDEBUG -s` (G2) │
+        │  - RattleAdapter : `rattle-proved` (strict) vs `unproved` (relaxed)  │
+        └─────────────────────────────────┬────────────────────────────────────┘
+                                          ▼
+        ┌──────────────────────────────────────────────────────────────────────┐
+        │  Gate 1 (Parallel) + Gate 1.5 + Self-Healing + Gate 2 (Sequential)   │
+        │  - Lexer-aware 256-bit [u64;4] + 8B SWAR security scanner            │
+        │  - 32B SWAR anchor-jumping warning counter (7.16× dogfooded)         │
+        │  - Zero-polling Condvar watchdog + per-adapter bwrap/prlimit policy  │
+        │  - Isolated RunTokenTracker (per-run, per-language, repair tokens)   │
+        │  - Gate 2 isolated median/p95/jitter%, Peak RSS anti-DoS, perf stat  │
+        │  - Rolling 2-gen GC (`--keep-gens 2`) + target-scoped SQLite memory  │
+        └──────────────────────────────────────────────────────────────────────┘
 ```
 
 ## Key Crates
-- `crates/redforge-core`: Zero-unsafe library (`contract`, `corpus`, `compiler`, `profiler`, `oracle`, `memory`, `ai_client`, `loop_engine`, `mcp`) + 27 unit & E2E integration tests.
-- `crates/redforge-cli`: Headless binary (`doctor`, `evolve`, `evaluate`, `clean`, `memory`, `mcp`) with rolling build-artifact GC and cooperative `Ctrl+C` partial-champion export.
-- `crates/redforge-ui`: Native GPU window (`egui`/`eframe`, Bayer-dithered liquid-blood theme modeled on `blood-lang.org`) with live event streaming, `Persistent`/`SEC`/`OUT` controls, cooperative `STOP`, and champion export.
+- `crates/redforge-core`: Zero-unsafe library (`adapters`, `arena`, `contract`, `corpus`, `compiler`, `profiler`, `oracle`, `memory`, `ai_client`, `loop_engine`, `mcp`) + 32 unit & E2E integration tests.
+- `crates/redforge-cli`: Headless binary (`doctor`, `evolve`, `arena`, `evaluate`, `clean`, `memory`, `mcp`) with `--explore` multi-language selection, rolling build GC, tokenomics reporting, and cooperative `Ctrl+C` partial-champion export.
+- `crates/redforge-ui`: Native GPU window (`egui`/`eframe`, Bayer-dithered liquid-blood theme) with 6-toolchain badges (`CARGO`, `FORGE`, `BLOOD`, `ZIG`, `C/C++`, `RATTLE`), `CORPUS`, `OUT`, `SEC`, `CLEAN`, cooperative `STOP`, Gate 1.5 alerts, and per-run token stats.

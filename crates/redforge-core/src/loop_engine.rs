@@ -1,13 +1,14 @@
 #![forbid(unsafe_code)]
 
+use crate::adapters::adapter_for;
 use crate::ai_client::{
-    AiConfig, TokenUsage, generate_candidates, repair_candidate, session_token_usage,
+    AiConfig, RunTokenTracker, TokenUsage, generate_candidates_tracked, repair_candidate_tracked,
 };
 use crate::compiler::{
-    CompileArtifact, ToolchainStatus, cleanup_losing_candidates, compile_candidate_with_safety,
+    CompileArtifact, ToolchainStatus, cleanup_losing_candidates, compile_candidate_with_toolchain,
     gc_stale_workspace_artifacts,
 };
-use crate::contract::{Backend, CandidateProposal, Language};
+use crate::contract::{CandidateProposal, Language};
 use crate::corpus::{Corpus, CorpusConfig};
 use crate::memory::EvolutionaryMemory;
 use crate::oracle::{BaselineOracle, EvalReport, Gate1Result, ScoreWeights};
@@ -27,9 +28,10 @@ fn default_gc_keep_window() -> u32 {
 }
 
 /// Controls security boundaries during evolutionary optimization.
-/// - `Strict` (default): enforces `#![forbid(unsafe_code)]`, `-F unsafe-code`, and all security invariants.
-/// - `Relaxed`: permits `unsafe` Rust / low-level SIMD intrinsics for maximum throughput while still
-///   requiring 100% bit-for-bit Gate 1 SHA-256 equivalence.
+/// - `Strict` (default): enforces `#![forbid(unsafe_code)]`, `-F unsafe-code`, C/C++ ASan+UBSan,
+///   Zig ReleaseSafe, Rattle proved-only, and all security invariants.
+/// - `Relaxed`: permits `unsafe` Rust / SIMD intrinsics / direct `-O3` / `ReleaseFast` for maximum
+///   throughput while still requiring 100% bit-for-bit Gate 1 SHA-256 equivalence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SecurityProfile {
@@ -51,10 +53,7 @@ impl SecurityProfile {
     }
 }
 
-/// Controls the desired final output language after intermediate `Rust ⇄ Blood` exploration.
-/// - `Auto` (default): picks the highest-scoring bit-exact champion regardless of language.
-/// - `Rust`: allows intermediate Blood exploration, but targets a final optimized Rust champion.
-/// - `Blood`: allows intermediate Rust exploration, but targets a final optimized Blood `v0.0.22` champion.
+/// Controls the desired final output language after multi-language exploration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OutputLanguage {
@@ -62,6 +61,11 @@ pub enum OutputLanguage {
     Auto,
     Rust,
     Blood,
+    Zig,
+    C,
+    #[serde(alias = "c++")]
+    Cpp,
+    Rattle,
 }
 
 impl OutputLanguage {
@@ -70,6 +74,23 @@ impl OutputLanguage {
             Self::Auto => None,
             Self::Rust => Some(Language::Rust),
             Self::Blood => Some(Language::Blood),
+            Self::Zig => Some(Language::Zig),
+            Self::C => Some(Language::C),
+            Self::Cpp => Some(Language::Cpp),
+            Self::Rattle => Some(Language::Rattle),
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "rust" | "rs" => Some(Self::Rust),
+            "blood" => Some(Self::Blood),
+            "zig" => Some(Self::Zig),
+            "c" => Some(Self::C),
+            "cpp" | "c++" | "cxx" => Some(Self::Cpp),
+            "rattle" | "rt" => Some(Self::Rattle),
+            _ => None,
         }
     }
 
@@ -78,6 +99,10 @@ impl OutputLanguage {
             Self::Auto => "auto",
             Self::Rust => "rust",
             Self::Blood => "blood",
+            Self::Zig => "zig",
+            Self::C => "c",
+            Self::Cpp => "cpp",
+            Self::Rattle => "rattle",
         }
     }
 }
@@ -103,6 +128,9 @@ pub struct LoopConfig {
     pub security_profile: SecurityProfile,
     #[serde(default)]
     pub output_language: OutputLanguage,
+    /// Optional explicit set of languages to explore (defaults to `[Rust, Blood]` when empty).
+    #[serde(default)]
+    pub explore_languages: Vec<Language>,
     #[serde(default = "default_gc_keep_window")]
     pub gc_keep_window: u32,
     pub timeout_ms: u64,
@@ -115,6 +143,8 @@ pub struct EvaluatedCandidate {
     pub proposal: CandidateProposal,
     pub compile_ms: f64,
     pub compiler_used: String,
+    #[serde(default)]
+    pub safety_guarantee: String,
     pub repair_attempts: u32,
     pub report: EvalReport,
 }
@@ -276,19 +306,23 @@ where
 
     let corpus = Corpus::generate(&cfg.corpus);
     let base_dir = cfg.workspace_dir.join("baseline");
-    let base_backend = match cfg.baseline_language {
-        Language::Rust => Backend::Forge,
-        Language::Blood => Backend::Blood,
-    };
+    let base_adapter = adapter_for(cfg.baseline_language);
+    if !base_adapter.is_available(&toolchain) {
+        return Err(format!(
+            "baseline language `{}` compiler is not installed on host",
+            cfg.baseline_language.as_str()
+        ));
+    }
+    let base_backend = base_adapter.default_backend(&toolchain);
 
     let allow_unsafe = cfg.security_profile.allow_unsafe_rust();
-    let base_art = compile_candidate_with_safety(
+    let base_art = compile_candidate_with_toolchain(
         &base_dir,
         "redforge_baseline",
         cfg.baseline_language,
         base_backend,
         &baseline_code,
-        toolchain.forge_available,
+        &toolchain,
         allow_unsafe,
     )
     .map_err(|e| format!("baseline compile failed: {e}"))?;
@@ -350,6 +384,26 @@ where
         }
         dirs
     };
+    let mut explore_languages: Vec<Language> = if cfg.explore_languages.is_empty() {
+        let mut defaults = vec![Language::Rust, Language::Blood];
+        if !defaults.contains(&cfg.baseline_language) {
+            defaults.push(cfg.baseline_language);
+        }
+        if let Some(out_req) = cfg.output_language.target_lang()
+            && !defaults.contains(&out_req)
+        {
+            defaults.push(out_req);
+        }
+        defaults
+    } else {
+        cfg.explore_languages.clone()
+    };
+    explore_languages.retain(|&l| adapter_for(l).is_available(&toolchain));
+    if explore_languages.is_empty() {
+        explore_languages.push(cfg.baseline_language);
+    }
+
+    let token_tracker = RunTokenTracker::new();
     let mut history = Vec::new();
     const CONVERGENCE_PATIENCE: u32 = 2;
     const PERSISTENT_PATIENCE: u32 = 8;
@@ -432,19 +486,38 @@ where
 
         let out_lang_note = match cfg.output_language {
             OutputLanguage::Auto => {
-                "Target output language: AUTO (best bit-exact champion in Rust or Blood)"
+                "Target output language: AUTO (best bit-exact champion across active exploration languages)"
             }
             OutputLanguage::Rust => {
-                "Target output language: RUST (intermediate Blood exploration allowed; final champion MUST be optimized Rust)"
+                "Target output language: RUST (intermediate cross-language exploration allowed; final champion MUST be optimized Rust)"
             }
             OutputLanguage::Blood => {
-                "Target output language: BLOOD v0.0.22 (intermediate Rust exploration allowed; final champion MUST be optimized Blood)"
+                "Target output language: BLOOD (intermediate cross-language exploration allowed; final champion MUST be optimized Blood)"
+            }
+            OutputLanguage::Zig => {
+                "Target output language: ZIG (intermediate cross-language exploration allowed; final champion MUST be optimized Zig)"
+            }
+            OutputLanguage::C => {
+                "Target output language: C (intermediate cross-language exploration allowed; final champion MUST be optimized C passing ASan+UBSan)"
+            }
+            OutputLanguage::Cpp => {
+                "Target output language: C++ (intermediate cross-language exploration allowed; final champion MUST be optimized C++ passing ASan+UBSan)"
+            }
+            OutputLanguage::Rattle => {
+                "Target output language: RATTLE (intermediate cross-language exploration allowed; final champion MUST be optimized Rattle)"
             }
         };
+
+        let explore_names = explore_languages
+            .iter()
+            .map(|l| l.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
 
         let telemetry_summary = format!(
             "{mode_note}\n\
 {out_lang_note}\n\
+Active exploration languages: [{explore_names}]\n\
 Corpus profile: {} ({} frames, bench_scale={})\n\
 Baseline: median={:.3}ms (p95={:.3}ms, std={:.3}ms, jitter={:.1}%), bin={}B, hw=[{}]\n\
 Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
@@ -462,7 +535,7 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
             champion.hw_digest
         );
 
-        let batch = generate_candidates(
+        let batch = generate_candidates_tracked(
             ai_cfg,
             generation,
             champion.lang,
@@ -471,13 +544,14 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
             &telemetry_summary,
             &learned,
             &dead_ends,
-            toolchain.blood_available,
+            &explore_languages,
             allow_unsafe,
             stagnant_gens,
             cfg.persistent,
+            Some(&token_tracker),
         )?;
 
-        // Phase A (Parallel): Compile + Gate 1 Bit-Exact + Self-Healing Repair Loop
+        // Phase A (Parallel): Compile + Gate 1 Bit-Exact (with ASan/UBSan/ReleaseSafe policy) + Self-Healing Repair Loop
         let mut compile_errors: Vec<(CandidateProposal, String, Vec<PathBuf>)> = Vec::new();
         let mut prepared: Vec<PreparedCandidate> = Vec::new();
 
@@ -485,17 +559,18 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
             let mut handles = Vec::new();
             for initial_proposal in batch.candidates {
                 let ws = cfg.workspace_dir.clone();
-                let forge_ok = toolchain.forge_available;
-                let blood_ok = toolchain.blood_available;
+                let tc_ref = &toolchain;
                 let max_repairs = cfg.max_repair_attempts;
                 let oracle_ref = &oracle;
                 let corpus_ref = &corpus;
                 let ai_ref = ai_cfg;
                 let base_code_ref = &baseline_code;
+                let tracker_ref = &token_tracker;
                 let emitter_clone = Arc::clone(&emitter);
                 let cancel_clone = Arc::clone(&cancel_flag);
+                let fallback_prop = initial_proposal.clone();
 
-                handles.push(s.spawn(move || {
+                let handle = s.spawn(move || {
                     let emit_local = |ev: ProgressEvent| {
                         if let Ok(mut cb) = emitter_clone.lock() {
                             cb(ev);
@@ -504,10 +579,13 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
 
                     let mut proposal = initial_proposal;
                     let mut created_dirs = Vec::new();
-                    if proposal.language == Language::Blood && !blood_ok {
+                    if !adapter_for(proposal.language).is_available(tc_ref) {
                         return Err(Box::new((
-                            proposal,
-                            "blood compiler not installed on host".into(),
+                            proposal.clone(),
+                            format!(
+                                "{} compiler not installed on host",
+                                proposal.language.as_str()
+                            ),
                             created_dirs,
                         )));
                     }
@@ -525,20 +603,22 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                         let cand_dir =
                             ws.join(format!("gen_{generation}_{}_r{attempt}", proposal.id));
                         created_dirs.push(cand_dir.clone());
-                        let crate_name =
-                            format!("rf_g{}_{}", generation, proposal.id.to_lowercase());
-                        let src_file = match proposal.language {
-                            Language::Rust => cand_dir.join("src/main.rs"),
-                            Language::Blood => cand_dir.join("src/main.blood"),
-                        };
+                        let crate_name = format!(
+                            "rf_g{}_{}_r{attempt}",
+                            generation,
+                            proposal.id.to_lowercase()
+                        );
+                        let src_file = cand_dir
+                            .join("src")
+                            .join(format!("main.{}", proposal.language.extension()));
 
-                        match compile_candidate_with_safety(
+                        match compile_candidate_with_toolchain(
                             &cand_dir,
                             &crate_name,
                             proposal.language,
                             proposal.backend,
                             &proposal.source_code,
-                            forge_ok,
+                            tc_ref,
                             allow_unsafe,
                         ) {
                             Ok(artifact) => {
@@ -550,8 +630,12 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                                     compile_ms: artifact.compile_ms,
                                 });
 
-                                let gate1 =
-                                    oracle_ref.verify_gate1(&artifact.binary_path, corpus_ref);
+                                let gate1 = oracle_ref.verify_gate1_with_policy(
+                                    artifact.gate1_binary(),
+                                    corpus_ref,
+                                    proposal.language,
+                                    !allow_unsafe,
+                                );
                                 if gate1.passed
                                     || attempt >= max_repairs
                                     || !ai_ref.has_live_llm()
@@ -580,7 +664,7 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                                     reason: reason.clone(),
                                 });
 
-                                match repair_candidate(
+                                match repair_candidate_tracked(
                                     ai_ref,
                                     &proposal,
                                     attempt,
@@ -589,6 +673,7 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                                     gate1.shrunk_counterexample_hex.as_deref(),
                                     base_code_ref,
                                     allow_unsafe,
+                                    Some(tracker_ref),
                                 ) {
                                     Ok(fixed) => {
                                         if validate_repair_identity(&proposal, &fixed).is_ok() {
@@ -631,7 +716,7 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                                     attempt,
                                     reason: "compile error".into(),
                                 });
-                                match repair_candidate(
+                                match repair_candidate_tracked(
                                     ai_ref,
                                     &proposal,
                                     attempt,
@@ -640,6 +725,7 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                                     None,
                                     base_code_ref,
                                     allow_unsafe,
+                                    Some(tracker_ref),
                                 ) {
                                     Ok(fixed) => {
                                         if validate_repair_identity(&proposal, &fixed).is_ok() {
@@ -659,12 +745,20 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                             }
                         }
                     }
-                }));
+                });
+                handles.push((fallback_prop, handle));
             }
 
             handles
                 .into_iter()
-                .map(|h| h.join().expect("worker thread panicked"))
+                .map(|(fallback_prop, h)| match h.join() {
+                    Ok(res) => res,
+                    Err(_) => Err(Box::new((
+                        fallback_prop,
+                        "candidate worker thread panicked (isolated)".into(),
+                        Vec::new(),
+                    ))),
+                })
                 .collect()
         });
 
@@ -815,6 +909,7 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                 proposal: prep.proposal,
                 compile_ms: prep.artifact.compile_ms,
                 compiler_used: prep.artifact.compiler_used,
+                safety_guarantee: prep.artifact.safety_guarantee,
                 repair_attempts: prep.repair_attempts,
                 report,
             };
@@ -907,7 +1002,7 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
         best_language: best.lang,
         best_source_path: best.source_path.clone(),
         best_source_code: Some(best.code.clone()),
-        token_usage: session_token_usage(),
+        token_usage: token_tracker.snapshot(),
         disk_reclaimed_bytes: total_reclaimed_bytes,
     };
     emit(ProgressEvent::Completed(outcome.clone()));

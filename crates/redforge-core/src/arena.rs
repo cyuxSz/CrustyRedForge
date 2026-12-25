@@ -1,0 +1,607 @@
+#![forbid(unsafe_code)]
+
+//! Multi-language differential benchmark & token-economics arena (`redforge arena`).
+//!
+//! Evaluates multiple languages (`rust`, `blood`, `zig`, `c`, `cpp`, `rattle`) against the
+//! EXACT same immutable SHA-256 oracle, measuring latency, speedup, Peak RSS, binary size,
+//! safety guarantee (`forbid(unsafe)`, `ASan+UBSan->O3`, `ReleaseSafe->Fast`, `rattle-PROVED`),
+//! and AI token cost (`prompt`, `completion`, `repair`, `speedup / 1k tokens`).
+
+use crate::adapters::adapter_for;
+use crate::ai_client::{
+    AiConfig, RunTokenTracker, TokenUsage, generate_single_for_language, repair_candidate_tracked,
+};
+use crate::compiler::{ToolchainStatus, compile_candidate_with_toolchain};
+use crate::contract::{
+    Backend, CandidateProposal, Language, parse_and_validate_batch, validate_candidate,
+};
+use crate::corpus::{Corpus, CorpusConfig};
+use crate::loop_engine::{SecurityProfile, validate_repair_identity};
+use crate::oracle::{BaselineOracle, ScoreWeights};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArenaConfig {
+    pub target_name: String,
+    pub baseline_source: PathBuf,
+    pub baseline_language: Language,
+    pub languages: Vec<Language>,
+    pub workspace_dir: PathBuf,
+    pub security_profile: SecurityProfile,
+    pub max_repair_attempts: u32,
+    pub warmup_runs: usize,
+    pub bench_runs: usize,
+    pub bench_scale: usize,
+    pub timeout_ms: u64,
+    pub corpus: CorpusConfig,
+    pub weights: ScoreWeights,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArenaEntry {
+    pub id: String,
+    pub language: Language,
+    pub backend: Backend,
+    pub compiler_used: String,
+    pub safety_guarantee: String,
+    pub strategy: String,
+    pub gate1_passed: bool,
+    pub repair_attempts: u32,
+    pub compile_ms: f64,
+    pub median_ms: Option<f64>,
+    pub p95_ms: Option<f64>,
+    pub jitter_pct: Option<f64>,
+    pub speedup: Option<f64>,
+    pub peak_rss_kb: Option<u64>,
+    pub binary_bytes: Option<u64>,
+    pub warning_count: u32,
+    pub score_delta: f64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub repair_tokens: u64,
+    pub speedup_per_1k_tokens: Option<f64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArenaReport {
+    pub target_name: String,
+    pub security_profile: SecurityProfile,
+    pub corpus_profile: String,
+    pub corpus_frames: usize,
+    pub bench_scale: usize,
+    pub baseline_language: Language,
+    pub baseline_sha256: String,
+    pub baseline_ms: f64,
+    pub baseline_rss_kb: u64,
+    pub baseline_bytes: u64,
+    pub toolchain: ToolchainStatus,
+    pub entries: Vec<ArenaEntry>,
+    pub total_tokens: TokenUsage,
+    pub winner_id: Option<String>,
+}
+
+impl ArenaReport {
+    /// Renders a reproducible Markdown comparison table (latency, RSS, binary, tokens, safety).
+    pub fn to_markdown(&self) -> String {
+        let mut md = String::new();
+        md.push_str(&format!(
+            "## CrustyRedForge Arena — `{}` (`{}` · `{}` · {} frames × {})\n\n",
+            self.target_name,
+            self.security_profile.as_str(),
+            self.corpus_profile,
+            self.corpus_frames,
+            self.bench_scale
+        ));
+        md.push_str(&format!(
+            "- **Oracle SHA-256:** `{}`\n- **Baseline ({}):** `{:.3} ms` · `{} KB` RSS · `{} B`\n\n",
+            &self.baseline_sha256[..16.min(self.baseline_sha256.len())],
+            self.baseline_language.as_str(),
+            self.baseline_ms,
+            self.baseline_rss_kb,
+            self.baseline_bytes
+        ));
+        md.push_str(
+            "| ID | Lang | Backend | Safety | Gate 1 | Median | Speedup | Peak RSS | Binary | Tokens (rep) | Score |\n",
+        );
+        md.push_str("| :---: | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n");
+        for e in &self.entries {
+            let gate = if e.gate1_passed {
+                "BIT-EXACT ✓"
+            } else {
+                "FAIL ✗"
+            };
+            let med = e
+                .median_ms
+                .map(|m| format!("{m:.3} ms"))
+                .unwrap_or_else(|| "—".into());
+            let spd = e
+                .speedup
+                .map(|s| format!("{s:.2}x"))
+                .unwrap_or_else(|| "—".into());
+            let rss = e
+                .peak_rss_kb
+                .map(|r| format!("{r} KB"))
+                .unwrap_or_else(|| "—".into());
+            let bin = e
+                .binary_bytes
+                .map(|b| format!("{b} B"))
+                .unwrap_or_else(|| "—".into());
+            let total_tok = e.prompt_tokens.saturating_add(e.completion_tokens);
+            let tok_str = if total_tok > 0 {
+                format!("{total_tok} ({})", e.repair_tokens)
+            } else {
+                "0 (local)".into()
+            };
+            md.push_str(&format!(
+                "| `{}` | `{}` | `{}` | `{}` | {} | {} | **{}** | {} | {} | {} | `{:+.1}` |\n",
+                e.id,
+                e.language.as_str(),
+                e.compiler_used,
+                e.safety_guarantee,
+                gate,
+                med,
+                spd,
+                rss,
+                bin,
+                tok_str,
+                e.score_delta
+            ));
+        }
+        md
+    }
+}
+
+/// Runs a multi-language empirical benchmark & tokenomics arena against a single immutable baseline oracle.
+///
+/// Candidates can be supplied via `ai_cfg.candidates_file` (offline/deterministic or hand-crafted multi-lang),
+/// generated via live LLM (one dedicated prompt per language for clean token attribution), or tested with
+/// explicit `(Language, Backend, PathBuf)` source overrides.
+pub fn run_arena(
+    cfg: &ArenaConfig,
+    ai_cfg: &AiConfig,
+    source_files: &[(Language, Option<Backend>, PathBuf)],
+) -> Result<ArenaReport, String> {
+    let tc = ToolchainStatus::detect();
+    fs::create_dir_all(&cfg.workspace_dir).map_err(|e| e.to_string())?;
+    let baseline_code = fs::read_to_string(&cfg.baseline_source).map_err(|e| {
+        format!(
+            "failed reading baseline {}: {e}",
+            cfg.baseline_source.display()
+        )
+    })?;
+
+    let corpus = Corpus::generate(&cfg.corpus);
+    let allow_unsafe = cfg.security_profile.allow_unsafe_rust();
+    let base_adapter = adapter_for(cfg.baseline_language);
+    if !base_adapter.is_available(&tc) {
+        return Err(format!(
+            "baseline language `{}` compiler not installed on host",
+            cfg.baseline_language.as_str()
+        ));
+    }
+
+    let base_dir = cfg.workspace_dir.join("baseline");
+    let base_backend = base_adapter.default_backend(&tc);
+    let base_art = compile_candidate_with_toolchain(
+        &base_dir,
+        "arena_baseline",
+        cfg.baseline_language,
+        base_backend,
+        &baseline_code,
+        &tc,
+        allow_unsafe,
+    )
+    .map_err(|e| format!("arena baseline compile failed: {e}"))?;
+
+    let oracle = BaselineOracle::establish_with_scale(
+        &base_art.binary_path,
+        Some(&base_art.work_dir),
+        cfg.baseline_language,
+        base_art.binary_bytes,
+        &corpus,
+        cfg.warmup_runs,
+        cfg.bench_runs,
+        cfg.timeout_ms,
+        cfg.bench_scale,
+    )?;
+
+    let tracker = RunTokenTracker::new();
+    // (proposal, initial_gen_prompt_tokens, initial_gen_completion_tokens)
+    let mut proposals: Vec<(CandidateProposal, u64, u64)> = Vec::new();
+
+    // 1. Explicit candidate source files (e.g. `--entry blood:path/main.blood --entry c:path/main.c`)
+    for (idx, (lang, backend_opt, path)) in source_files.iter().enumerate() {
+        let code = fs::read_to_string(path)
+            .map_err(|e| format!("failed reading arena entry {}: {e}", path.display()))?;
+        let backend = backend_opt.unwrap_or_else(|| adapter_for(*lang).default_backend(&tc));
+        let prop = CandidateProposal {
+            id: format!("P{}", idx + 1),
+            language: *lang,
+            backend,
+            strategy: path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("entry")
+                .to_string(),
+            hypothesis: format!("Arena entry from {}", path.display()),
+            invariants: vec!["Bit-exact framed ABI SHA-256 parity".into()],
+            source_code: code,
+        };
+        proposals.push((prop, 0, 0));
+    }
+
+    // 2. Optional candidates JSON file
+    if proposals.is_empty()
+        && let Some(cfile) = &ai_cfg.candidates_file
+    {
+        let raw = fs::read_to_string(cfile)
+            .map_err(|e| format!("failed reading candidates file {}: {e}", cfile.display()))?;
+        let batch = parse_and_validate_batch(&raw, allow_unsafe).map_err(|e| e.to_string())?;
+        proposals = batch.candidates.into_iter().map(|p| (p, 0, 0)).collect();
+    }
+
+    // 3. Live LLM generation: one isolated call per requested `(Language, Backend)` for clean token attribution
+    if proposals.is_empty() && ai_cfg.has_live_llm() {
+        let mut idx = 1usize;
+        for &lang in &cfg.languages {
+            let ad = adapter_for(lang);
+            if !ad.is_available(&tc) {
+                continue;
+            }
+            let backend = ad.default_backend(&tc);
+            let id = format!("P{idx}");
+            idx += 1;
+            let lang_key = lang.as_str().to_string();
+            let before_gen = tracker
+                .snapshot()
+                .per_language
+                .get(&lang_key)
+                .cloned()
+                .unwrap_or_default();
+            if let Ok(prop) = generate_single_for_language(
+                ai_cfg,
+                &id,
+                lang,
+                backend,
+                cfg.baseline_language,
+                &baseline_code,
+                allow_unsafe,
+                Some(&tracker),
+            ) {
+                let after_gen = tracker
+                    .snapshot()
+                    .per_language
+                    .get(&lang_key)
+                    .cloned()
+                    .unwrap_or_default();
+                let gen_p = after_gen
+                    .prompt_tokens
+                    .saturating_sub(before_gen.prompt_tokens);
+                let gen_c = after_gen
+                    .completion_tokens
+                    .saturating_sub(before_gen.completion_tokens);
+                proposals.push((prop, gen_p, gen_c));
+            }
+        }
+    }
+
+    // 4. Offline fallback: evaluate baseline itself across Rust Forge/LLVM if no entries & no LLM
+    if proposals.is_empty() {
+        let mut idx = 1usize;
+        for &lang in &cfg.languages {
+            if lang == cfg.baseline_language && adapter_for(lang).is_available(&tc) {
+                let backends: Vec<Backend> = if lang == Language::Rust && tc.forge_available {
+                    vec![Backend::Forge, Backend::Llvm]
+                } else {
+                    vec![adapter_for(lang).default_backend(&tc)]
+                };
+                for backend in backends {
+                    proposals.push((
+                        CandidateProposal {
+                            id: format!("P{idx}"),
+                            language: lang,
+                            backend,
+                            strategy: format!("baseline_{}", backend.as_str()),
+                            hypothesis: "Baseline reference under target backend".into(),
+                            invariants: vec!["Bit-exact framed ABI SHA-256 parity".into()],
+                            source_code: baseline_code.clone(),
+                        },
+                        0,
+                        0,
+                    ));
+                    idx += 1;
+                }
+            }
+        }
+    }
+
+    let mut entries = Vec::with_capacity(proposals.len());
+
+    for (mut proposal, gen_prompt_tok, gen_comp_tok) in proposals {
+        let ad = adapter_for(proposal.language);
+        let lang_key = proposal.language.as_str().to_string();
+        let before_tok = tracker
+            .snapshot()
+            .per_language
+            .get(&lang_key)
+            .cloned()
+            .unwrap_or_default();
+
+        if !ad.is_available(&tc) {
+            entries.push(ArenaEntry {
+                id: proposal.id,
+                language: proposal.language,
+                backend: proposal.backend,
+                compiler_used: "missing".into(),
+                safety_guarantee: ad.safety_label(proposal.backend, !allow_unsafe).into(),
+                strategy: proposal.strategy,
+                gate1_passed: false,
+                repair_attempts: 0,
+                compile_ms: 0.0,
+                median_ms: None,
+                p95_ms: None,
+                jitter_pct: None,
+                speedup: None,
+                peak_rss_kb: None,
+                binary_bytes: None,
+                warning_count: 0,
+                score_delta: -100.0,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                repair_tokens: 0,
+                speedup_per_1k_tokens: None,
+                error: Some(format!(
+                    "{} compiler not installed on host",
+                    proposal.language.as_str()
+                )),
+            });
+            continue;
+        }
+
+        if let Err(v_err) = validate_candidate(&proposal, allow_unsafe) {
+            entries.push(ArenaEntry {
+                id: proposal.id,
+                language: proposal.language,
+                backend: proposal.backend,
+                compiler_used: "contract-rejected".into(),
+                safety_guarantee: ad.safety_label(proposal.backend, !allow_unsafe).into(),
+                strategy: proposal.strategy,
+                gate1_passed: false,
+                repair_attempts: 0,
+                compile_ms: 0.0,
+                median_ms: None,
+                p95_ms: None,
+                jitter_pct: None,
+                speedup: None,
+                peak_rss_kb: None,
+                binary_bytes: None,
+                warning_count: 0,
+                score_delta: -100.0,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                repair_tokens: 0,
+                speedup_per_1k_tokens: None,
+                error: Some(v_err.to_string()),
+            });
+            continue;
+        }
+
+        let mut attempt = 0u32;
+        let eval_res = loop {
+            let work_dir = cfg.workspace_dir.join(format!(
+                "arena_{}_{}_r{attempt}",
+                proposal.id,
+                proposal.language.as_str()
+            ));
+            let crate_name = format!(
+                "rf_arena_{}_{}_r{attempt}",
+                proposal.id.to_ascii_lowercase(),
+                proposal.language.as_str()
+            );
+            match compile_candidate_with_toolchain(
+                &work_dir,
+                &crate_name,
+                proposal.language,
+                proposal.backend,
+                &proposal.source_code,
+                &tc,
+                allow_unsafe,
+            ) {
+                Ok(art) => {
+                    let gate1 = oracle.verify_gate1_with_policy(
+                        art.gate1_binary(),
+                        &corpus,
+                        proposal.language,
+                        !allow_unsafe,
+                    );
+                    if gate1.passed || attempt >= cfg.max_repair_attempts || !ai_cfg.has_live_llm()
+                    {
+                        break Ok((art, gate1, attempt));
+                    }
+                    let reason = gate1
+                        .failure_reason
+                        .clone()
+                        .unwrap_or_else(|| "bit-for-bit divergence".into());
+                    attempt += 1;
+                    match repair_candidate_tracked(
+                        ai_cfg,
+                        &proposal,
+                        attempt,
+                        "GATE_1_BIT_MISMATCH",
+                        &reason,
+                        gate1.shrunk_counterexample_hex.as_deref(),
+                        &baseline_code,
+                        allow_unsafe,
+                        Some(&tracker),
+                    ) {
+                        Ok(fixed) if validate_repair_identity(&proposal, &fixed).is_ok() => {
+                            proposal = fixed;
+                        }
+                        _ => break Ok((art, gate1, attempt)),
+                    }
+                }
+                Err(err) => {
+                    let err_str = err.to_string();
+                    if attempt >= cfg.max_repair_attempts || !ai_cfg.has_live_llm() {
+                        break Err((err_str, attempt));
+                    }
+                    attempt += 1;
+                    match repair_candidate_tracked(
+                        ai_cfg,
+                        &proposal,
+                        attempt,
+                        "COMPILE_ERROR",
+                        &err_str,
+                        None,
+                        &baseline_code,
+                        allow_unsafe,
+                        Some(&tracker),
+                    ) {
+                        Ok(fixed) if validate_repair_identity(&proposal, &fixed).is_ok() => {
+                            proposal = fixed;
+                        }
+                        _ => break Err((err_str, attempt)),
+                    }
+                }
+            }
+        };
+
+        let after_tok = tracker
+            .snapshot()
+            .per_language
+            .get(&lang_key)
+            .cloned()
+            .unwrap_or_default();
+        let d_prompt = gen_prompt_tok.saturating_add(
+            after_tok
+                .prompt_tokens
+                .saturating_sub(before_tok.prompt_tokens),
+        );
+        let d_comp = gen_comp_tok.saturating_add(
+            after_tok
+                .completion_tokens
+                .saturating_sub(before_tok.completion_tokens),
+        );
+        let d_rep = after_tok
+            .repair_tokens
+            .saturating_sub(before_tok.repair_tokens);
+        let entry_tok_total = d_prompt.saturating_add(d_comp);
+
+        match eval_res {
+            Ok((art, gate1, repairs)) => {
+                let report = oracle.benchmark_gate2_with_quality(
+                    &art.binary_path,
+                    Some(&art.work_dir),
+                    proposal.language,
+                    art.binary_bytes,
+                    &corpus,
+                    cfg.warmup_runs,
+                    cfg.bench_runs,
+                    &cfg.weights,
+                    gate1,
+                    art.budget_warnings,
+                    art.warning_count,
+                );
+                let speedup = report.telemetry.as_ref().and_then(|t| {
+                    if t.median_ms > 0.0 {
+                        Some(oracle.baseline_telemetry.median_ms / t.median_ms)
+                    } else {
+                        None
+                    }
+                });
+                let speedup_per_1k = speedup.and_then(|s| {
+                    if entry_tok_total > 0 {
+                        Some(s / (entry_tok_total as f64 / 1000.0))
+                    } else {
+                        None
+                    }
+                });
+                entries.push(ArenaEntry {
+                    id: proposal.id,
+                    language: proposal.language,
+                    backend: proposal.backend,
+                    compiler_used: art.compiler_used,
+                    safety_guarantee: art.safety_guarantee,
+                    strategy: proposal.strategy,
+                    gate1_passed: report.gate1.passed,
+                    repair_attempts: repairs,
+                    compile_ms: art.compile_ms,
+                    median_ms: report.telemetry.as_ref().map(|t| t.median_ms),
+                    p95_ms: report.telemetry.as_ref().map(|t| t.p95_ms),
+                    jitter_pct: report.telemetry.as_ref().map(|t| t.jitter_pct),
+                    speedup,
+                    peak_rss_kb: report.telemetry.as_ref().map(|t| t.hw.peak_rss_kb),
+                    binary_bytes: Some(art.binary_bytes),
+                    warning_count: art.warning_count,
+                    score_delta: report.score_delta,
+                    prompt_tokens: d_prompt,
+                    completion_tokens: d_comp,
+                    repair_tokens: d_rep,
+                    speedup_per_1k_tokens: speedup_per_1k,
+                    error: report.gate1.failure_reason,
+                });
+            }
+            Err((err_str, repairs)) => {
+                entries.push(ArenaEntry {
+                    id: proposal.id,
+                    language: proposal.language,
+                    backend: proposal.backend,
+                    compiler_used: "compile-failed".into(),
+                    safety_guarantee: ad.safety_label(proposal.backend, !allow_unsafe).into(),
+                    strategy: proposal.strategy,
+                    gate1_passed: false,
+                    repair_attempts: repairs,
+                    compile_ms: 0.0,
+                    median_ms: None,
+                    p95_ms: None,
+                    jitter_pct: None,
+                    speedup: None,
+                    peak_rss_kb: None,
+                    binary_bytes: None,
+                    warning_count: 0,
+                    score_delta: -100.0,
+                    prompt_tokens: d_prompt,
+                    completion_tokens: d_comp,
+                    repair_tokens: d_rep,
+                    speedup_per_1k_tokens: None,
+                    error: Some(err_str),
+                });
+            }
+        }
+    }
+
+    let winner_id = entries
+        .iter()
+        .filter(|e| e.gate1_passed)
+        .max_by(|a, b| a.score_delta.total_cmp(&b.score_delta))
+        .map(|e| e.id.clone());
+
+    Ok(ArenaReport {
+        target_name: cfg.target_name.clone(),
+        security_profile: cfg.security_profile,
+        corpus_profile: cfg.corpus.profile.as_str().into(),
+        corpus_frames: corpus.frames.len(),
+        bench_scale: cfg.bench_scale,
+        baseline_language: cfg.baseline_language,
+        baseline_sha256: oracle.expected_sha256,
+        baseline_ms: oracle.baseline_telemetry.median_ms,
+        baseline_rss_kb: oracle.baseline_telemetry.hw.peak_rss_kb,
+        baseline_bytes: oracle.baseline_telemetry.binary_bytes,
+        toolchain: tc,
+        entries,
+        total_tokens: tracker.snapshot(),
+        winner_id,
+    })
+}
+
+pub fn save_arena_json(report: &ArenaReport, path: &Path) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(report).map_err(|e| e.to_string())?;
+    fs::write(path, json).map_err(|e| e.to_string())
+}
+
+pub fn save_arena_markdown(report: &ArenaReport, path: &Path) -> Result<(), String> {
+    fs::write(path, report.to_markdown()).map_err(|e| e.to_string())
+}

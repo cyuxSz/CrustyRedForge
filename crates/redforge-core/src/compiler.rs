@@ -16,6 +16,22 @@ pub struct ToolchainStatus {
     pub forge_version: Option<String>,
     pub cargo_available: bool,
     pub cargo_version: Option<String>,
+    #[serde(default)]
+    pub zig_available: bool,
+    #[serde(default)]
+    pub zig_version: Option<String>,
+    #[serde(default)]
+    pub clang_available: bool,
+    #[serde(default)]
+    pub clang_version: Option<String>,
+    #[serde(default)]
+    pub gcc_available: bool,
+    #[serde(default)]
+    pub gcc_version: Option<String>,
+    #[serde(default)]
+    pub rattle_available: bool,
+    #[serde(default)]
+    pub rattle_version: Option<String>,
     pub perf_available: bool,
     pub gnu_time_available: bool,
     pub windows_rss_fallback: bool,
@@ -26,6 +42,12 @@ impl ToolchainStatus {
         let blood_version = probe_version("blood", &["--version"]);
         let forge_version = probe_forge();
         let cargo_version = probe_version("cargo", &["--version"]);
+        let zig_version = probe_version("zig", &["version"]);
+        let clang_version = probe_first_line("clang", &["--version"]);
+        let gcc_version = probe_first_line("gcc", &["--version"]);
+        let rattle_bin = crate::adapters::resolve_rattle_bin();
+        let rattle_version =
+            probe_first_line(rattle_bin.to_string_lossy().as_ref(), &["--version"]);
         let perf_available = probe_version("perf", &["--version"]).is_some();
         let gnu_time_available = Path::new("/usr/bin/time").exists();
 
@@ -36,6 +58,14 @@ impl ToolchainStatus {
             forge_version,
             cargo_available: cargo_version.is_some(),
             cargo_version,
+            zig_available: zig_version.is_some(),
+            zig_version,
+            clang_available: clang_version.is_some(),
+            clang_version,
+            gcc_available: gcc_version.is_some(),
+            gcc_version,
+            rattle_available: rattle_version.is_some(),
+            rattle_version,
             perf_available,
             gnu_time_available,
             windows_rss_fallback: cfg!(windows),
@@ -48,6 +78,10 @@ pub fn probe_forge() -> Option<String> {
     probe_version("forge", &["--forge-version"])
         .or_else(|| probe_version("forge", &["--version"]))
         .or_else(|| probe_version("rforge", &["--forge-version"]))
+}
+
+fn probe_first_line(bin: &str, args: &[&str]) -> Option<String> {
+    probe_version(bin, args).map(|s| s.lines().next().unwrap_or(&s).trim().to_string())
 }
 
 fn probe_version(bin: &str, args: &[&str]) -> Option<String> {
@@ -69,6 +103,10 @@ fn probe_version(bin: &str, args: &[&str]) -> Option<String> {
 pub struct CompileArtifact {
     pub work_dir: PathBuf,
     pub binary_path: PathBuf,
+    /// Optional separate safety/sanitizer binary for Gate 1 (e.g., C/C++ ASan+UBSan or Zig ReleaseSafe)
+    /// while `binary_path` holds the optimized release binary benchmarked in Gate 2.
+    #[serde(default)]
+    pub gate1_binary_path: Option<PathBuf>,
     pub compile_ms: f64,
     pub binary_bytes: u64,
     pub compiler_used: String,
@@ -76,6 +114,17 @@ pub struct CompileArtifact {
     pub budget_warnings: Vec<String>,
     #[serde(default)]
     pub warning_count: u32,
+    #[serde(default)]
+    pub safety_guarantee: String,
+}
+
+impl CompileArtifact {
+    /// Returns the binary that Gate 1 should execute (sanitizer/ReleaseSafe build when present).
+    pub fn gate1_binary(&self) -> &Path {
+        self.gate1_binary_path
+            .as_deref()
+            .unwrap_or(&self.binary_path)
+    }
 }
 
 /// Summary of reclaimed build directories and stale `.shared_target` artifacts.
@@ -115,7 +164,7 @@ pub fn compile_candidate(
     )
 }
 
-/// Compiles a candidate with explicit control over whether `unsafe` Rust code is permitted.
+/// Compiles a candidate with explicit control over whether `unsafe` / relaxed mode is permitted.
 pub fn compile_candidate_with_safety(
     work_dir: &Path,
     crate_name: &str,
@@ -123,20 +172,41 @@ pub fn compile_candidate_with_safety(
     backend: Backend,
     source_code: &str,
     use_forge_if_available: bool,
-    allow_unsafe_rust: bool,
+    allow_unsafe: bool,
+) -> Result<CompileArtifact, CompileError> {
+    let mut tc = ToolchainStatus::detect();
+    tc.forge_available = use_forge_if_available;
+    compile_candidate_with_toolchain(
+        work_dir,
+        crate_name,
+        language,
+        backend,
+        source_code,
+        &tc,
+        allow_unsafe,
+    )
+}
+
+/// Compiles a candidate through its registered `LanguageAdapter` using an already-probed `ToolchainStatus`.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_candidate_with_toolchain(
+    work_dir: &Path,
+    crate_name: &str,
+    language: Language,
+    backend: Backend,
+    source_code: &str,
+    tc: &ToolchainStatus,
+    allow_unsafe: bool,
 ) -> Result<CompileArtifact, CompileError> {
     fs::create_dir_all(work_dir.join("src"))?;
-    match language {
-        Language::Rust => compile_rust(
-            work_dir,
-            crate_name,
-            backend,
-            source_code,
-            use_forge_if_available,
-            allow_unsafe_rust,
-        ),
-        Language::Blood => compile_blood(work_dir, crate_name, source_code),
-    }
+    crate::adapters::adapter_for(language).compile(
+        work_dir,
+        crate_name,
+        backend,
+        source_code,
+        tc,
+        allow_unsafe,
+    )
 }
 
 /// Removes directories of losing candidates after a generation completes, keeping only
@@ -300,8 +370,17 @@ pub fn clean_workspace(workspace_dir: &Path, keep_shared_cache: bool) -> CleanRe
                                     || sn.starts_with("eval_")
                                 {
                                     let sz = dir_size_bytes(&sp);
-                                    if fs::remove_file(&sp).is_ok() {
-                                        report.removed_files += 1;
+                                    let ok = if sp.is_dir() {
+                                        fs::remove_dir_all(&sp).is_ok()
+                                    } else {
+                                        fs::remove_file(&sp).is_ok()
+                                    };
+                                    if ok {
+                                        if sp.is_dir() {
+                                            report.removed_dirs += 1;
+                                        } else {
+                                            report.removed_files += 1;
+                                        }
                                         report.reclaimed_bytes =
                                             report.reclaimed_bytes.saturating_add(sz);
                                     }
@@ -339,7 +418,7 @@ fn resolve_shared_target_dir(work_dir: &Path) -> Result<PathBuf, std::io::Error>
     Ok(fs::canonicalize(&target_dir).unwrap_or(target_dir))
 }
 
-fn compile_rust(
+pub(crate) fn compile_rust_internal(
     work_dir: &Path,
     crate_name: &str,
     backend: Backend,
@@ -425,12 +504,14 @@ fn compile_rust(
     Ok(CompileArtifact {
         work_dir: work_dir.to_path_buf(),
         binary_path,
+        gate1_binary_path: None,
         compile_ms,
         binary_bytes,
         compiler_used: label,
         diagnostics: truncate_stderr(&stderr_text, 800),
         budget_warnings: Vec::new(),
         warning_count,
+        safety_guarantee: String::new(),
     })
 }
 
@@ -447,10 +528,23 @@ fn detect_blood_namespace(source_code: &str) -> Option<String> {
     None
 }
 
-fn compile_blood(
+fn format_blood_compiler_label(blood_version: Option<&str>) -> String {
+    if let Some(raw) = blood_version {
+        for tok in raw.split_whitespace() {
+            let clean = tok.trim_start_matches('v');
+            if clean.chars().next().is_some_and(|c| c.is_ascii_digit()) && clean.contains('.') {
+                return format!("blood-{clean}");
+            }
+        }
+    }
+    "blood".to_string()
+}
+
+pub(crate) fn compile_blood_internal(
     work_dir: &Path,
     pkg_name: &str,
     source_code: &str,
+    blood_version: Option<&str>,
 ) -> Result<CompileArtifact, CompileError> {
     let safe_pkg = pkg_name.replace('-', "_");
     let (namespace, final_source) = match detect_blood_namespace(source_code) {
@@ -530,26 +624,229 @@ fn compile_blood(
     Ok(CompileArtifact {
         work_dir: work_dir.to_path_buf(),
         binary_path,
+        gate1_binary_path: None,
         compile_ms,
         binary_bytes,
-        compiler_used: "blood-0.0.22".into(),
+        compiler_used: format_blood_compiler_label(blood_version),
         diagnostics: truncate_stderr(&combined_diag, 800),
         budget_warnings,
         warning_count,
+        safety_guarantee: String::new(),
     })
 }
 
-/// Counts actionable compiler warning lines (ignoring Cargo's trailing summary line `generated N warning(s)`).
+const WARN_SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const WARN_SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const WARN_SWAR_W: u64 = WARN_SWAR_LO * (b'w' as u64);
+
+#[inline(always)]
+fn warn_swar_eq(word: u64, mask: u64) -> u64 {
+    let x = word ^ mask;
+    x.wrapping_sub(WARN_SWAR_LO) & !x & WARN_SWAR_HI
+}
+
+#[inline(always)]
+fn warn_find_byte(bytes: &[u8], start: usize, needle: u8) -> usize {
+    let n = bytes.len();
+    let mask = WARN_SWAR_LO.wrapping_mul(needle as u64);
+    let mut i = start;
+    while i + 8 <= n {
+        let w = u64::from_le_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        let m = warn_swar_eq(w, mask);
+        if m != 0 {
+            return i + ((m.trailing_zeros() >> 3) as usize);
+        }
+        i += 8;
+    }
+    while i < n && bytes[i] != needle {
+        i += 1;
+    }
+    i
+}
+
+#[inline(always)]
+fn warn_find_w_32(bytes: &[u8], start: usize, limit: usize) -> usize {
+    let mut i = start;
+    while i + 32 <= limit {
+        let w0 = u64::from_le_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        let w1 = u64::from_le_bytes([
+            bytes[i + 8],
+            bytes[i + 9],
+            bytes[i + 10],
+            bytes[i + 11],
+            bytes[i + 12],
+            bytes[i + 13],
+            bytes[i + 14],
+            bytes[i + 15],
+        ]);
+        let w2 = u64::from_le_bytes([
+            bytes[i + 16],
+            bytes[i + 17],
+            bytes[i + 18],
+            bytes[i + 19],
+            bytes[i + 20],
+            bytes[i + 21],
+            bytes[i + 22],
+            bytes[i + 23],
+        ]);
+        let w3 = u64::from_le_bytes([
+            bytes[i + 24],
+            bytes[i + 25],
+            bytes[i + 26],
+            bytes[i + 27],
+            bytes[i + 28],
+            bytes[i + 29],
+            bytes[i + 30],
+            bytes[i + 31],
+        ]);
+        let m0 = warn_swar_eq(w0, WARN_SWAR_W);
+        let m1 = warn_swar_eq(w1, WARN_SWAR_W);
+        let m2 = warn_swar_eq(w2, WARN_SWAR_W);
+        let m3 = warn_swar_eq(w3, WARN_SWAR_W);
+        if (m0 | m1 | m2 | m3) != 0 {
+            if m0 != 0 {
+                return i + ((m0.trailing_zeros() >> 3) as usize);
+            }
+            if m1 != 0 {
+                return i + 8 + ((m1.trailing_zeros() >> 3) as usize);
+            }
+            if m2 != 0 {
+                return i + 16 + ((m2.trailing_zeros() >> 3) as usize);
+            }
+            return i + 24 + ((m3.trailing_zeros() >> 3) as usize);
+        }
+        i += 32;
+    }
+    while i + 8 <= limit {
+        let w = u64::from_le_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        let m = warn_swar_eq(w, WARN_SWAR_W);
+        if m != 0 {
+            return i + ((m.trailing_zeros() >> 3) as usize);
+        }
+        i += 8;
+    }
+    while i < limit && bytes[i] != b'w' {
+        i += 1;
+    }
+    i
+}
+
+#[inline(always)]
+fn warn_contains(hay: &[u8], needle: &[u8]) -> bool {
+    let nlen = needle.len();
+    if hay.len() < nlen {
+        return false;
+    }
+    let first = needle[0];
+    let limit = hay.len() - nlen + 1;
+    let mut pos = 0;
+    while pos < limit {
+        let idx = warn_find_byte(hay, pos, first);
+        if idx >= limit {
+            return false;
+        }
+        if &hay[idx..idx + nlen] == needle {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
+}
+
+#[inline(always)]
+fn is_prefix_whitespace(diagnostics: &str, ls: usize, hit: usize) -> bool {
+    let bytes = diagnostics.as_bytes();
+    let mut k = ls;
+    while k < hit {
+        let b = bytes[k];
+        if matches!(b, b' ' | b'\t' | b'\r' | 0x0B | 0x0C) {
+            k += 1;
+        } else if b >= 0x80 {
+            return diagnostics[k..hit].trim_start().is_empty();
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Counts actionable compiler warning lines across Rust, Blood, Zig, Clang, and GCC
+/// (ignoring Cargo's trailing summary line `generated N warning(s)`).
+///
+/// Dogfooded via `redforge arena` (v1.4.0, 7.16× faster in `#![forbid(unsafe_code)]` Rust):
+/// scans diagnostics in 32-byte SWAR chunks anchored on `b'w'` so non-warning lines are
+/// never split or scanned twice, while preserving exact UTF-8 `trim_start()` semantics.
 pub fn count_compiler_warnings(diagnostics: &str) -> u32 {
-    diagnostics
-        .lines()
-        .map(str::trim_start)
-        .filter(|line| {
-            let is_warn = line.starts_with("warning:") || line.starts_with("warning[");
-            let is_summary = line.contains("generated ") && line.contains(" warning");
-            is_warn && !is_summary
-        })
-        .count() as u32
+    let bytes = diagnostics.as_bytes();
+    let n = bytes.len();
+    if n < 8 {
+        return 0;
+    }
+    let mut count: u32 = 0;
+    let mut pos: usize = 0;
+    let limit = n - 7;
+
+    while pos < limit {
+        let hit = warn_find_w_32(bytes, pos, limit);
+        if hit >= limit {
+            break;
+        }
+        let b7 = bytes[hit + 7];
+        if (b7 == b':' || b7 == b'[') && &bytes[hit + 1..hit + 7] == b"arning" {
+            let mut ls = hit;
+            while ls > 0 && bytes[ls - 1] != b'\n' {
+                ls -= 1;
+            }
+            let is_colon_warn =
+                b7 == b':' && hit >= ls + 2 && bytes[hit - 1] == b' ' && bytes[hit - 2] == b':';
+            let is_valid_hit = is_colon_warn || is_prefix_whitespace(diagnostics, ls, hit);
+
+            if is_valid_hit {
+                let nl = warn_find_byte(bytes, hit + 8, b'\n');
+                let mut le = nl;
+                if le > ls && bytes[le - 1] == b'\r' {
+                    le -= 1;
+                }
+                let trimmed = diagnostics[ls..le].trim_start().as_bytes();
+                let is_summary =
+                    warn_contains(trimmed, b"generated ") && warn_contains(trimmed, b" warning");
+                if !is_summary {
+                    count += 1;
+                }
+                pos = if nl < n { nl + 1 } else { n };
+                continue;
+            }
+        }
+        pos = hit + 1;
+    }
+    count
 }
 
 pub fn extract_blood_budget_warnings(diagnostics: &str) -> Vec<String> {
@@ -565,7 +862,7 @@ pub fn extract_blood_budget_warnings(diagnostics: &str) -> Vec<String> {
         .collect()
 }
 
-fn truncate_stderr(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_stderr(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
     } else {
@@ -579,10 +876,40 @@ fn truncate_stderr(s: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
 
+    fn count_warnings_naive_reference(diagnostics: &str) -> u32 {
+        diagnostics
+            .lines()
+            .map(str::trim_start)
+            .filter(|line| {
+                let is_warn = line.starts_with("warning:")
+                    || line.starts_with("warning[")
+                    || line.contains(": warning:");
+                let is_summary = line.contains("generated ") && line.contains(" warning");
+                is_warn && !is_summary
+            })
+            .count() as u32
+    }
+
     #[test]
     fn counts_actionable_warnings_excluding_summary_line() {
-        let diag = "warning: unused variable: `x`\n  --> src/main.rs:2:9\nwarning[unused_mut]: variable does not need to be mutable\nwarning: `rf_g1_p1` (bin \"rf_g1_p1\") generated 2 warnings\n";
-        assert_eq!(count_compiler_warnings(diag), 2);
+        let samples = [
+            "",
+            "warning:",
+            "warning: unused variable: `x`\n  --> src/main.rs:2:9\nwarning[unused_mut]: variable does not need to be mutable\nwarning: `rf_g1_p1` (bin \"rf_g1_p1\") generated 2 warnings\n",
+            "src/main.c:42:17: warning: sign compare\r\nsrc/main.c:88:5: note: macro\r\n   src/a.cpp:1:2: warning: unused\r\n",
+            "  foo warning: not prefix : warning: real clang hit\n\u{00A0}\u{3000}warning: unicode ws prefix\n warning: generated 1\n",
+            "warning: a : warning: b : warning: c\nwarning[dead_code]: x\n1 warning generated.\n",
+        ];
+        for s in samples {
+            assert_eq!(
+                count_compiler_warnings(s),
+                count_warnings_naive_reference(s),
+                "SWAR anchor counter must match reference on: {s:?}"
+            );
+        }
+        assert_eq!(count_compiler_warnings(samples[2]), 2);
+        assert_eq!(count_compiler_warnings(samples[3]), 2);
+        assert_eq!(count_compiler_warnings(samples[4]), 3);
     }
 
     #[test]

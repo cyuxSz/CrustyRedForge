@@ -4,12 +4,12 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, RichText, Stroke,
 };
 use redforge_core::ai_client::AiConfig;
-use redforge_core::compiler::ToolchainStatus;
+use redforge_core::compiler::{ToolchainStatus, clean_workspace};
 use redforge_core::contract::Language;
-use redforge_core::corpus::CorpusConfig;
+use redforge_core::corpus::{CorpusConfig, CorpusProfile};
 use redforge_core::loop_engine::{
-    EvaluatedCandidate, GenerationSummary, LoopConfig, LoopOutcome, ProgressEvent,
-    run_evolution_loop_cancellable,
+    EvaluatedCandidate, GenerationSummary, LoopConfig, LoopOutcome, OutputLanguage, ProgressEvent,
+    SecurityProfile, run_evolution_loop_cancellable,
 };
 use redforge_core::memory::{DeadEnd, EvolutionaryMemory, LearnedRule};
 use redforge_core::oracle::ScoreWeights;
@@ -58,8 +58,9 @@ struct RedforgeApp {
     max_repairs: u32,
     dry_run: bool,
     persistent: bool,
-    security_profile: redforge_core::loop_engine::SecurityProfile,
-    output_language: redforge_core::loop_engine::OutputLanguage,
+    security_profile: SecurityProfile,
+    output_language: OutputLanguage,
+    corpus_profile: CorpusProfile,
     running: bool,
     cancel_flag: Arc<AtomicBool>,
     tab: ActiveTab,
@@ -93,8 +94,9 @@ impl RedforgeApp {
             max_repairs: 2,
             dry_run: true,
             persistent: false,
-            security_profile: redforge_core::loop_engine::SecurityProfile::Strict,
-            output_language: redforge_core::loop_engine::OutputLanguage::Auto,
+            security_profile: SecurityProfile::Strict,
+            output_language: OutputLanguage::Auto,
+            corpus_profile: CorpusProfile::Standard,
             running: false,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             tab: ActiveTab::Cycle,
@@ -135,6 +137,7 @@ impl RedforgeApp {
             target_name: self.target_name.clone(),
             baseline_language: Language::from_path(&path),
             baseline_source: path,
+            explore_languages: Vec::new(),
             workspace_dir: PathBuf::from(".redforge_tmp"),
             memory_db: PathBuf::from(&self.db_path),
             generations: self.generations.max(1),
@@ -149,7 +152,10 @@ impl RedforgeApp {
             output_language: self.output_language,
             gc_keep_window: 2,
             timeout_ms: 15_000,
-            corpus: CorpusConfig::default(),
+            corpus: CorpusConfig {
+                profile: self.corpus_profile,
+                ..Default::default()
+            },
             weights: ScoreWeights::default(),
         };
         let ai_cfg = AiConfig::from_env(self.dry_run, None);
@@ -245,10 +251,20 @@ impl RedforgeApp {
                     ProgressEvent::Completed(out) => {
                         self.export_path =
                             format!("exported_champion.{}", out.best_language.extension());
+                        let tok_note = if out.token_usage.total_tokens() > 0 {
+                            format!(
+                                " · {} tok ({} rep)",
+                                out.token_usage.total_tokens(),
+                                out.token_usage.repair_tokens
+                            )
+                        } else {
+                            String::new()
+                        };
                         self.status_line = format!(
-                            "COMPLETE — Champion {:+.1} pts ({})",
+                            "COMPLETE — Champion {:+.1} pts ({}){}",
                             out.best_score,
-                            out.best_language.as_str()
+                            out.best_language.as_str(),
+                            tok_note
                         );
                         self.cached_champion_code = out
                             .best_source_code
@@ -317,7 +333,7 @@ impl eframe::App for RedforgeApp {
             )
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.set_max_width(920.0);
+                    ui.set_max_width(960.0);
 
                     // Top bar (MURMUR x blood-lang.org header)
                     ui.horizontal(|ui| {
@@ -332,15 +348,21 @@ impl eframe::App for RedforgeApp {
                             RichText::new(concat!(
                                 "v",
                                 env!("CARGO_PKG_VERSION"),
-                                " · RUST ⇄ BLOOD · P1..Pn"
+                                " · RUST ⇄ BLOOD ⇄ ZIG ⇄ C · P1..Pn"
                             ))
-                            .font(FontId::new(12.0, FontFamily::Monospace))
+                            .font(FontId::new(11.5, FontFamily::Monospace))
                             .color(TEXT_MUTED),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            badge(ui, "RATTLE", self.toolchain.rattle_available);
+                            badge(
+                                ui,
+                                "C/C++",
+                                self.toolchain.clang_available || self.toolchain.gcc_available,
+                            );
+                            badge(ui, "ZIG", self.toolchain.zig_available);
                             badge(ui, "BLOOD", self.toolchain.blood_available);
                             badge(ui, "FORGE", self.toolchain.forge_available);
-                            badge(ui, "PERF", self.toolchain.perf_available);
                             badge(ui, "CARGO", self.toolchain.cargo_available);
                         });
                     });
@@ -359,7 +381,7 @@ impl eframe::App for RedforgeApp {
                             );
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.target_path)
-                                    .desired_width(240.0),
+                                    .desired_width(225.0),
                             );
                             ui.label(
                                 RichText::new("GEN")
@@ -375,10 +397,7 @@ impl eframe::App for RedforgeApp {
                             ui.add(egui::DragValue::new(&mut self.max_repairs).range(0..=5));
                             ui.checkbox(&mut self.dry_run, "Dry-Run");
                             ui.checkbox(&mut self.persistent, "Persistent");
-                            let is_strict = matches!(
-                                self.security_profile,
-                                redforge_core::loop_engine::SecurityProfile::Strict
-                            );
+                            let is_strict = matches!(self.security_profile, SecurityProfile::Strict);
                             let sec_btn = egui::Button::new(
                                 RichText::new(if is_strict {
                                     "SEC: STRICT"
@@ -386,11 +405,7 @@ impl eframe::App for RedforgeApp {
                                     "SEC: RELAXED"
                                 })
                                 .font(FontId::monospace(10.5))
-                                .color(if is_strict {
-                                    PASS_EMERALD
-                                } else {
-                                    WARN_AMBER
-                                }),
+                                .color(if is_strict { PASS_EMERALD } else { WARN_AMBER }),
                             )
                             .fill(SURFACE_CARD)
                             .stroke(Stroke::new(
@@ -400,15 +415,43 @@ impl eframe::App for RedforgeApp {
                             .corner_radius(CornerRadius::same(2));
                             if ui.add_enabled(!self.running, sec_btn).clicked() {
                                 self.security_profile = if is_strict {
-                                    redforge_core::loop_engine::SecurityProfile::Relaxed
+                                    SecurityProfile::Relaxed
                                 } else {
-                                    redforge_core::loop_engine::SecurityProfile::Strict
+                                    SecurityProfile::Strict
+                                };
+                            }
+                            let corpus_label = match self.corpus_profile {
+                                CorpusProfile::Standard => "CORPUS: STD",
+                                CorpusProfile::Security => "CORPUS: SEC",
+                                CorpusProfile::Stress => "CORPUS: STRESS",
+                            };
+                            let corpus_btn = egui::Button::new(
+                                RichText::new(corpus_label)
+                                    .font(FontId::monospace(10.5))
+                                    .color(if matches!(self.corpus_profile, CorpusProfile::Standard) {
+                                        TEXT_PRIMARY
+                                    } else {
+                                        WARN_AMBER
+                                    }),
+                            )
+                            .fill(SURFACE_CARD)
+                            .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                            .corner_radius(CornerRadius::same(2));
+                            if ui.add_enabled(!self.running, corpus_btn).clicked() {
+                                self.corpus_profile = match self.corpus_profile {
+                                    CorpusProfile::Standard => CorpusProfile::Security,
+                                    CorpusProfile::Security => CorpusProfile::Stress,
+                                    CorpusProfile::Stress => CorpusProfile::Standard,
                                 };
                             }
                             let out_label = match self.output_language {
-                                redforge_core::loop_engine::OutputLanguage::Auto => "OUT: AUTO",
-                                redforge_core::loop_engine::OutputLanguage::Rust => "OUT: RUST",
-                                redforge_core::loop_engine::OutputLanguage::Blood => "OUT: BLOOD",
+                                OutputLanguage::Auto => "OUT: AUTO",
+                                OutputLanguage::Rust => "OUT: RUST",
+                                OutputLanguage::Blood => "OUT: BLOOD",
+                                OutputLanguage::Zig => "OUT: ZIG",
+                                OutputLanguage::C => "OUT: C",
+                                OutputLanguage::Cpp => "OUT: C++",
+                                OutputLanguage::Rattle => "OUT: RATTLE",
                             };
                             let out_btn = egui::Button::new(
                                 RichText::new(out_label)
@@ -420,16 +463,30 @@ impl eframe::App for RedforgeApp {
                             .corner_radius(CornerRadius::same(2));
                             if ui.add_enabled(!self.running, out_btn).clicked() {
                                 self.output_language = match self.output_language {
-                                    redforge_core::loop_engine::OutputLanguage::Auto => {
-                                        redforge_core::loop_engine::OutputLanguage::Rust
-                                    }
-                                    redforge_core::loop_engine::OutputLanguage::Rust => {
-                                        redforge_core::loop_engine::OutputLanguage::Blood
-                                    }
-                                    redforge_core::loop_engine::OutputLanguage::Blood => {
-                                        redforge_core::loop_engine::OutputLanguage::Auto
-                                    }
+                                    OutputLanguage::Auto => OutputLanguage::Rust,
+                                    OutputLanguage::Rust => OutputLanguage::Blood,
+                                    OutputLanguage::Blood => OutputLanguage::Zig,
+                                    OutputLanguage::Zig => OutputLanguage::C,
+                                    OutputLanguage::C => OutputLanguage::Cpp,
+                                    OutputLanguage::Cpp => OutputLanguage::Rattle,
+                                    OutputLanguage::Rattle => OutputLanguage::Auto,
                                 };
+                            }
+                            let clean_btn = egui::Button::new(
+                                RichText::new("CLEAN")
+                                    .font(FontId::monospace(10.5))
+                                    .color(TEXT_MUTED),
+                            )
+                            .fill(SURFACE_CARD)
+                            .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                            .corner_radius(CornerRadius::same(2));
+                            if ui.add_enabled(!self.running, clean_btn).clicked() {
+                                let rep = clean_workspace(std::path::Path::new(".redforge_tmp"), true);
+                                let mb = (rep.reclaimed_bytes as f64) / (1024.0 * 1024.0);
+                                self.status_line = format!(
+                                    "CLEAN — reclaimed {:.2} MiB ({} dirs, {} files; shared cache kept).",
+                                    mb, rep.removed_dirs, rep.removed_files
+                                );
                             }
                             let btn = egui::Button::new(
                                 RichText::new(if self.running {
@@ -519,6 +576,28 @@ impl RedforgeApp {
                         .font(FontId::monospace(11.0))
                         .color(TEXT_MUTED),
                 );
+                if let Some(out) = &self.outcome
+                    && out.token_usage.total_tokens() > 0
+                {
+                    let total_calls: u64 = out
+                        .token_usage
+                        .per_language
+                        .values()
+                        .map(|s| u64::from(s.calls))
+                        .sum();
+                    ui.label(
+                        RichText::new(format!(
+                            "AI TOKENS: {} total (in={} · out={} · repair={} · calls={})",
+                            out.token_usage.total_tokens(),
+                            out.token_usage.prompt_tokens,
+                            out.token_usage.completion_tokens,
+                            out.token_usage.repair_tokens,
+                            total_calls
+                        ))
+                        .font(FontId::monospace(10.5))
+                        .color(WARN_AMBER),
+                    );
+                }
             });
             ui.add_space(10.0);
         }
@@ -605,7 +684,7 @@ impl RedforgeApp {
             };
 
             card_frame().show(ui, |ui| {
-                // Header row: ID, language/backend, status, score
+                // Header row: ID, language/backend, safety guarantee, status, score
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(&cand.proposal.id)
@@ -619,16 +698,26 @@ impl RedforgeApp {
                     );
                     ui.label(
                         RichText::new(format!(
-                            "{} · {}",
+                            "{} · {} · [{}]",
                             cand.proposal.language.as_str().to_uppercase(),
-                            cand.compiler_used
+                            cand.compiler_used,
+                            cand.safety_guarantee
                         ))
-                        .font(FontId::monospace(11.0))
+                        .font(FontId::monospace(10.5))
                         .color(TEXT_MUTED),
                     );
                     if cand.repair_attempts > 0 {
                         ui.label(
                             RichText::new(format!("FIXED ×{}", cand.repair_attempts))
+                                .font(FontId::monospace(10.0))
+                                .color(WARN_AMBER),
+                        );
+                    }
+                    if let Some(t) = &cand.report.telemetry
+                        && t.warning_count > 0
+                    {
+                        ui.label(
+                            RichText::new(format!("WARN ×{}", t.warning_count))
                                 .font(FontId::monospace(10.0))
                                 .color(WARN_AMBER),
                         );
@@ -685,6 +774,13 @@ impl RedforgeApp {
                             .font(FontId::monospace(10.5))
                             .color(TEXT_MUTED),
                     );
+                    if let Some(rss_w) = &t.rss_regression_warning {
+                        ui.label(
+                            RichText::new(format!("[ANTI-DOS] {rss_w}"))
+                                .font(FontId::monospace(10.0))
+                                .color(BLOOD_CRIMSON),
+                        );
+                    }
                     if let Some(bp) = &t.hw.blood_profile_summary {
                         ui.label(
                             RichText::new(format!("blood_profile: {bp}"))

@@ -3,11 +3,16 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Language {
     Rust,
     Blood,
+    Zig,
+    C,
+    #[serde(alias = "c++")]
+    Cpp,
+    Rattle,
 }
 
 impl Language {
@@ -15,6 +20,10 @@ impl Language {
         match self {
             Language::Rust => "rust",
             Language::Blood => "blood",
+            Language::Zig => "zig",
+            Language::C => "c",
+            Language::Cpp => "cpp",
+            Language::Rattle => "rattle",
         }
     }
 
@@ -22,23 +31,62 @@ impl Language {
         match self {
             Language::Rust => "rs",
             Language::Blood => "blood",
+            Language::Zig => "zig",
+            Language::C => "c",
+            Language::Cpp => "cpp",
+            Language::Rattle => "rt",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rust" | "rs" => Some(Language::Rust),
+            "blood" => Some(Language::Blood),
+            "zig" => Some(Language::Zig),
+            "c" => Some(Language::C),
+            "cpp" | "c++" | "cxx" | "cc" => Some(Language::Cpp),
+            "rattle" | "rt" => Some(Language::Rattle),
+            _ => None,
         }
     }
 
     pub fn from_path(path: &std::path::Path) -> Self {
         match path.extension().and_then(|e| e.to_str()) {
             Some("blood") => Language::Blood,
+            Some("zig") => Language::Zig,
+            Some("c") => Language::C,
+            Some("cpp" | "cc" | "cxx") => Language::Cpp,
+            Some("rt" | "rattle") => Language::Rattle,
             _ => Language::Rust,
         }
+    }
+
+    pub fn all() -> &'static [Language] {
+        &[
+            Language::Rust,
+            Language::Blood,
+            Language::Zig,
+            Language::C,
+            Language::Cpp,
+            Language::Rattle,
+        ]
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum Backend {
     Forge,
     Llvm,
     Blood,
+    #[serde(alias = "zig")]
+    ZigSafe,
+    ZigFast,
+    Clang,
+    Gcc,
+    #[serde(alias = "rattle")]
+    RattleProved,
+    RattleUnproved,
 }
 
 impl Backend {
@@ -47,6 +95,37 @@ impl Backend {
             Backend::Forge => "forge",
             Backend::Llvm => "llvm",
             Backend::Blood => "blood",
+            Backend::ZigSafe => "zig-safe",
+            Backend::ZigFast => "zig-fast",
+            Backend::Clang => "clang",
+            Backend::Gcc => "gcc",
+            Backend::RattleProved => "rattle-proved",
+            Backend::RattleUnproved => "rattle-unproved",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "forge" => Some(Backend::Forge),
+            "llvm" | "cargo" => Some(Backend::Llvm),
+            "blood" => Some(Backend::Blood),
+            "zig-safe" | "zig_safe" => Some(Backend::ZigSafe),
+            "zig" | "zig-fast" | "zig_fast" => Some(Backend::ZigFast),
+            "clang" | "clang++" => Some(Backend::Clang),
+            "gcc" | "g++" => Some(Backend::Gcc),
+            "rattle" | "rattle-proved" | "rattle_proved" => Some(Backend::RattleProved),
+            "rattle-unproved" | "rattle_unproved" => Some(Backend::RattleUnproved),
+            _ => None,
+        }
+    }
+
+    pub fn is_compatible_with(self, lang: Language) -> bool {
+        match lang {
+            Language::Rust => matches!(self, Backend::Forge | Backend::Llvm),
+            Language::Blood => matches!(self, Backend::Blood),
+            Language::Zig => matches!(self, Backend::ZigSafe | Backend::ZigFast),
+            Language::C | Language::Cpp => matches!(self, Backend::Clang | Backend::Gcc),
+            Language::Rattle => matches!(self, Backend::RattleProved | Backend::RattleUnproved),
         }
     }
 }
@@ -422,7 +501,7 @@ fn scan_source_for_violations(
             _ => {
                 let prev_is_ident = i > 0 && is_ident_byte(bytes[i - 1]);
                 if !prev_is_ident {
-                    if lang == Language::Rust
+                    if matches!(lang, Language::Rust | Language::Rattle)
                         && !allow_unsafe_rust
                         && b == b'u'
                         && bytes[i..].starts_with(b"unsafe")
@@ -431,7 +510,7 @@ fn scan_source_for_violations(
                         return Err("unsafe code forbidden by strict contract".into());
                     }
 
-                    if (lang == Language::Blood || !allow_unsafe_rust)
+                    if (matches!(lang, Language::Blood | Language::Rattle) || !allow_unsafe_rust)
                         && b == b'e'
                         && bytes[i..].starts_with(b"extern")
                         && bytes.get(i + 6).is_none_or(|&next| !is_ident_byte(next))
@@ -467,6 +546,123 @@ fn scan_source_for_violations(
     Ok(())
 }
 
+/// Lexer-aware security scanner for Zig, C, and C++ (skips `//`, `/* */`, `"..."`, `'...'`).
+fn scan_systems_lang_violations(
+    src: &str,
+    lang: Language,
+    allow_unsafe: bool,
+) -> Result<(), String> {
+    const ZIG_BANNED: &[&[u8]] = &[
+        b"std.fs",
+        b"std.process",
+        b"std.net",
+        b"std.posix.getenv",
+        b"std.posix.socket",
+        b"std.posix.open",
+        b"@cImport",
+    ];
+    const C_CPP_BANNED: &[&[u8]] = &[
+        b"system",
+        b"popen",
+        b"execve",
+        b"execvp",
+        b"execl",
+        b"fork",
+        b"socket",
+        b"connect",
+        b"fopen",
+        b"getenv",
+        b"dlopen",
+        b"std::filesystem",
+        b"std::ifstream",
+        b"std::ofstream",
+    ];
+    let banned = match lang {
+        Language::Zig => ZIG_BANNED,
+        Language::C | Language::Cpp => C_CPP_BANNED,
+        _ => return Ok(()),
+    };
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < n {
+            if bytes[i + 1] == b'/' {
+                i = find_byte_swar(bytes, i + 2, b'\n');
+                if i < n {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i + 1] == b'*' && lang != Language::Zig {
+                i += 2;
+                while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(n);
+                continue;
+            }
+        }
+        if b == b'"' {
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(n);
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\'' {
+            i += 1;
+            while i < n && bytes[i] != b'\'' && bytes[i] != b'\n' {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(n);
+                } else {
+                    i += 1;
+                }
+            }
+            if i < n && bytes[i] == b'\'' {
+                i += 1;
+            }
+            continue;
+        }
+
+        let prev_is_ident = i > 0 && is_ident_byte(bytes[i - 1]);
+        if !prev_is_ident {
+            if lang == Language::Zig
+                && !allow_unsafe
+                && b == b'e'
+                && bytes[i..].starts_with(b"extern")
+                && bytes.get(i + 6).is_none_or(|&next| !is_ident_byte(next))
+            {
+                return Err("extern FFI forbidden in strict Zig contract".into());
+            }
+            for &tok in banned {
+                if bytes[i..].starts_with(tok)
+                    && bytes
+                        .get(i + tok.len())
+                        .is_none_or(|&next| !is_ident_byte(next))
+                {
+                    let tok_str = std::str::from_utf8(tok).unwrap_or("banned_token");
+                    return Err(format!(
+                        "non-deterministic or ambient I/O token forbidden ({}): {tok_str}",
+                        lang.as_str()
+                    ));
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 pub fn validate_candidate(
     c: &CandidateProposal,
     allow_unsafe_rust: bool,
@@ -478,17 +674,21 @@ pub fn validate_candidate(
             "id must match ^P[0-9]+$".into(),
         ));
     }
-    match (c.language, c.backend) {
-        (Language::Rust, Backend::Blood) | (Language::Blood, Backend::Forge | Backend::Llvm) => {
-            return Err(ContractError::Violation(
-                c.id.clone(),
-                format!(
-                    "incompatible language/backend pair: {:?}/{:?}",
-                    c.language, c.backend
-                ),
-            ));
-        }
-        _ => {}
+    if !c.backend.is_compatible_with(c.language) {
+        return Err(ContractError::Violation(
+            c.id.clone(),
+            format!(
+                "incompatible language/backend pair: {:?}/{:?}",
+                c.language, c.backend
+            ),
+        ));
+    }
+    if c.language == Language::Rattle && c.backend == Backend::RattleUnproved && !allow_unsafe_rust
+    {
+        return Err(ContractError::Violation(
+            c.id.clone(),
+            "rattle-unproved skips all formal & memory-safety proofs; forbidden in strict profile (use rattle-proved or --security-profile relaxed)".into(),
+        ));
     }
     if c.strategy.trim().len() < 3 {
         return Err(ContractError::Violation(
@@ -509,7 +709,15 @@ pub fn validate_candidate(
         ));
     }
 
-    if let Err(reason) = scan_source_for_violations(&c.source_code, c.language, allow_unsafe_rust) {
+    let scan_res = match c.language {
+        Language::Rust | Language::Blood | Language::Rattle => {
+            scan_source_for_violations(&c.source_code, c.language, allow_unsafe_rust)
+        }
+        Language::Zig | Language::C | Language::Cpp => {
+            scan_systems_lang_violations(&c.source_code, c.language, allow_unsafe_rust)
+        }
+    };
+    if let Err(reason) = scan_res {
         return Err(ContractError::Violation(c.id.clone(), reason));
     }
     Ok(())

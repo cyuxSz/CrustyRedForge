@@ -1,4 +1,4 @@
-name: CrustyRedForge v1.2.0 Cloud Evolution & Differential CI
+name: CrustyRedForge v1.4.0 Cloud Evolution & Multi-Language Arena CI
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       target_file:
-        description: "Target kernel source file (.rs or .blood)"
+        description: "Target kernel source file (.rs, .blood, .zig, .c, .cpp, or .rtl)"
         default: "examples/kernels/rust_baseline/src/main.rs"
       generations:
         description: "Number of evolutionary generations"
@@ -23,36 +23,53 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install system tools (Clang, LLD, GNU time)
+      - name: Install system tools (Clang, GCC, LLD, GNU time)
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld time
+          sudo apt-get install -y clang gcc g++ lld time xz-utils
 
-      - name: Cache Forge BLAKE3 store, Blood store & Cargo registry
+      - name: Cache Forge BLAKE3 store, Blood store, Zig & Cargo registry
         uses: actions/cache@v4
         with:
           path: |
             ~/.forge/store
             ~/.blood
+            ~/.local/zig-linux-x86_64-0.14.0
             ~/.cargo/registry
-          key: redforge-v120-${{ runner.os }}-${{ hashFiles('Cargo.toml') }}
-          restore-keys: redforge-v120-${{ runner.os }}-
+          key: redforge-v140-${{ runner.os }}-${{ hashFiles('Cargo.toml') }}
+          restore-keys: redforge-v140-${{ runner.os }}-
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install Blood v0.0.22
         run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.22/tools/install/install.sh
-          sh install.sh --version 0.0.22
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.22/tools/install/install.sh
+            sh install.sh --version 0.0.22
+            rm -f install.sh
+          fi
           echo "$HOME/.blood/bin" >> $GITHUB_PATH
 
       - name: Install Forge compiler
         run: |
-          curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh
+          if [ ! -x "$HOME/.forge/bin/forge" ]; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh
+          fi
           echo "$HOME/.forge/bin" >> $GITHUB_PATH
 
-      - name: Run Unit + E2E Integration Tests
+      - name: Install Zig 0.14.0
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          if [ ! -x "$HOME/.local/zig-linux-x86_64-0.14.0/zig" ]; then
+            curl -fsSL https://ziglang.org/download/0.14.0/zig-linux-x86_64-0.14.0.tar.xz -o /tmp/zig.tar.xz
+            tar -xf /tmp/zig.tar.xz -C "$HOME/.local"
+            rm -f /tmp/zig.tar.xz
+          fi
+          ln -sf "$HOME/.local/zig-linux-x86_64-0.14.0/zig" "$HOME/.local/bin/zig"
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+      - name: Run Unit + Multi-Language E2E Integration Tests (32 tests)
         run: cargo test -p redforge-core
 
       - name: Build redforge-cli
@@ -68,13 +85,23 @@ jobs:
           ./target/release/redforge --version
           ./target/release/redforge doctor
 
-      - name: Verify Blood v0.0.22 candidate bit-exact against Rust baseline
+      - name: Run 6-Way Strict Multi-Language Arena (Rust Forge/LLVM · Blood · Zig · C · C++)
         run: |
-          ./target/release/redforge evaluate \
-            --baseline examples/kernels/rust_baseline/src/main.rs \
-            --candidate examples/kernels/blood_candidate/src/main.blood \
-            --backend blood \
-            --bench-runs 5
+          ./target/release/redforge arena \
+            --target examples/kernels/rust_baseline/src/main.rs \
+            --name kv_hash_kernel \
+            --entry rust:forge:examples/kernels/rust_baseline/src/main.rs \
+            --entry rust:llvm:examples/kernels/rust_baseline/src/main.rs \
+            --entry blood:blood:examples/kernels/blood_candidate/src/main.blood \
+            --entry zig:zig-fast:examples/kernels/zig_candidate/src/main.zig \
+            --entry c:clang:examples/kernels/c_candidate/src/main.c \
+            --entry cpp:clang:examples/kernels/cpp_candidate/src/main.cpp \
+            --security-profile strict \
+            --corpus-profile security \
+            --bench-runs 5 \
+            --bench-scale 6 \
+            --report-json arena_report.json \
+            --report-md arena_report.md
 
       - name: Run Evolutionary Verification & Benchmark Loop
         env:
@@ -90,6 +117,7 @@ jobs:
           ./target/release/redforge evolve \
             --target "${{ inputs.target_file || 'examples/kernels/rust_baseline/src/main.rs' }}" \
             --name "ci_kernel" \
+            --explore rust,blood,zig,c \
             --generations "${{ inputs.generations || '2' }}" \
             --max-repairs 2 \
             --corpus-profile security \
@@ -103,13 +131,16 @@ jobs:
       - name: Verify Internal Build Cleaner & SQLite Memory
         run: |
           ./target/release/redforge clean --workdir .redforge_tmp --keep-shared-cache
+          ./target/release/redforge clean --workdir .redforge_arena_tmp --keep-shared-cache
           ./target/release/redforge memory --db redforge_memory.db
 
-      - name: Upload Report, Champion & SQLite Knowledge Base
+      - name: Upload Arena Report, Evolution Report, Champion & SQLite Knowledge Base
         uses: actions/upload-artifact@v4
         with:
-          name: redforge-v120-artifacts
+          name: redforge-v140-artifacts
           path: |
+            arena_report.md
+            arena_report.json
             redforge_report.json
             redforge_memory.db
             exported_champion.rs

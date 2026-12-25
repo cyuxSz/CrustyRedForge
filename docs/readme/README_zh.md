@@ -4,16 +4,16 @@
 
 # CrustyRedForge
 
-**面向系统工程师与 AI Agent 的 `Rust ⇄ Blood` 进化式超优化引擎。**
+**面向系统工程师与 AI Agent 的多语言（`Rust ⇄ Blood ⇄ Zig ⇄ C/C++ ⇄ Rattle`）进化式超优化引擎与差分竞技场。**
 
-并行探索 `P1..Pn` 候选实现，强制执行 **SHA-256 逐位等价验证**，<br />
-在可配置的安全策略与目标输出语言下最小化延迟、Peak RSS 与二进制体积。
+并行探索 `P1..Pn` 候选实现，强制执行 **SHA-256 逐位等价验证 + 两阶段内存安全检查**，<br />
+统一对比延迟、Peak RSS、二进制体积与 AI Token 经济学效率。
 
 <sub>[English](../../README.md) · [Español](README_es.md) · [Português (Brasil)](README_pt-BR.md) · **简体中文** · [日本語](README_ja.md)</sub>
 
 <br />
 
-<img src="../assets/banner.png" alt="CrustyRedForge 横幅" width="960" />
+<img src="../assets/banner.png" alt="CrustyRedForge v1.4.0 横幅" width="960" />
 
 </div>
 
@@ -22,23 +22,29 @@
 ## 工作原理
 
 <div align="center">
-  <img src="../assets/architecture.png" alt="CrustyRedForge v1.2.0 进化式优化流水线" width="960" />
+  <img src="../assets/architecture.png" alt="CrustyRedForge v1.4.0 多语言优化流水线" width="960" />
 </div>
 
-- **不可变逐位验证器（Gate 1）：** 基于二进制帧 ABI（[`contracts/abi_spec.md`](../../contracts/abi_spec.md)）结合对抗测试集（`--corpus-profile standard|security|stress`）锁定 SHA-256。任何单字节偏差都会自动触发 **Delta-Debugging** 与定向 **自愈修复**。
-- **`Rust ⇄ Blood` 双向迭代 + 无分支数字逻辑：** 在 **Blood `v0.0.22`** 与 **Rust**（**Forge** vs **LLVM**）之间演化，内置解码器/MUX/SWAR 优化手册、Gate 1.5（编译警告与抗 DoS RSS 惩罚）及按目标隔离的 **SQLite** 记忆。
-- **模式与滚动构建 GC：** `--persistent`、`--security-profile strict|relaxed`、`--output-lang auto|rust|blood`、`--keep-gens 2`（自动清理旧构建产物，绝不删除原始源码）与 `redforge clean`。
-- **MCP 服务器与原生 GPU 界面：** `redforge mcp`（JSON-RPC 2.0，含 `redforge_clean_workspace`）与 `redforge-ui`（`egui`）。
+- **不可变逐位验证器（Gate 1）：** 基于二进制帧 ABI（[`contracts/abi_spec.md`](../../contracts/abi_spec.md)）与对抗测试集（`--corpus-profile standard|security|stress`）锁定 SHA-256；任何单字节偏差或 sanitizer 报错都会触发 **Delta-Debugging** 与 **自愈修复**。
+- **可插拔 `LanguageAdapter` 与两阶段安全验证：** 支持 **Rust**（`Forge`/`LLVM`、`-F unsafe-code`）、**Blood `v0.0.22`**、**Zig `0.14.0`**（`ReleaseSafe → ReleaseFast`）、**C17 / C++20**（`ASan+UBSan → -O3`）和 **Rattle**（`strict` 强制 `rattle-proved`）。在内部 `compiler.rs` 狗食实验中，跨语言对比启发了 32B SWAR 锚点扫描，使安全 Rust 提速 **7.16×**（超越 C17 `-O3`）。
+- **多语言差分竞技场与 Token 经济学（`redforge arena`）：** 在同一 SHA-256 基准下输出延迟、加速比、Peak RSS、二进制体积、安全保障与 `speedup / 1k tokens`。
+- **MCP 服务器（7 个工具）与原生 GPU 界面：** `redforge mcp`（新增 `redforge_run_arena`）与 `redforge-ui`（`egui`）。
 
 ## 快速开始
 
 ```bash
 cargo test --workspace
 cargo run --release -p redforge-cli -- doctor
+cargo run --release -p redforge-cli -- arena \
+  --target examples/kernels/rust_baseline/src/main.rs \
+  --entry rust:forge:examples/kernels/rust_baseline/src/main.rs \
+  --entry blood:blood:examples/kernels/blood_candidate/src/main.blood \
+  --entry zig:zig-fast:examples/kernels/zig_candidate/src/main.zig \
+  --entry c:clang:examples/kernels/c_candidate/src/main.c \
+  --security-profile strict --corpus-profile security
 cargo run --release -p redforge-cli -- evolve \
   --target examples/kernels/rust_baseline/src/main.rs \
-  --name kv_hash_kernel --persistent --corpus-profile security --keep-gens 2 --security-profile strict --output-lang auto --dry-run
-cargo run --release -p redforge-cli -- clean --workdir .redforge_tmp --keep-shared-cache
+  --explore rust,blood,zig,c --output-lang rust --security-profile strict --keep-gens 2 --dry-run
 cargo run --release -p redforge-ui
 ```
 

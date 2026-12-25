@@ -42,6 +42,7 @@ fn e2e_dry_run_evolution_and_shrinker_rejection() {
         target_name: "e2e_kv_kernel".into(),
         baseline_source: baseline.clone(),
         baseline_language: Language::Rust,
+        explore_languages: Vec::new(),
         workspace_dir: tmp.join("ws"),
         memory_db: db_path.clone(),
         generations: 1,
@@ -637,6 +638,7 @@ fn main() -> io::Result<()> {
         target_name: "v110_relaxed_test".into(),
         baseline_source: baseline.clone(),
         baseline_language: Language::Rust,
+        explore_languages: Vec::new(),
         workspace_dir: tmp.join(ws_name),
         memory_db: tmp.join("v110_mem.db"),
         generations: gens,
@@ -754,6 +756,422 @@ fn main() -> io::Result<()> {
             "best_for_output_lang work_dir must be protected from cleanup"
         );
     }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn rattle_unproved_rejected_in_strict_and_allowed_in_relaxed() {
+    use redforge_core::contract::{CandidateProposal, validate_candidate};
+
+    let unproved = CandidateProposal {
+        id: "P1".into(),
+        language: Language::Rattle,
+        backend: Backend::RattleUnproved,
+        strategy: "unproved_fast".into(),
+        hypothesis: "skips ownership proof".into(),
+        invariants: vec!["bit-exact".into()],
+        source_code: "fn main() { let x: i32 = 1 + 2; }".into(),
+    };
+    let err = validate_candidate(&unproved, false)
+        .expect_err("rattle-unproved MUST be rejected in strict mode");
+    assert!(
+        err.to_string().contains("rattle-unproved"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        validate_candidate(&unproved, true).is_ok(),
+        "rattle-unproved allowed in relaxed mode"
+    );
+
+    let proved = CandidateProposal {
+        backend: Backend::RattleProved,
+        ..unproved
+    };
+    assert!(
+        validate_candidate(&proved, false).is_ok(),
+        "rattle-proved allowed in strict mode"
+    );
+}
+
+#[test]
+fn run_token_tracker_isolates_runs_and_tracks_per_language() {
+    use redforge_core::ai_client::RunTokenTracker;
+
+    let run_a = RunTokenTracker::new();
+    let run_b = RunTokenTracker::new();
+
+    run_a.record("rust", 1000, 400, false);
+    run_a.record("blood", 1500, 600, true);
+    run_b.record("zig", 800, 250, false);
+
+    let snap_a = run_a.snapshot();
+    let snap_b = run_b.snapshot();
+
+    assert_eq!(snap_a.prompt_tokens, 2500);
+    assert_eq!(snap_a.completion_tokens, 1000);
+    assert_eq!(snap_a.repair_tokens, 2100);
+    assert_eq!(snap_a.per_language["rust"].calls, 1);
+    assert_eq!(snap_a.per_language["blood"].calls, 1);
+    assert_eq!(snap_a.per_language["rust"].total_tokens(), 1400);
+    assert_eq!(snap_a.per_language["blood"].repair_tokens, 2100);
+    assert!(!snap_a.per_language.contains_key("zig"));
+
+    assert_eq!(snap_b.total_tokens(), 1050);
+    assert_eq!(snap_b.per_language["zig"].total_tokens(), 1050);
+    assert!(!snap_b.per_language.contains_key("rust"));
+}
+
+#[test]
+fn c_asan_catches_buffer_overflow_while_clean_c_and_cpp_pass_bit_exact() {
+    use redforge_core::compiler::{ToolchainStatus, compile_candidate_with_toolchain};
+
+    let tc = ToolchainStatus::detect();
+    if !tc.clang_available && !tc.gcc_available {
+        return;
+    }
+
+    let root = repo_root();
+    let baseline = root.join("examples/kernels/rust_baseline/src/main.rs");
+    let c_cand = root.join("examples/kernels/c_candidate/src/main.c");
+    let cpp_cand = root.join("examples/kernels/cpp_candidate/src/main.cpp");
+
+    let tmp = std::env::temp_dir().join(format!("redforge_c_asan_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    let base_src = std::fs::read_to_string(&baseline).expect("read baseline");
+    let base_art = compile_candidate_with_toolchain(
+        &tmp.join("base"),
+        "rf_c_test_base",
+        Language::Rust,
+        Backend::Llvm,
+        &base_src,
+        &tc,
+        false,
+    )
+    .expect("compile rust baseline");
+
+    let corpus = Corpus::generate(&CorpusConfig {
+        seed: 1337,
+        property_cases: 12,
+        fuzz_cases: 16,
+        max_payload_bytes: 512,
+        custom_corpus_dir: None,
+        profile: Default::default(),
+    });
+    let oracle = BaselineOracle::establish(
+        &base_art.binary_path,
+        Some(&base_art.work_dir),
+        Language::Rust,
+        base_art.binary_bytes,
+        &corpus,
+        0,
+        2,
+        15_000,
+    )
+    .expect("establish oracle");
+
+    let c_backend = if tc.clang_available {
+        Backend::Clang
+    } else {
+        Backend::Gcc
+    };
+
+    // 1. Clean C11 candidate MUST pass strict ASan+UBSan Gate 1 AND -O3 Gate 2 bit-exact
+    let c_src = std::fs::read_to_string(&c_cand).expect("read c_candidate");
+    let c_art = compile_candidate_with_toolchain(
+        &tmp.join("c_clean"),
+        "rf_c_clean",
+        Language::C,
+        c_backend,
+        &c_src,
+        &tc,
+        false,
+    )
+    .expect("compile clean C");
+    assert!(
+        c_art.gate1_binary_path.is_some(),
+        "strict C must emit dedicated ASan+UBSan Gate 1 binary"
+    );
+    let c_g1 = oracle.verify_gate1_with_policy(c_art.gate1_binary(), &corpus, Language::C, true);
+    assert!(
+        c_g1.passed,
+        "clean C11 kernel must pass ASan+UBSan Gate 1 bit-exact: {:?}",
+        c_g1.failure_reason
+    );
+    let c_rep = oracle.benchmark_gate2_with_quality(
+        &c_art.binary_path,
+        Some(&c_art.work_dir),
+        Language::C,
+        c_art.binary_bytes,
+        &corpus,
+        0,
+        2,
+        &ScoreWeights::default(),
+        c_g1,
+        Vec::new(),
+        c_art.warning_count,
+    );
+    assert!(c_rep.gate1.passed && c_rep.telemetry.is_some());
+
+    // 2. Clean C++20 candidate MUST also pass strict ASan+UBSan Gate 1 + -O3 Gate 2 bit-exact
+    let cpp_src = std::fs::read_to_string(&cpp_cand).expect("read cpp_candidate");
+    let cpp_art = compile_candidate_with_toolchain(
+        &tmp.join("cpp_clean"),
+        "rf_cpp_clean",
+        Language::Cpp,
+        c_backend,
+        &cpp_src,
+        &tc,
+        false,
+    )
+    .expect("compile clean C++");
+    let cpp_g1 =
+        oracle.verify_gate1_with_policy(cpp_art.gate1_binary(), &corpus, Language::Cpp, true);
+    assert!(
+        cpp_g1.passed,
+        "clean C++20 kernel must pass ASan+UBSan Gate 1 bit-exact: {:?}",
+        cpp_g1.failure_reason
+    );
+
+    // 3. Buggy C candidate with heap buffer overflow MUST be caught by ASan in Gate 1!
+    let oob_c_src = r#"#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+int main(void) {
+    uint8_t *p = (uint8_t *)malloc(4);
+    if (!p) return 1;
+    p[16] = 42; // deliberate heap-buffer-overflow caught by ASan
+    printf("%u", (unsigned)p[16]);
+    free(p);
+    return 0;
+}
+"#;
+    let oob_art = compile_candidate_with_toolchain(
+        &tmp.join("c_oob"),
+        "rf_c_oob",
+        Language::C,
+        c_backend,
+        oob_c_src,
+        &tc,
+        false,
+    )
+    .expect("compile oob C");
+    let oob_g1 =
+        oracle.verify_gate1_with_policy(oob_art.gate1_binary(), &corpus, Language::C, true);
+    assert!(
+        !oob_g1.passed,
+        "ASan+UBSan Gate 1 MUST catch heap-buffer-overflow in C candidate"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn zig_releasesafe_catches_overflow_while_clean_zig_passes_bit_exact() {
+    use redforge_core::compiler::{ToolchainStatus, compile_candidate_with_toolchain};
+
+    let tc = ToolchainStatus::detect();
+    if !tc.zig_available {
+        return;
+    }
+
+    let root = repo_root();
+    let baseline = root.join("examples/kernels/rust_baseline/src/main.rs");
+    let zig_cand = root.join("examples/kernels/zig_candidate/src/main.zig");
+
+    let tmp = std::env::temp_dir().join(format!("redforge_zig_safe_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    let base_src = std::fs::read_to_string(&baseline).expect("read baseline");
+    let base_art = compile_candidate_with_toolchain(
+        &tmp.join("base"),
+        "rf_zig_test_base",
+        Language::Rust,
+        Backend::Llvm,
+        &base_src,
+        &tc,
+        false,
+    )
+    .expect("compile rust baseline");
+
+    let corpus = Corpus::generate(&CorpusConfig {
+        seed: 2026,
+        property_cases: 12,
+        fuzz_cases: 16,
+        max_payload_bytes: 512,
+        custom_corpus_dir: None,
+        profile: Default::default(),
+    });
+    let oracle = BaselineOracle::establish(
+        &base_art.binary_path,
+        Some(&base_art.work_dir),
+        Language::Rust,
+        base_art.binary_bytes,
+        &corpus,
+        0,
+        2,
+        15_000,
+    )
+    .expect("establish oracle");
+
+    // 1. Clean Zig 0.14 kernel passes Gate 1 (ReleaseSafe) AND Gate 2 (ReleaseFast) bit-exact
+    let zig_src = std::fs::read_to_string(&zig_cand).expect("read zig_candidate");
+    let zig_art = compile_candidate_with_toolchain(
+        &tmp.join("zig_clean"),
+        "rf_zig_clean",
+        Language::Zig,
+        Backend::ZigFast,
+        &zig_src,
+        &tc,
+        false,
+    )
+    .expect("compile clean Zig");
+    assert!(
+        zig_art.gate1_binary_path.is_some(),
+        "strict Zig ReleaseFast must emit dedicated ReleaseSafe Gate 1 binary"
+    );
+    let zig_g1 =
+        oracle.verify_gate1_with_policy(zig_art.gate1_binary(), &corpus, Language::Zig, true);
+    assert!(
+        zig_g1.passed,
+        "clean Zig kernel must pass ReleaseSafe Gate 1 bit-exact: {:?}",
+        zig_g1.failure_reason
+    );
+
+    // 2. Deliberate integer overflow in Zig MUST trap under ReleaseSafe Gate 1!
+    let ovf_zig = r#"const std = @import("std");
+pub fn main() !void {
+    var x: u8 = 250;
+    const len_in = std.io.getStdIn().reader().readByte() catch 10;
+    x = x + len_in; // checked add traps in ReleaseSafe
+    try std.io.getStdOut().writer().writeByte(x);
+}
+"#;
+    let ovf_art = compile_candidate_with_toolchain(
+        &tmp.join("zig_ovf"),
+        "rf_zig_ovf",
+        Language::Zig,
+        Backend::ZigFast,
+        ovf_zig,
+        &tc,
+        false,
+    )
+    .expect("compile ovf Zig");
+    let ovf_g1 =
+        oracle.verify_gate1_with_policy(ovf_art.gate1_binary(), &corpus, Language::Zig, true);
+    assert!(
+        !ovf_g1.passed,
+        "ReleaseSafe Gate 1 MUST reject trapping overflow in Zig candidate"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn arena_multilanguage_differential_e2e_and_mcp_arena_tool() {
+    use redforge_core::arena::{ArenaConfig, run_arena};
+    use redforge_core::compiler::ToolchainStatus;
+    use redforge_core::loop_engine::SecurityProfile;
+
+    let tc = ToolchainStatus::detect();
+    let root = repo_root();
+    let baseline = root.join("examples/kernels/rust_baseline/src/main.rs");
+
+    let tmp = std::env::temp_dir().join(format!("redforge_arena_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    let mut entries: Vec<(Language, Option<Backend>, PathBuf)> =
+        vec![(Language::Rust, Some(Backend::Llvm), baseline.clone())];
+    if tc.forge_available {
+        entries.push((Language::Rust, Some(Backend::Forge), baseline.clone()));
+    }
+    if tc.blood_available {
+        entries.push((
+            Language::Blood,
+            Some(Backend::Blood),
+            root.join("examples/kernels/blood_candidate/src/main.blood"),
+        ));
+    }
+    if tc.zig_available {
+        entries.push((
+            Language::Zig,
+            Some(Backend::ZigFast),
+            root.join("examples/kernels/zig_candidate/src/main.zig"),
+        ));
+    }
+    if tc.clang_available || tc.gcc_available {
+        entries.push((
+            Language::C,
+            None,
+            root.join("examples/kernels/c_candidate/src/main.c"),
+        ));
+        entries.push((
+            Language::Cpp,
+            None,
+            root.join("examples/kernels/cpp_candidate/src/main.cpp"),
+        ));
+    }
+
+    let arena_cfg = ArenaConfig {
+        target_name: "kv_hash_arena_e2e".into(),
+        baseline_source: baseline.clone(),
+        baseline_language: Language::Rust,
+        languages: vec![
+            Language::Rust,
+            Language::Blood,
+            Language::Zig,
+            Language::C,
+            Language::Cpp,
+        ],
+        workspace_dir: tmp.join("arena_ws"),
+        security_profile: SecurityProfile::Strict,
+        max_repair_attempts: 0,
+        warmup_runs: 0,
+        bench_runs: 2,
+        bench_scale: 1,
+        timeout_ms: 15_000,
+        corpus: CorpusConfig {
+            seed: 42,
+            property_cases: 12,
+            fuzz_cases: 12,
+            max_payload_bytes: 256,
+            custom_corpus_dir: None,
+            profile: Default::default(),
+        },
+        weights: ScoreWeights::default(),
+    };
+
+    let report = run_arena(&arena_cfg, &AiConfig::from_env(true, None), &entries)
+        .expect("multi-language arena should succeed");
+    assert_eq!(report.entries.len(), entries.len());
+    for e in &report.entries {
+        assert!(
+            e.gate1_passed,
+            "arena entry {} ({}/{}) failed Gate 1: {:?}",
+            e.id,
+            e.language.as_str(),
+            e.backend.as_str(),
+            e.error
+        );
+    }
+    let md = report.to_markdown();
+    assert!(md.contains("CrustyRedForge Arena"));
+    assert!(md.contains("BIT-EXACT ✓"));
+
+    // Verify MCP advertises redforge_run_arena & explore_languages
+    let db = PathBuf::from(":memory:");
+    let mut state = McpServerState::default();
+    let list_req = json!({"jsonrpc": "2.0", "id": 99, "method": "tools/list", "params": {}});
+    let list_resp = handle_jsonrpc_line(&list_req.to_string(), &db, &mut state).expect("list");
+    let tools = list_resp["result"]["tools"].as_array().expect("tools");
+    assert!(
+        tools.iter().any(|t| t["name"] == "redforge_run_arena"),
+        "MCP tools/list must advertise redforge_run_arena"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

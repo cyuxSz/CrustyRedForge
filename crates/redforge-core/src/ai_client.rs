@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use crate::adapters::adapter_for;
 use crate::contract::{
     Backend, CandidateBatch, CandidateProposal, Language, parse_and_validate_batch,
     parse_and_validate_single,
@@ -7,31 +8,93 @@ use crate::contract::{
 use crate::memory::{DeadEnd, LearnedRule};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 static TOTAL_PROMPT_TOKENS: AtomicU64 = AtomicU64::new(0);
 static TOTAL_COMPLETION_TOKENS: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LangTokenStats {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub repair_tokens: u64,
+    pub calls: u32,
+}
+
+impl LangTokenStats {
+    pub fn total_tokens(&self) -> u64 {
+        self.prompt_tokens.saturating_add(self.completion_tokens)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TokenUsage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    #[serde(default)]
+    pub repair_tokens: u64,
+    #[serde(default)]
+    pub per_language: BTreeMap<String, LangTokenStats>,
+}
+
+impl TokenUsage {
+    pub fn total_tokens(&self) -> u64 {
+        self.prompt_tokens.saturating_add(self.completion_tokens)
+    }
+}
+
+/// Thread-safe per-run token tracker isolated from other MCP / UI runs.
+#[derive(Debug, Clone, Default)]
+pub struct RunTokenTracker {
+    inner: Arc<Mutex<TokenUsage>>,
+}
+
+impl RunTokenTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(&self, lang_tag: &str, prompt: u64, completion: u64, is_repair: bool) {
+        TOTAL_PROMPT_TOKENS.fetch_add(prompt, Ordering::Relaxed);
+        TOTAL_COMPLETION_TOKENS.fetch_add(completion, Ordering::Relaxed);
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.prompt_tokens = guard.prompt_tokens.saturating_add(prompt);
+            guard.completion_tokens = guard.completion_tokens.saturating_add(completion);
+            if is_repair {
+                guard.repair_tokens = guard
+                    .repair_tokens
+                    .saturating_add(prompt.saturating_add(completion));
+            }
+            let entry = guard.per_language.entry(lang_tag.to_string()).or_default();
+            entry.prompt_tokens = entry.prompt_tokens.saturating_add(prompt);
+            entry.completion_tokens = entry.completion_tokens.saturating_add(completion);
+            if is_repair {
+                entry.repair_tokens = entry
+                    .repair_tokens
+                    .saturating_add(prompt.saturating_add(completion));
+            }
+            entry.calls = entry.calls.saturating_add(1);
+        }
+    }
+
+    pub fn snapshot(&self) -> TokenUsage {
+        self.inner.lock().map(|g| g.clone()).unwrap_or_default()
+    }
 }
 
 pub fn session_token_usage() -> TokenUsage {
     TokenUsage {
         prompt_tokens: TOTAL_PROMPT_TOKENS.load(Ordering::Relaxed),
         completion_tokens: TOTAL_COMPLETION_TOKENS.load(Ordering::Relaxed),
+        repair_tokens: 0,
+        per_language: BTreeMap::new(),
     }
-}
-
-fn record_tokens(prompt: u64, completion: u64) {
-    TOTAL_PROMPT_TOKENS.fetch_add(prompt, Ordering::Relaxed);
-    TOTAL_COMPLETION_TOKENS.fetch_add(completion, Ordering::Relaxed);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,12 +179,50 @@ pub fn generate_candidates(
     stagnant_gens: u32,
     persistent: bool,
 ) -> Result<CandidateBatch, String> {
+    let mut langs = vec![Language::Rust];
+    if blood_available {
+        langs.push(Language::Blood);
+    }
+    generate_candidates_tracked(
+        cfg,
+        generation,
+        current_best_lang,
+        current_best_code,
+        secondary_parent,
+        telemetry_summary,
+        learned_rules,
+        dead_ends,
+        &langs,
+        allow_unsafe_rust,
+        stagnant_gens,
+        persistent,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_candidates_tracked(
+    cfg: &AiConfig,
+    generation: u32,
+    current_best_lang: Language,
+    current_best_code: &str,
+    secondary_parent: Option<(Language, &str, f64)>,
+    telemetry_summary: &str,
+    learned_rules: &[LearnedRule],
+    dead_ends: &[DeadEnd],
+    explore_languages: &[Language],
+    allow_unsafe_rust: bool,
+    stagnant_gens: u32,
+    persistent: bool,
+    tracker: Option<&RunTokenTracker>,
+) -> Result<CandidateBatch, String> {
     if let Some(path) = &cfg.candidates_file {
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("failed reading candidates file {}: {e}", path.display()))?;
         return parse_and_validate_batch(&raw, allow_unsafe_rust).map_err(|e| e.to_string());
     }
 
+    let blood_available = explore_languages.contains(&Language::Blood);
     if cfg.dry_run || cfg.api_key.is_none() {
         return Ok(deterministic_dry_run_batch(generation, blood_available));
     }
@@ -164,6 +265,17 @@ pub fn generate_candidates(
         })
         .unwrap_or_default();
 
+    let active_langs_rules = explore_languages
+        .iter()
+        .map(|&l| format!("- {}: {}", l.as_str(), adapter_for(l).prompt_rules()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let active_langs_csv = explore_languages
+        .iter()
+        .map(|l| l.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+
     let temperature = adaptive_temperature(stagnant_gens, persistent);
     let stagnation_note = if stagnant_gens > 0 {
         format!(
@@ -173,9 +285,9 @@ pub fn generate_candidates(
 - SWAR 8-byte bit-parallel logic gates (`u64::from_ne_bytes`) + hardware priority encoder (`trailing_zeros() >> 3`) to fast-skip clean spans.\n\
 - {}",
             if allow_unsafe_rust {
-                "RELAXED profile active: you may also test bounded `get_unchecked` or `std::arch::x86_64` SSE2/AVX2 16-way parallel decoders (`_mm_cmpeq_epi8` + `_mm_movemask_epi8` + `trailing_zeros`) while preserving 100% bit-exact Gate 1 SHA-256."
+                "RELAXED profile active: you may also test bounded `get_unchecked`, `std::arch::x86_64` SSE2/AVX2 16-way parallel decoders, or Zig `@Vector` while preserving 100% bit-exact Gate 1 SHA-256."
             } else {
-                "STRICT profile active: keep `#![forbid(unsafe_code)]`; achieve max throughput via safe SWAR 8-byte chunks, 256-bit decoders, reusable scratch buffers, and bulk slice copies."
+                "STRICT profile active: keep `#![forbid(unsafe_code)]` (Rust), `ASan+UBSan` clean (C/C++), `ReleaseSafe` clean (Zig), and `rattle-proved` (Rattle)."
             }
         )
     } else {
@@ -186,25 +298,78 @@ pub fn generate_candidates(
     let user_prompt = format!(
         "Generation: {generation}\n\
 Current champion language: {lang}\n\
+Active exploration languages: [{active_langs_csv}]\n\
+Language adapter contracts:\n{active_langs_rules}\n\n\
 Hardware & Telemetry Digest:\n{telemetry_summary}\n\n\
 Verified rules from SQLite memory (target-prioritized):\n{rules_text}\n\n\
 Known dead ends for this target (DO NOT REPEAT):\n{dead_text}\n\n\
-Blood v0.0.22 compiler available on host: {blood_available}\n\
 Engineering & Security Quality Gate (Gate 1.5):\n\
 - Zero compiler warnings (every warning deducts -2 pts); keep Peak RSS well below 2.5x baseline (anti-DoS guard).\n\
 - NEVER allocate memory proportional to untrusted IDs/values (`O(max_id)` DoS); keep allocations `O(N)`.\n\
 - NEVER silently omit valid inputs/filenames or swallow errors; preserve full Unicode, bounds, and overflow semantics.\n\
 - Consider branchless digital-logic primitives (256-bit `[u64; 4]` bitmask decoders, MUX mask-select, SWAR 8-byte byte-gates + `trailing_zeros()` priority encoders) to cut branch misses.{stagnation_note}\n\n\
-Produce 2 to 4 distinct candidate rewrites (`P1`, `P2`, `P3`, optionally `P4`) in STRICT JSON matching contracts/target_contract.schema.json.\n\
-Follow the iterative `Rust ⇄ Blood` ping-pong methodology:\n\
-- Odd generations (Gen 1, 3, ...) when Blood is available: include at least one clean zero-alloc Blood `v0.0.22` architectural exploration (`P1`, flat `[u8]`/`[i32; N]` stack arrays, `@overflow(wrap)`, no lifetimes) alongside fast Rust `forge` native rewrites (`P2`, `P3`) to test bold algorithmic leaps.\n\
-- Even generations (Gen 2, 4, ...): cross-pollinate the top-2 beam parents — port winning Blood layouts into Rust (`forge` native for fast iteration AND `llvm` backend for peak SIMD/LTO codegen) and optionally back-port winning Rust bitset/SoA optimizations back into Blood `v0.0.22`.\n\n\
+Produce 2 to 4 distinct candidate rewrites (`P1`, `P2`, `P3`, optionally `P4`) in STRICT JSON matching contracts/target_contract.schema.json across [{active_langs_csv}].\n\
 Current champion source code (Beam #1):\n```\n{current_best_code}\n```{secondary_section}",
         lang = current_best_lang.as_str()
     );
 
-    let raw_content = dispatch_llm(cfg, system_prompt, &user_prompt, temperature)?;
-    parse_and_validate_batch(&raw_content, allow_unsafe_rust).map_err(|e| e.to_string())
+    let (raw_content, p_tok, c_tok) = dispatch_llm(cfg, system_prompt, &user_prompt, temperature)?;
+    let batch =
+        parse_and_validate_batch(&raw_content, allow_unsafe_rust).map_err(|e| e.to_string())?;
+    if let Some(tr) = tracker {
+        // Attribute generation tokens proportionally across generated candidate languages.
+        let n = batch.candidates.len().max(1) as u64;
+        for cand in &batch.candidates {
+            tr.record(cand.language.as_str(), p_tok / n, c_tok / n, false);
+        }
+    } else {
+        TOTAL_PROMPT_TOKENS.fetch_add(p_tok, Ordering::Relaxed);
+        TOTAL_COMPLETION_TOKENS.fetch_add(c_tok, Ordering::Relaxed);
+    }
+    Ok(batch)
+}
+
+/// Generates a single targeted rewrite in a specific `(Language, Backend)` for `redforge arena`.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_single_for_language(
+    cfg: &AiConfig,
+    id: &str,
+    target_lang: Language,
+    target_backend: Backend,
+    baseline_lang: Language,
+    baseline_code: &str,
+    allow_unsafe: bool,
+    tracker: Option<&RunTokenTracker>,
+) -> Result<CandidateProposal, String> {
+    if !cfg.has_live_llm() {
+        return Err("single-language arena generation requires live LLM credentials".into());
+    }
+    let system_prompt = include_str!("../../../AGENTS.md");
+    let rules = adapter_for(target_lang).prompt_rules();
+    let user_prompt = format!(
+        "ARENA SINGLE-LANGUAGE CHALLENGE: rewrite the reference `{base_lang}` kernel into `{lang}` (backend `{backend}`) for maximum speed, minimal Peak RSS, minimal binary size, and 100% bit-for-bit framed ABI (`[u32_le len][payload]`) equivalence.\n\
+Target language contract:\n- {rules}\n\
+Security profile: {}\n\
+Return a SINGLE candidate as STRICT JSON object with keys:\n\
+`id` (MUST be \"{id}\"), `language` (\"{lang}\"), `backend` (\"{backend}\"), `strategy`, `hypothesis`, `invariants`, `source_code`.\n\n\
+Reference baseline (`{base_lang}`):\n```\n{baseline_code}\n```",
+        if allow_unsafe {
+            "RELAXED (unsafe/SIMD permitted)"
+        } else {
+            "STRICT (zero unsafe / sanitizer-clean / proved)"
+        },
+        base_lang = baseline_lang.as_str(),
+        lang = target_lang.as_str(),
+        backend = target_backend.as_str(),
+    );
+    let (raw_content, p_tok, c_tok) = dispatch_llm(cfg, system_prompt, &user_prompt, 0.25)?;
+    if let Some(tr) = tracker {
+        tr.record(target_lang.as_str(), p_tok, c_tok, false);
+    } else {
+        TOTAL_PROMPT_TOKENS.fetch_add(p_tok, Ordering::Relaxed);
+        TOTAL_COMPLETION_TOKENS.fetch_add(c_tok, Ordering::Relaxed);
+    }
+    parse_and_validate_single(&raw_content, allow_unsafe).map_err(|e| e.to_string())
 }
 
 /// Self-healing repair turn: feeds exact compiler stderr or shrunk Gate 1 counterexample back to the LLM.
@@ -219,6 +384,31 @@ pub fn repair_candidate(
     baseline_code: &str,
     allow_unsafe_rust: bool,
 ) -> Result<CandidateProposal, String> {
+    repair_candidate_tracked(
+        cfg,
+        failing,
+        attempt,
+        error_kind,
+        diagnostic,
+        shrunk_hex,
+        baseline_code,
+        allow_unsafe_rust,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn repair_candidate_tracked(
+    cfg: &AiConfig,
+    failing: &CandidateProposal,
+    attempt: u32,
+    error_kind: &str,
+    diagnostic: &str,
+    shrunk_hex: Option<&str>,
+    baseline_code: &str,
+    allow_unsafe_rust: bool,
+    tracker: Option<&RunTokenTracker>,
+) -> Result<CandidateProposal, String> {
     if !cfg.has_live_llm() {
         return Err("repair requires live LLM credentials".into());
     }
@@ -227,9 +417,11 @@ pub fn repair_candidate(
     let shrunk_section = shrunk_hex
         .map(|h| format!("Minimal shrunk failing input frame (hex): {h}\n"))
         .unwrap_or_default();
+    let lang_rules = adapter_for(failing.language).prompt_rules();
 
     let user_prompt = format!(
         "REPAIR TURN #{attempt} for candidate `{id}` ({lang}/{backend}, strategy `{strat}`).\n\
+Language contract: {lang_rules}\n\
 Failure category: {error_kind}\n\
 Exact error / diagnostic:\n```\n{diagnostic}\n```\n\
 {shrunk_section}\n\
@@ -245,7 +437,13 @@ Reference baseline source code (for exact semantics):\n```\n{baseline_code}\n```
         bad_code = failing.source_code
     );
 
-    let raw_content = dispatch_llm(cfg, system_prompt, &user_prompt, 0.20)?;
+    let (raw_content, p_tok, c_tok) = dispatch_llm(cfg, system_prompt, &user_prompt, 0.20)?;
+    if let Some(tr) = tracker {
+        tr.record(failing.language.as_str(), p_tok, c_tok, true);
+    } else {
+        TOTAL_PROMPT_TOKENS.fetch_add(p_tok, Ordering::Relaxed);
+        TOTAL_COMPLETION_TOKENS.fetch_add(c_tok, Ordering::Relaxed);
+    }
     parse_and_validate_single(&raw_content, allow_unsafe_rust).map_err(|e| e.to_string())
 }
 
@@ -304,7 +502,7 @@ fn dispatch_llm(
     system_prompt: &str,
     user_prompt: &str,
     temperature: f64,
-) -> Result<String, String> {
+) -> Result<(String, u64, u64), String> {
     let key = cfg.api_key.as_deref().unwrap_or("");
     match cfg.provider {
         AiProvider::OpenAiCompatible => {
@@ -321,7 +519,7 @@ fn call_openai_compatible(
     system_prompt: &str,
     user_prompt: &str,
     temperature: f64,
-) -> Result<String, String> {
+) -> Result<(String, u64, u64), String> {
     let url = cfg
         .api_url
         .as_deref()
@@ -348,16 +546,21 @@ fn call_openai_compatible(
         &body,
     )?;
 
-    if let Some(usage) = payload.get("usage") {
-        let p = usage["prompt_tokens"].as_u64().unwrap_or(0);
-        let c = usage["completion_tokens"].as_u64().unwrap_or(0);
-        record_tokens(p, c);
-    }
+    let (p, c) = payload
+        .get("usage")
+        .map(|u| {
+            (
+                u["prompt_tokens"].as_u64().unwrap_or(0),
+                u["completion_tokens"].as_u64().unwrap_or(0),
+            )
+        })
+        .unwrap_or((0, 0));
 
-    payload["choices"][0]["message"]["content"]
+    let content = payload["choices"][0]["message"]["content"]
         .as_str()
         .map(|s| s.to_string())
-        .ok_or_else(|| "missing choices[0].message.content".into())
+        .ok_or_else(|| "missing choices[0].message.content".to_string())?;
+    Ok((content, p, c))
 }
 
 fn call_gemini(
@@ -366,7 +569,7 @@ fn call_gemini(
     system_prompt: &str,
     user_prompt: &str,
     temperature: f64,
-) -> Result<String, String> {
+) -> Result<(String, u64, u64), String> {
     // Pass Gemini API key exclusively via `x-goog-api-key` header (never in URL query string).
     let url = cfg.api_url.clone().unwrap_or_else(|| {
         format!(
@@ -395,16 +598,21 @@ fn call_gemini(
         &body,
     )?;
 
-    if let Some(meta) = payload.get("usageMetadata") {
-        let p = meta["promptTokenCount"].as_u64().unwrap_or(0);
-        let c = meta["candidatesTokenCount"].as_u64().unwrap_or(0);
-        record_tokens(p, c);
-    }
+    let (p, c) = payload
+        .get("usageMetadata")
+        .map(|m| {
+            (
+                m["promptTokenCount"].as_u64().unwrap_or(0),
+                m["candidatesTokenCount"].as_u64().unwrap_or(0),
+            )
+        })
+        .unwrap_or((0, 0));
 
-    payload["candidates"][0]["content"]["parts"][0]["text"]
+    let content = payload["candidates"][0]["content"]["parts"][0]["text"]
         .as_str()
         .map(|s| s.to_string())
-        .ok_or_else(|| "missing candidates[0].content.parts[0].text".into())
+        .ok_or_else(|| "missing candidates[0].content.parts[0].text".to_string())?;
+    Ok((content, p, c))
 }
 
 fn call_anthropic(
@@ -413,7 +621,7 @@ fn call_anthropic(
     system_prompt: &str,
     user_prompt: &str,
     temperature: f64,
-) -> Result<String, String> {
+) -> Result<(String, u64, u64), String> {
     let url = cfg
         .api_url
         .as_deref()
@@ -439,16 +647,21 @@ fn call_anthropic(
         &body,
     )?;
 
-    if let Some(usage) = payload.get("usage") {
-        let p = usage["input_tokens"].as_u64().unwrap_or(0);
-        let c = usage["output_tokens"].as_u64().unwrap_or(0);
-        record_tokens(p, c);
-    }
+    let (p, c) = payload
+        .get("usage")
+        .map(|u| {
+            (
+                u["input_tokens"].as_u64().unwrap_or(0),
+                u["output_tokens"].as_u64().unwrap_or(0),
+            )
+        })
+        .unwrap_or((0, 0));
 
-    payload["content"][0]["text"]
+    let content = payload["content"][0]["text"]
         .as_str()
         .map(|s| s.to_string())
-        .ok_or_else(|| "missing content[0].text".into())
+        .ok_or_else(|| "missing content[0].text".to_string())?;
+    Ok((content, p, c))
 }
 
 /// Built-in offline batch so the full differential + benchmark + SQLite pipeline works out of the box.

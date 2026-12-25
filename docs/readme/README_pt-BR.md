@@ -4,16 +4,16 @@
 
 # CrustyRedForge
 
-**Motor evolutivo de superotimização `Rust ⇄ Blood` — feito para engenheiros de sistemas e agentes de IA.**
+**Motor evolutivo multi-linguagem (`Rust ⇄ Blood ⇄ Zig ⇄ C/C++ ⇄ Rattle`) de superotimização e Arena diferencial — para engenheiros de sistemas e agentes de IA.**
 
-Explore candidatos `P1..Pn` em paralelo, garanta **equivalência bit-a-bit via SHA-256**,<br />
-e reduza latência, Peak RSS e tamanho binário com perfis de segurança e linguagem de saída configuráveis.
+Explore candidatos `P1..Pn` em paralelo, garanta **equivalência bit-a-bit via SHA-256 + segurança em 2 fases**,<br />
+e compare latência, Peak RSS, tamanho binário e custo de tokens de IA entre linguagens de sistemas.
 
 <sub>[English](../../README.md) · [Español](README_es.md) · **Português (Brasil)** · [简体中文](README_zh.md) · [日本語](README_ja.md)</sub>
 
 <br />
 
-<img src="../assets/banner.png" alt="CrustyRedForge Banner" width="960" />
+<img src="../assets/banner.png" alt="CrustyRedForge v1.4.0 Banner" width="960" />
 
 </div>
 
@@ -22,23 +22,29 @@ e reduza latência, Peak RSS e tamanho binário com perfis de segurança e lingu
 ## Como funciona
 
 <div align="center">
-  <img src="../assets/architecture.png" alt="Pipeline evolutivo do CrustyRedForge v1.2.0" width="960" />
+  <img src="../assets/architecture.png" alt="Pipeline multi-linguagem do CrustyRedForge v1.4.0" width="960" />
 </div>
 
 - **Oráculo imutável bit-a-bit (Gate 1):** compila o kernel base sob o ABI binário ([`contracts/abi_spec.md`](../../contracts/abi_spec.md)) e trava o SHA-256 com corpus determinístico + adversarial (`--corpus-profile standard|security|stress`). Divergências disparam **delta-debugging** e **auto-reparo**.
-- **Ping-pong `Rust ⇄ Blood` (`P1..Pn`) + Lógica Digital:** explora variantes em **Blood `v0.0.22`** e **Rust** (**Forge** vs **LLVM**) com decodificadores *branchless*/SWAR, Gate 1.5 (warnings + anti-DoS RSS) e memória **SQLite** por objetivo.
-- **Modos, GC deslizante e flags:** `--persistent`, `--security-profile strict|relaxed`, `--output-lang auto|rust|blood`, `--keep-gens 2` (GC automático de builds sem tocar arquivos originais) e `redforge clean`.
-- **Servidor MCP e UI nativa:** `redforge mcp` (JSON-RPC 2.0, inclui `redforge_clean_workspace`) e `redforge-ui` (`egui`).
+- **`LanguageAdapter` + Segurança em 2 Fases:** **Rust** (`Forge`/`LLVM`, `-F unsafe-code`), **Blood `v0.0.22`**, **Zig `0.14.0`** (`ReleaseSafe → ReleaseFast`), **C17 / C++20** (`ASan+UBSan → -O3`) e **Rattle** (`rattle-proved` em `strict`), com dogfooding interno de **7,16×** em `compiler.rs` (superando C17 `-O3` em Rust seguro).
+- **Arena Multi-Linguagem & Tokenomics (`redforge arena`):** compara linguagens contra o mesmo oráculo SHA-256 medindo Latência, Speedup, Peak RSS, Binário, Garantia de Segurança e `speedup / 1k tokens`.
+- **Servidor MCP (7 ferramentas) e UI nativa:** `redforge mcp` (inclui `redforge_run_arena` e `redforge_clean_workspace`) e `redforge-ui` (`egui`).
 
 ## Início rápido
 
 ```bash
 cargo test --workspace
 cargo run --release -p redforge-cli -- doctor
+cargo run --release -p redforge-cli -- arena \
+  --target examples/kernels/rust_baseline/src/main.rs \
+  --entry rust:forge:examples/kernels/rust_baseline/src/main.rs \
+  --entry blood:blood:examples/kernels/blood_candidate/src/main.blood \
+  --entry zig:zig-fast:examples/kernels/zig_candidate/src/main.zig \
+  --entry c:clang:examples/kernels/c_candidate/src/main.c \
+  --security-profile strict --corpus-profile security
 cargo run --release -p redforge-cli -- evolve \
   --target examples/kernels/rust_baseline/src/main.rs \
-  --name kv_hash_kernel --persistent --corpus-profile security --keep-gens 2 --security-profile strict --output-lang auto --dry-run
-cargo run --release -p redforge-cli -- clean --workdir .redforge_tmp --keep-shared-cache
+  --explore rust,blood,zig,c --output-lang rust --security-profile strict --keep-gens 2 --dry-run
 cargo run --release -p redforge-ui
 ```
 
