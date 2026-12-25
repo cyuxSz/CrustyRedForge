@@ -37,6 +37,32 @@ impl Default for ScoreWeights {
     }
 }
 
+/// Verification mode for Gate 1 oracle equivalence checks.
+/// - `BitExactSha256` (strict default): zero bit divergence allowed (required for integer quantization,
+///   BitNet 1.58-bit `I2_S`, bit-unpacking, and MoE Top-K routing indices).
+/// - `BoundedFloatTolerance`: used exclusively for final `f16`/`bf16`/`f32` accumulation stages where
+///   associative floating-point reordering occurs, enforcing strict NaN/Inf parity plus worst-case
+///   absolute, relative, and ULP bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum OracleMode {
+    #[default]
+    BitExactSha256,
+    BoundedFloatTolerance {
+        max_rel_err: f32,
+        max_abs_err: f32,
+    },
+}
+
+/// Worst-case numerical error telemetry captured under `OracleMode::BoundedFloatTolerance`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FloatToleranceTelemetry {
+    pub max_abs_err: f32,
+    pub max_rel_err: f32,
+    pub max_ulp_diff: u32,
+    pub elements_checked: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Gate1Result {
     pub passed: bool,
@@ -44,6 +70,8 @@ pub struct Gate1Result {
     pub frames_checked: usize,
     pub failure_reason: Option<String>,
     pub shrunk_counterexample_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub float_telemetry: Option<FloatToleranceTelemetry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -763,6 +791,25 @@ impl BaselineOracle {
         language: Language,
         strict: bool,
     ) -> Gate1Result {
+        self.verify_gate1_with_mode(
+            candidate_bin,
+            corpus,
+            language,
+            strict,
+            OracleMode::BitExactSha256,
+        )
+    }
+
+    /// Dual-mode Gate 1 verifier supporting strict `OracleMode::BitExactSha256` (default) and
+    /// `OracleMode::BoundedFloatTolerance` for final floating-point tensor accumulation stages.
+    pub fn verify_gate1_with_mode(
+        &self,
+        candidate_bin: &Path,
+        corpus: &Corpus,
+        language: Language,
+        strict: bool,
+        mode: OracleMode,
+    ) -> Gate1Result {
         let policy = RunPolicy::for_gate1(language, strict);
         let cap = match &self.shared_gate1_in {
             Some(tf) => {
@@ -784,32 +831,67 @@ impl BaselineOracle {
                     frames_checked: 0,
                     failure_reason: Some(err),
                     shrunk_counterexample_hex: None,
+                    float_telemetry: None,
                 };
             }
         };
 
         let actual_sha = sha256_hex(&cap.stdout);
-        if cap.stdout != self.expected_raw {
-            let shrunk = self.find_and_shrink_mismatch(candidate_bin, corpus, &cap.stdout);
-            return Gate1Result {
-                passed: false,
-                output_sha256: actual_sha.clone(),
-                frames_checked: corpus.frames.len(),
-                failure_reason: Some(format!(
-                    "bit-for-bit divergence (expected {}, got {})",
-                    &self.expected_sha256[..12],
-                    &actual_sha[..12]
-                )),
-                shrunk_counterexample_hex: shrunk.map(hex::encode),
-            };
-        }
-
-        Gate1Result {
-            passed: true,
-            output_sha256: actual_sha,
-            frames_checked: corpus.frames.len(),
-            failure_reason: None,
-            shrunk_counterexample_hex: None,
+        match mode {
+            OracleMode::BitExactSha256 => {
+                if cap.stdout != self.expected_raw {
+                    let shrunk = self.find_and_shrink_mismatch(candidate_bin, corpus, &cap.stdout);
+                    return Gate1Result {
+                        passed: false,
+                        output_sha256: actual_sha.clone(),
+                        frames_checked: corpus.frames.len(),
+                        failure_reason: Some(format!(
+                            "bit-for-bit divergence (expected {}, got {})",
+                            &self.expected_sha256[..12],
+                            &actual_sha[..12]
+                        )),
+                        shrunk_counterexample_hex: shrunk.map(hex::encode),
+                        float_telemetry: None,
+                    };
+                }
+                Gate1Result {
+                    passed: true,
+                    output_sha256: actual_sha,
+                    frames_checked: corpus.frames.len(),
+                    failure_reason: None,
+                    shrunk_counterexample_hex: None,
+                    float_telemetry: None,
+                }
+            }
+            OracleMode::BoundedFloatTolerance {
+                max_rel_err,
+                max_abs_err,
+            } => match verify_f32_stream_tolerance(
+                &self.expected_raw,
+                &cap.stdout,
+                max_rel_err,
+                max_abs_err,
+            ) {
+                Ok(ft) => Gate1Result {
+                    passed: true,
+                    output_sha256: actual_sha,
+                    frames_checked: corpus.frames.len(),
+                    failure_reason: None,
+                    shrunk_counterexample_hex: None,
+                    float_telemetry: Some(ft),
+                },
+                Err(reason) => {
+                    let shrunk = self.find_and_shrink_mismatch(candidate_bin, corpus, &cap.stdout);
+                    Gate1Result {
+                        passed: false,
+                        output_sha256: actual_sha,
+                        frames_checked: corpus.frames.len(),
+                        failure_reason: Some(reason),
+                        shrunk_counterexample_hex: shrunk.map(hex::encode),
+                        float_telemetry: None,
+                    }
+                }
+            },
         }
     }
 
@@ -896,6 +978,7 @@ impl BaselineOracle {
                                 "non-deterministic output during benchmark".into(),
                             ),
                             shrunk_counterexample_hex: None,
+                            float_telemetry: None,
                         },
                         telemetry: None,
                         score_delta: -100.0,
@@ -929,6 +1012,7 @@ impl BaselineOracle {
                     frames_checked: corpus.frames.len(),
                     failure_reason: Some(err),
                     shrunk_counterexample_hex: None,
+                    float_telemetry: None,
                 },
                 telemetry: None,
                 score_delta: -100.0,
@@ -1124,6 +1208,114 @@ pub fn compute_score_delta_with_quality(
     (raw * 10.0).round() / 10.0
 }
 
+/// Ordered IEEE-754 `f32` ULP distance for two finite values.
+fn f32_ulp_distance(a: f32, b: f32) -> u32 {
+    fn to_ordered(x: f32) -> u32 {
+        let bits = x.to_bits();
+        if (bits & 0x8000_0000) != 0 {
+            !bits
+        } else {
+            bits ^ 0x8000_0000
+        }
+    }
+    if a == 0.0 && b == 0.0 {
+        return 0;
+    }
+    to_ordered(a).abs_diff(to_ordered(b))
+}
+
+/// Verifies two framed `[u32_le len][f32_le * k]` streams under `OracleMode::BoundedFloatTolerance`.
+/// Enforces exact frame counts, exact byte lengths (multiple of 4), strict NaN / signed-Inf parity,
+/// and `abs_err <= max_abs_err || rel_err <= max_rel_err` for every finite element.
+pub fn verify_f32_stream_tolerance(
+    expected_raw: &[u8],
+    actual_raw: &[u8],
+    max_rel_err: f32,
+    max_abs_err: f32,
+) -> Result<FloatToleranceTelemetry, String> {
+    if !max_rel_err.is_finite()
+        || max_rel_err < 0.0
+        || !max_abs_err.is_finite()
+        || max_abs_err < 0.0
+    {
+        return Err("invalid negative or non-finite float tolerance bounds".into());
+    }
+    let exp_frames =
+        decode_frame_slices(expected_raw).map_err(|e| format!("expected stream framing: {e}"))?;
+    let act_frames =
+        decode_frame_slices(actual_raw).map_err(|e| format!("candidate stream framing: {e}"))?;
+    if exp_frames.len() != act_frames.len() {
+        return Err(format!(
+            "frame count mismatch (expected {}, got {})",
+            exp_frames.len(),
+            act_frames.len()
+        ));
+    }
+
+    let mut worst_abs: f32 = 0.0;
+    let mut worst_rel: f32 = 0.0;
+    let mut worst_ulp: u32 = 0;
+    let mut elements_checked: usize = 0;
+
+    for (fi, (ef, af)) in exp_frames.iter().zip(act_frames.iter()).enumerate() {
+        if ef.len() != af.len() {
+            return Err(format!(
+                "frame {fi} byte length mismatch (expected {}, got {})",
+                ef.len(),
+                af.len()
+            ));
+        }
+        if ef.len() % 4 != 0 {
+            return Err(format!(
+                "frame {fi} byte length {} is not a multiple of 4 (f32)",
+                ef.len()
+            ));
+        }
+        let (ec, _) = ef.as_chunks::<4>();
+        let (ac, _) = af.as_chunks::<4>();
+        for (ei, (&eb, &ab)) in ec.iter().zip(ac.iter()).enumerate() {
+            elements_checked = elements_checked.saturating_add(1);
+            let ev = f32::from_le_bytes(eb);
+            let av = f32::from_le_bytes(ab);
+            if ev.is_nan() || av.is_nan() {
+                if ev.is_nan() && av.is_nan() {
+                    continue;
+                }
+                return Err(format!(
+                    "frame {fi}[{ei}] NaN mismatch (expected {ev}, got {av})"
+                ));
+            }
+            if ev.is_infinite() || av.is_infinite() {
+                if ev == av {
+                    continue;
+                }
+                return Err(format!(
+                    "frame {fi}[{ei}] Inf mismatch (expected {ev}, got {av})"
+                ));
+            }
+            let abs_err = (ev - av).abs();
+            let denom = ev.abs().max(av.abs());
+            let rel_err = if denom > 0.0 { abs_err / denom } else { 0.0 };
+            let ulp = f32_ulp_distance(ev, av);
+            worst_abs = worst_abs.max(abs_err);
+            worst_rel = worst_rel.max(rel_err);
+            worst_ulp = worst_ulp.max(ulp);
+            if abs_err > max_abs_err && rel_err > max_rel_err {
+                return Err(format!(
+                    "frame {fi}[{ei}] float tolerance exceeded: expected={ev}, actual={av}, abs_err={abs_err:.3e} (> {max_abs_err:.3e}), rel_err={rel_err:.3e} (> {max_rel_err:.3e}), ulp={ulp}"
+                ));
+            }
+        }
+    }
+
+    Ok(FloatToleranceTelemetry {
+        max_abs_err: worst_abs,
+        max_rel_err: worst_rel,
+        max_ulp_diff: worst_ulp,
+        elements_checked,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1234,5 +1426,49 @@ mod tests {
             s_bomb < -50.0,
             "4x RSS blowup must trigger strong anti-DoS penalty, got {s_bomb}"
         );
+    }
+
+    #[test]
+    fn bounded_float_tolerance_accepts_small_ulp_reordering_and_reports_telemetry() {
+        let exp = encode_frames(&[[1.0_f32, -2.5_f32, 100.0_f32, f32::NAN, f32::INFINITY]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect()]);
+        let act = encode_frames(&[[
+            1.000001_f32,
+            -2.500001_f32,
+            100.0001_f32,
+            f32::NAN,
+            f32::INFINITY,
+        ]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect()]);
+        let ft = verify_f32_stream_tolerance(&exp, &act, 1e-4, 1e-5)
+            .expect("small reordering within tolerance must pass");
+        assert_eq!(ft.elements_checked, 5);
+        assert!(ft.max_abs_err <= 2e-4);
+        assert!(ft.max_rel_err <= 1e-4);
+        assert!(ft.max_ulp_diff > 0);
+    }
+
+    #[test]
+    fn bounded_float_tolerance_rejects_nan_inf_mismatch_and_drift() {
+        let exp_fin = encode_frames(&[1.0_f32.to_le_bytes().to_vec()]);
+        let act_nan = encode_frames(&[f32::NAN.to_le_bytes().to_vec()]);
+        let err_nan = verify_f32_stream_tolerance(&exp_fin, &act_nan, 1e-3, 1e-3)
+            .expect_err("NaN vs finite must fail");
+        assert!(err_nan.contains("NaN mismatch"));
+
+        let exp_inf = encode_frames(&[f32::INFINITY.to_le_bytes().to_vec()]);
+        let act_ninf = encode_frames(&[f32::NEG_INFINITY.to_le_bytes().to_vec()]);
+        let err_inf = verify_f32_stream_tolerance(&exp_inf, &act_ninf, 1e-3, 1e-3)
+            .expect_err("+Inf vs -Inf must fail");
+        assert!(err_inf.contains("Inf mismatch"));
+
+        let act_drift = encode_frames(&[1.05_f32.to_le_bytes().to_vec()]);
+        let err_drift = verify_f32_stream_tolerance(&exp_fin, &act_drift, 1e-3, 1e-3)
+            .expect_err("5% drift must fail 1e-3 tolerance");
+        assert!(err_drift.contains("float tolerance exceeded"));
     }
 }

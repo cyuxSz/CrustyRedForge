@@ -356,6 +356,7 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
             {
                 "security" => CorpusProfile::Security,
                 "stress" => CorpusProfile::Stress,
+                "tensor" => CorpusProfile::Tensor,
                 _ => CorpusProfile::Standard,
             };
 
@@ -458,6 +459,7 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
             {
                 "security" => CorpusProfile::Security,
                 "stress" => CorpusProfile::Stress,
+                "tensor" => CorpusProfile::Tensor,
                 _ => CorpusProfile::Standard,
             };
             let bench_runs = args

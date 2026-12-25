@@ -424,6 +424,7 @@ impl eframe::App for RedforgeApp {
                                 CorpusProfile::Standard => "CORPUS: STD",
                                 CorpusProfile::Security => "CORPUS: SEC",
                                 CorpusProfile::Stress => "CORPUS: STRESS",
+                                CorpusProfile::Tensor => "CORPUS: TENSOR",
                             };
                             let corpus_btn = egui::Button::new(
                                 RichText::new(corpus_label)
@@ -441,7 +442,8 @@ impl eframe::App for RedforgeApp {
                                 self.corpus_profile = match self.corpus_profile {
                                     CorpusProfile::Standard => CorpusProfile::Security,
                                     CorpusProfile::Security => CorpusProfile::Stress,
-                                    CorpusProfile::Stress => CorpusProfile::Standard,
+                                    CorpusProfile::Stress => CorpusProfile::Tensor,
+                                    CorpusProfile::Tensor => CorpusProfile::Standard,
                                 };
                             }
                             let out_label = match self.output_language {

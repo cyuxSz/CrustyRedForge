@@ -36,6 +36,9 @@ impl SplitMix64 {
 /// - `Security`: adds Unicode bidi/invisible/tag/C1 controls, ANSI escape attacks, and path/delimiter edge cases.
 /// - `Stress`: adds all `Security` probes plus sparse huge-ID (`10_000_000`, `u64::MAX`) and large 32 KB streaming frames
 ///   designed to catch `O(max_id)` memory-bomb DoS and `O(N^2)` regressions.
+/// - `Tensor`: adds deterministic adversarial floating-point & quantized tensor frames (`subnormals`,
+///   `NaN/Inf guards`, `all-zeros`, `alternating -1/+1`, `max-block scales`, and non-aligned prime
+///   vector lengths `37`, `257`, `4099`) for LLM / MoE / quantized dot-product kernels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CorpusProfile {
@@ -43,6 +46,7 @@ pub enum CorpusProfile {
     Standard,
     Security,
     Stress,
+    Tensor,
 }
 
 impl CorpusProfile {
@@ -51,6 +55,7 @@ impl CorpusProfile {
             Self::Standard => "standard",
             Self::Security => "security",
             Self::Stress => "stress",
+            Self::Tensor => "tensor",
         }
     }
 }
@@ -85,10 +90,20 @@ pub struct Corpus {
     pub frames: Vec<Vec<u8>>,
 }
 
+/// Encodes a deterministic `f32` tensor slice as `[u32_le len][f32_le * len]`.
+pub fn encode_f32_tensor_frame(values: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + values.len() * 4);
+    out.extend_from_slice(&(values.len() as u32).to_le_bytes());
+    for &v in values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
 impl Corpus {
     /// Generates boundary edge cases, structured property inputs, adversarial fuzz inputs,
     /// optional domain-specific seed files from `custom_corpus_dir`, and optional `CorpusProfile`
-    /// security/stress probes.
+    /// security/stress/tensor probes.
     pub fn generate(cfg: &CorpusConfig) -> Self {
         let mut rng = SplitMix64::new(cfg.seed);
         let mut frames = Vec::with_capacity(32 + cfg.property_cases + cfg.fuzz_cases);
@@ -146,6 +161,49 @@ impl Corpus {
                 large.extend_from_slice(pattern);
             }
             frames.push(large);
+        }
+
+        if cfg.profile == CorpusProfile::Tensor {
+            // 1. All-zeros (non-aligned prime len = 37)
+            frames.push(encode_f32_tensor_frame(&[0.0_f32; 37]));
+            // 2. Alternating -1.0 / +1.0 (non-aligned prime len = 257; tests cancellation & SIMD tail)
+            let alt: Vec<f32> = (0..257)
+                .map(|i| if i % 2 == 0 { 1.0_f32 } else { -1.0_f32 })
+                .collect();
+            frames.push(encode_f32_tensor_frame(&alt));
+            // 3. Subnormals & signed zero edge cases (len = 37)
+            let subnormals: Vec<f32> = (0..37)
+                .map(|i| match i % 5 {
+                    0 => f32::from_bits(1),       // smallest positive subnormal (~1.4e-45)
+                    1 => -f32::from_bits(1),      // smallest negative subnormal
+                    2 => f32::MIN_POSITIVE * 0.5, // largest subnormal boundary
+                    3 => -0.0_f32,
+                    _ => f32::MIN_POSITIVE,
+                })
+                .collect();
+            frames.push(encode_f32_tensor_frame(&subnormals));
+            // 4. NaN / +Inf / -Inf / extreme finite guards (len = 37)
+            let special: Vec<f32> = (0..37)
+                .map(|i| match i % 6 {
+                    0 => f32::NAN,
+                    1 => f32::INFINITY,
+                    2 => f32::NEG_INFINITY,
+                    3 => f32::MAX,
+                    4 => f32::MIN,
+                    _ => 0.0_f32,
+                })
+                .collect();
+            frames.push(encode_f32_tensor_frame(&special));
+            // 5. Max-block scales & quantization saturation on large prime vector (len = 4099)
+            let max_scales: Vec<f32> = (0..4099)
+                .map(|i| match i % 4 {
+                    0 => 65504.0_f32,  // IEEE f16 max finite scale
+                    1 => -65504.0_f32, // IEEE f16 min finite scale
+                    2 => 127.0_f32,    // i8 max activation
+                    _ => -128.0_f32,   // i8 min activation
+                })
+                .collect();
+            frames.push(encode_f32_tensor_frame(&max_scales));
         }
 
         // 2. Structured property-based cases
@@ -359,6 +417,27 @@ mod tests {
         assert!(
             stress_c.frames.iter().any(|f| f.len() >= 30_000),
             "Stress profile must include >=30KB streaming frame"
+        );
+
+        let tensor_c = Corpus::generate(&CorpusConfig {
+            property_cases: 4,
+            fuzz_cases: 4,
+            profile: CorpusProfile::Tensor,
+            ..Default::default()
+        });
+        assert_eq!(tensor_c.frames.len(), std_c.frames.len() + 5);
+        // Verify prime vector lengths 37, 257, 4099 encoded as [u32_le len][f32_le * len]
+        assert!(
+            tensor_c.frames.iter().any(|f| f.len() == 4 + 37 * 4),
+            "Tensor profile must include len=37 frame"
+        );
+        assert!(
+            tensor_c.frames.iter().any(|f| f.len() == 4 + 257 * 4),
+            "Tensor profile must include len=257 frame"
+        );
+        assert!(
+            tensor_c.frames.iter().any(|f| f.len() == 4 + 4099 * 4),
+            "Tensor profile must include len=4099 frame"
         );
     }
 }

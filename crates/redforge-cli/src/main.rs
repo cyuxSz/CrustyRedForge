@@ -195,6 +195,7 @@ fn parse_corpus_profile(s: &str) -> CorpusProfile {
     match s.to_ascii_lowercase().as_str() {
         "security" | "sec" => CorpusProfile::Security,
         "stress" | "dos" => CorpusProfile::Stress,
+        "tensor" | "ml" => CorpusProfile::Tensor,
         _ => CorpusProfile::Standard,
     }
 }
