@@ -59,6 +59,7 @@ struct RedforgeApp {
     dry_run: bool,
     persistent: bool,
     security_profile: redforge_core::loop_engine::SecurityProfile,
+    output_language: redforge_core::loop_engine::OutputLanguage,
     running: bool,
     cancel_flag: Arc<AtomicBool>,
     tab: ActiveTab,
@@ -93,6 +94,7 @@ impl RedforgeApp {
             dry_run: true,
             persistent: false,
             security_profile: redforge_core::loop_engine::SecurityProfile::Strict,
+            output_language: redforge_core::loop_engine::OutputLanguage::Auto,
             running: false,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             tab: ActiveTab::Cycle,
@@ -144,6 +146,7 @@ impl RedforgeApp {
             bench_scale: 1,
             persistent: self.persistent,
             security_profile: self.security_profile,
+            output_language: self.output_language,
             timeout_ms: 15_000,
             corpus: CorpusConfig::default(),
             weights: ScoreWeights::default(),
@@ -325,7 +328,7 @@ impl eframe::App for RedforgeApp {
                                 .strong(),
                         );
                         ui.label(
-                            RichText::new("v1.0.3 · RUST ⇄ BLOOD · P1..Pn")
+                            RichText::new("v1.0.4 · RUST ⇄ BLOOD · P1..Pn")
                                 .font(FontId::new(12.0, FontFamily::Monospace))
                                 .color(TEXT_MUTED),
                         );
@@ -351,7 +354,7 @@ impl eframe::App for RedforgeApp {
                             );
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.target_path)
-                                    .desired_width(280.0),
+                                    .desired_width(240.0),
                             );
                             ui.label(
                                 RichText::new("GEN")
@@ -395,6 +398,32 @@ impl eframe::App for RedforgeApp {
                                     redforge_core::loop_engine::SecurityProfile::Relaxed
                                 } else {
                                     redforge_core::loop_engine::SecurityProfile::Strict
+                                };
+                            }
+                            let out_label = match self.output_language {
+                                redforge_core::loop_engine::OutputLanguage::Auto => "OUT: AUTO",
+                                redforge_core::loop_engine::OutputLanguage::Rust => "OUT: RUST",
+                                redforge_core::loop_engine::OutputLanguage::Blood => "OUT: BLOOD",
+                            };
+                            let out_btn = egui::Button::new(
+                                RichText::new(out_label)
+                                    .font(FontId::monospace(10.5))
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .fill(SURFACE_CARD)
+                            .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                            .corner_radius(CornerRadius::same(2));
+                            if ui.add_enabled(!self.running, out_btn).clicked() {
+                                self.output_language = match self.output_language {
+                                    redforge_core::loop_engine::OutputLanguage::Auto => {
+                                        redforge_core::loop_engine::OutputLanguage::Rust
+                                    }
+                                    redforge_core::loop_engine::OutputLanguage::Rust => {
+                                        redforge_core::loop_engine::OutputLanguage::Blood
+                                    }
+                                    redforge_core::loop_engine::OutputLanguage::Blood => {
+                                        redforge_core::loop_engine::OutputLanguage::Auto
+                                    }
                                 };
                             }
                             let btn = egui::Button::new(

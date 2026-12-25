@@ -310,6 +310,15 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                     "relaxed" => crate::loop_engine::SecurityProfile::Relaxed,
                     _ => crate::loop_engine::SecurityProfile::Strict,
                 },
+                output_language: match args
+                    .get("output_lang")
+                    .and_then(Value::as_str)
+                    .unwrap_or("auto")
+                {
+                    "rust" => crate::loop_engine::OutputLanguage::Rust,
+                    "blood" => crate::loop_engine::OutputLanguage::Blood,
+                    _ => crate::loop_engine::OutputLanguage::Auto,
+                },
                 timeout_ms: 15_000,
                 corpus: CorpusConfig::default(),
                 weights: ScoreWeights::default(),

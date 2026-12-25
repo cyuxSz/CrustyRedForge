@@ -56,6 +56,9 @@ enum Commands {
         /// Security profile: `strict` (default, #![forbid(unsafe_code)] + all security invariants) or `relaxed` (permits unsafe/SIMD max-perf while keeping Gate 1 bit-exact SHA-256)
         #[arg(long, default_value = "strict")]
         security_profile: String,
+        /// Target final output language after intermediate `Rust ⇄ Blood` exploration: `auto` (default), `rust`, or `blood`
+        #[arg(long, default_value = "auto")]
+        output_lang: String,
         #[arg(long, default_value_t = 15000)]
         timeout_ms: u64,
         #[arg(long)]
@@ -116,6 +119,7 @@ fn main() {
             bench_scale,
             persistent,
             security_profile,
+            output_lang,
             timeout_ms,
             corpus_dir,
             candidates_file,
@@ -133,6 +137,11 @@ fn main() {
                     redforge_core::loop_engine::SecurityProfile::Relaxed
                 }
                 _ => redforge_core::loop_engine::SecurityProfile::Strict,
+            };
+            let out_lang = match output_lang.to_ascii_lowercase().as_str() {
+                "rust" | "rs" => redforge_core::loop_engine::OutputLanguage::Rust,
+                "blood" => redforge_core::loop_engine::OutputLanguage::Blood,
+                _ => redforge_core::loop_engine::OutputLanguage::Auto,
             };
             let corpus_cfg = CorpusConfig {
                 custom_corpus_dir: corpus_dir,
@@ -154,6 +163,7 @@ fn main() {
                 bench_scale: bench_scale.max(1),
                 persistent,
                 security_profile: sec_profile,
+                output_language: out_lang,
                 timeout_ms,
                 corpus: corpus_cfg,
                 weights: ScoreWeights::default(),

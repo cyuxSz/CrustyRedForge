@@ -97,7 +97,7 @@ impl Corpus {
                 }
                 buf.push(b'=');
                 let val = (rng.next_u64() % 1_000_000).wrapping_add((i as u64) * 13 + r as u64);
-                buf.extend_from_slice(val.to_string().as_bytes());
+                push_u64_ascii(&mut buf, val);
                 buf.push(if rng.next_usize(4) == 0 { b'\n' } else { b';' });
             }
             frames.push(buf);
@@ -141,6 +141,22 @@ impl Corpus {
     }
 }
 
+#[inline(always)]
+fn push_u64_ascii(buf: &mut Vec<u8>, mut val: u64) {
+    if val == 0 {
+        buf.push(b'0');
+        return;
+    }
+    let mut tmp = [0u8; 20];
+    let mut pos = 20;
+    while val > 0 {
+        pos -= 1;
+        tmp[pos] = b'0' + (val % 10) as u8;
+        val /= 10;
+    }
+    buf.extend_from_slice(&tmp[pos..]);
+}
+
 fn load_custom_frames(dir: &Path) -> Result<Vec<Vec<u8>>, std::io::Error> {
     let mut paths: Vec<PathBuf> = fs::read_dir(dir)?
         .filter_map(Result::ok)
@@ -168,7 +184,8 @@ pub fn encode_frames(frames: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-pub fn decode_frames(mut raw: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+/// Zero-copy framed binary decoder returning borrowed payload slices.
+pub fn decode_frame_slices(mut raw: &[u8]) -> Result<Vec<&[u8]>, String> {
     let mut frames = Vec::new();
     while !raw.is_empty() {
         if raw.len() < 4 {
@@ -182,13 +199,21 @@ pub fn decode_frames(mut raw: &[u8]) -> Result<Vec<Vec<u8>>, String> {
                 raw.len()
             ));
         }
-        frames.push(raw[..len].to_vec());
+        frames.push(&raw[..len]);
         raw = &raw[len..];
     }
     Ok(frames)
 }
 
-/// Delta-debugging style shrinker: reduces a failing payload to the minimal failing byte slice.
+pub fn decode_frames(raw: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    Ok(decode_frame_slices(raw)?
+        .into_iter()
+        .map(|s| s.to_vec())
+        .collect())
+}
+
+/// Delta-debugging style shrinker: reduces a failing payload to the minimal failing byte slice
+/// using a single reusable scratch buffer (zero per-probe allocations).
 pub fn shrink_failing_input<F>(mut failing: Vec<u8>, mut still_fails: F) -> Vec<u8>
 where
     F: FnMut(&[u8]) -> bool,
@@ -199,17 +224,19 @@ where
     if still_fails(&[]) {
         return Vec::new();
     }
+    let mut candidate = Vec::with_capacity(failing.len());
     let mut chunk_size = (failing.len() / 2).max(1);
     while chunk_size >= 1 && failing.len() > 1 {
         let mut reduced = false;
         let mut i = 0;
         while i < failing.len() {
             let end = (i + chunk_size).min(failing.len());
-            let mut candidate = Vec::with_capacity(failing.len() - (end - i));
+            candidate.clear();
             candidate.extend_from_slice(&failing[..i]);
             candidate.extend_from_slice(&failing[end..]);
             if still_fails(&candidate) {
-                failing = candidate;
+                failing.clear();
+                failing.extend_from_slice(&candidate);
                 reduced = true;
                 break;
             }

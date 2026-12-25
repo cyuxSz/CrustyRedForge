@@ -47,6 +47,37 @@ impl SecurityProfile {
     }
 }
 
+/// Controls the desired final output language after intermediate `Rust ⇄ Blood` exploration.
+/// - `Auto` (default): picks the highest-scoring bit-exact champion regardless of language.
+/// - `Rust`: allows intermediate Blood exploration, but targets a final optimized Rust champion.
+/// - `Blood`: allows intermediate Rust exploration, but targets a final optimized Blood `v0.0.22` champion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputLanguage {
+    #[default]
+    Auto,
+    Rust,
+    Blood,
+}
+
+impl OutputLanguage {
+    pub fn target_lang(self) -> Option<Language> {
+        match self {
+            Self::Auto => None,
+            Self::Rust => Some(Language::Rust),
+            Self::Blood => Some(Language::Blood),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Rust => "rust",
+            Self::Blood => "blood",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoopConfig {
     pub target_name: String,
@@ -66,6 +97,8 @@ pub struct LoopConfig {
     pub persistent: bool,
     #[serde(default)]
     pub security_profile: SecurityProfile,
+    #[serde(default)]
+    pub output_language: OutputLanguage,
     pub timeout_ms: u64,
     pub corpus: CorpusConfig,
     pub weights: ScoreWeights,
@@ -367,8 +400,21 @@ where
             }
         };
 
+        let out_lang_note = match cfg.output_language {
+            OutputLanguage::Auto => {
+                "Target output language: AUTO (best bit-exact champion in Rust or Blood)"
+            }
+            OutputLanguage::Rust => {
+                "Target output language: RUST (intermediate Blood exploration allowed; final champion MUST be optimized Rust)"
+            }
+            OutputLanguage::Blood => {
+                "Target output language: BLOOD v0.0.22 (intermediate Rust exploration allowed; final champion MUST be optimized Blood)"
+            }
+        };
+
         let telemetry_summary = format!(
             "{mode_note}\n\
+{out_lang_note}\n\
 Baseline: median={:.3}ms (p95={:.3}ms, std={:.3}ms), bin={}B, hw=[{}]\n\
 Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
             oracle.baseline_telemetry.median_ms,
@@ -762,7 +808,11 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
         }
     }
 
-    let best = &beam[0];
+    let best = cfg
+        .output_language
+        .target_lang()
+        .and_then(|req| beam.iter().find(|b| b.lang == req))
+        .unwrap_or(&beam[0]);
     let outcome = LoopOutcome {
         target_name: cfg.target_name.clone(),
         toolchain,
