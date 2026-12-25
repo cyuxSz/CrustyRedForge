@@ -1,4 +1,4 @@
-# CrustyRedForge v1.1.0 Architecture
+# CrustyRedForge v1.2.0 Architecture
 
 ```text
                 ┌──────────────────────────────────────┐
@@ -6,39 +6,41 @@
                 └──────────────────┬───────────────────┘
                                    ▼
                 ┌──────────────────────────────────────┐
-                │  Deterministic Corpus + Fuzzing      │
-                │  (Boundary + Property + Binary Fuzz) │
+                │  Deterministic + Adversarial Corpus  │
+                │  (standard | security | stress)      │
                 └──────────────────┬───────────────────┘
                                    ▼
                 ┌──────────────────────────────────────┐
-                │  Immutable Oracle (SHA-256 + Base)   │
+                │  Immutable Oracle (SHA-256 + Cached  │
+                │  Wires & Shared TempInputFile)       │
                 └──────────────────┬───────────────────┘
                                    ▼
    ┌───────────────────► Beam Search Cycle (Gen 1..G) ◄──────────────────┐
    │                               │                                     │
-   │  1. Query SQLite Memory       │  2. AI / MCP / Dry-Run generates    │
-   │     (deduped verified_rules   │     P1..Pn (Rust Forge, Rust LLVM,  │
-   │      + deduped dead_ends)     │     Blood v0.0.22)                  │
+   │  1. Target-Scoped SQLite      │  2. Adaptive-Temp AI / MCP / DryRun │
+   │     (target-first rules +     │     P1..Pn (Blood v0.0.22, Forge,   │
+   │      isolated dead_ends)      │     LLVM; digital-logic + SIMD)     │
    │                               ▼                                     │
    │  3. Parallel Contract + Compile + Gate 1 + Self-Healing Repair      │
-   │     - Single-pass lexer-aware [u16; 256] security scanner           │
+   │     - 256-bit [u64;4] decoder + 8B SWAR lexer-aware scanner         │
+   │     - Actionable compiler warning counter (Gate 1.5)                │
    │     - Timeout watchdog (zero-polling child.wait + Condvar)          │
    │     - Zero-copy decode_frame_slices + delta-debugging shrinker      │
    │     - Up to K targeted repair turns preserving (id, lang, backend)  │
    │                               ▼                                     │
-   │  4. Sequential Isolated Gate 2 Telemetry (shared TempInputFile)     │
-   │     - Median/p95/stddev ms, Peak RSS (Linux & Windows fallback)     │
+   │  4. Sequential Isolated Gate 2 Telemetry (Cached TempInputFile)     │
+   │     - Median/p95/stddev/jitter%, Peak RSS + anti-DoS (>2.5x) guard  │
    │     - Linux `perf stat` (instructions, cycles, IPC, cache-misses)   │
    │     - Blood `blood profile` + `@budget` diagnostics                 │
    │     - Optional GPU stderr markers (`gpu_ms`, `vram_kb`)             │
    │     - Binary size (`strip` + `forge size`, balanced cross-lang cap) │
    │                               ▼                                     │
-   │  5. Weighted Score (+50 / +10), Top-K Beam + best_for_output_lang ──┘
-   │     (--persistent, --security-profile, --output-lang, Ctrl+C stop)  │
+   │  5. Weighted Score + Gate 1.5, Rolling 2-Gen GC & Target Export ────┘
+   │     (--persistent, --security-profile, --output-lang, --keep-gens)  │
    └────────────────── Persist Verified Rules & Dead Ends (SQLite) ──────┘
 ```
 
 ## Key Crates
-- `crates/redforge-core`: Zero-unsafe library (`contract`, `corpus`, `compiler`, `profiler`, `oracle`, `memory`, `ai_client`, `loop_engine`, `mcp`) + 21 unit & E2E integration tests.
-- `crates/redforge-cli`: Headless binary (`doctor`, `evolve`, `evaluate`, `memory`, `mcp`) with cooperative `Ctrl+C` partial-champion export for Kaggle, GitHub Actions, Codespaces, and Antigravity.
+- `crates/redforge-core`: Zero-unsafe library (`contract`, `corpus`, `compiler`, `profiler`, `oracle`, `memory`, `ai_client`, `loop_engine`, `mcp`) + 27 unit & E2E integration tests.
+- `crates/redforge-cli`: Headless binary (`doctor`, `evolve`, `evaluate`, `clean`, `memory`, `mcp`) with rolling build-artifact GC and cooperative `Ctrl+C` partial-champion export.
 - `crates/redforge-ui`: Native GPU window (`egui`/`eframe`, Bayer-dithered liquid-blood theme modeled on `blood-lang.org`) with live event streaming, `Persistent`/`SEC`/`OUT` controls, cooperative `STOP`, and champion export.

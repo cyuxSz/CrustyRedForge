@@ -1,4 +1,4 @@
-name: CrustyRedForge v1.1.0 Cloud Evolution & Differential CI
+name: CrustyRedForge v1.2.0 Cloud Evolution & Differential CI
 
 on:
   push:
@@ -35,8 +35,8 @@ jobs:
             ~/.forge/store
             ~/.blood
             ~/.cargo/registry
-          key: redforge-v110-${{ runner.os }}-${{ hashFiles('Cargo.toml') }}
-          restore-keys: redforge-v110-${{ runner.os }}-
+          key: redforge-v120-${{ runner.os }}-${{ hashFiles('Cargo.toml') }}
+          restore-keys: redforge-v120-${{ runner.os }}-
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -92,19 +92,23 @@ jobs:
             --name "ci_kernel" \
             --generations "${{ inputs.generations || '2' }}" \
             --max-repairs 2 \
+            --corpus-profile security \
+            --keep-gens 2 \
             --bench-runs 7 \
             --db redforge_memory.db \
             --report-json redforge_report.json \
             --export-champion exported_champion.rs \
             $DRY_FLAG
 
-      - name: Print SQLite Evolutionary Memory
-        run: ./target/release/redforge memory --db redforge_memory.db
+      - name: Verify Internal Build Cleaner & SQLite Memory
+        run: |
+          ./target/release/redforge clean --workspace .redforge_tmp --keep-shared-cache
+          ./target/release/redforge memory --db redforge_memory.db
 
       - name: Upload Report, Champion & SQLite Knowledge Base
         uses: actions/upload-artifact@v4
         with:
-          name: redforge-v110-artifacts
+          name: redforge-v120-artifacts
           path: |
             redforge_report.json
             redforge_memory.db

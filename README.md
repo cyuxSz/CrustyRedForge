@@ -10,7 +10,7 @@ Explore `P1..Pn` candidate implementations in parallel, enforce **bit-for-bit SH
 and minimize latency, Peak RSS, and binary size with configurable security profiles and target output languages.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/cyuxSz/CrustyRedForge/evolve.yml?branch=main&style=flat-square&label=CI%20evolve-linux&color=22c55e)](https://github.com/cyuxSz/CrustyRedForge/actions/workflows/evolve.yml)
-[![Release](https://img.shields.io/badge/release-v1.1.0-dc2626?style=flat-square)](https://github.com/cyuxSz/CrustyRedForge/releases/tag/v1.1.0)
+[![Release](https://img.shields.io/badge/release-v1.2.0-dc2626?style=flat-square)](https://github.com/cyuxSz/CrustyRedForge/releases/tag/v1.2.0)
 [![Rust](https://img.shields.io/badge/Rust-forbid(unsafe__code)-111318?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
 [![Blood](https://img.shields.io/badge/Blood-v0.0.22-b91c1c?style=flat-square)](https://github.com/anomalyco/blood/releases/tag/v0.0.22)
 [![Forge](https://img.shields.io/badge/Forge-v0.2.3-1f2937?style=flat-square)](https://github.com/0xtlt/forge)
@@ -39,34 +39,36 @@ and minimize latency, Peak RSS, and binary size with configurable security profi
 
 An LLM alone is a great hypothesis generator, but a poor judge: it guesses performance, misses subtle edge cases, and forgets failed attempts between sessions. **CrustyRedForge** closes the loop with deterministic verification and real hardware telemetry:
 
-- **Immutable Bit-Exact Oracle (Gate 1):** Compiles your baseline kernel under the framed binary ABI ([`contracts/abi_spec.md`](contracts/abi_spec.md)) and locks a SHA-256 digest across 492 boundary, property-based, and mutational fuzzing frames. Any single-byte mismatch triggers **delta-debugging input shrinking** (down to the minimal failing bytes) and targeted **self-healing repair turns** preserving `(id, language, backend)`.
-- **Iterative `Rust ⇄ Blood` Ping-Pong (`P1..Pn`):** Explores `N` diverse candidates per generation across **Blood `v0.0.22`** (no lifetime ceremony, `@overflow(wrap)`, `@budget`, ~0.2 s `blood check`) and **Rust** (**Forge native** `forge build --release` for ~40–60 ms incremental builds vs **LLVM** `forge build --release --llvm` for peak SIMD/LTO).
-- **Isolated Hardware Telemetry (Gate 2):** Measures `min`/`median`/`p95`/`stddev` via a shared `TempInputFile` (zero per-iteration input clones), Peak RSS, minor/major page faults (`/usr/bin/time` or Windows fallback), `perf stat` (`instructions`, `cycles`, `IPC`, `cache_misses`, `branch_misses`), `blood profile`, `@budget`, and stripped binary size.
-- **Persistent Evolutionary Memory (`SQLite`):** Deduplicates and indexes both `verified_rules` and `dead_ends` across runs so agents and future generations build on proven wins and never repeat broken mutations.
-- **Self-Hosted & Dogfooded:** CrustyRedForge optimized both its own [`corpus.rs`](crates/redforge-core/src/corpus.rs) hot path (**-26.2% latency**) and its [`contract.rs`](crates/redforge-core/src/contract.rs) security scanner + JSON extractor (**3.8× / -73.8% latency**, single-pass lexer-aware `[u16; 256]` dispatch + raw-byte brace balancing).
+- **Immutable Bit-Exact Oracle (Gate 1):** Compiles your baseline kernel under the framed binary ABI ([`contracts/abi_spec.md`](contracts/abi_spec.md)) and locks a SHA-256 digest across deterministic boundary, property-based, mutational fuzzing, and adversarial probes (`--corpus-profile standard|security|stress`, including Unicode bidi/tags/C1, ANSI escapes, sparse IDs, and 32 KiB streams). Any single-byte mismatch triggers **delta-debugging input shrinking** and targeted **self-healing repair turns** preserving `(id, language, backend)`.
+- **Iterative `Rust ⇄ Blood` Ping-Pong (`P1..Pn`):** Explores `N` diverse candidates per generation with stagnation-adaptive temperature (`0.25 → 0.72`) across **Blood `v0.0.22`** (zero lifetime ceremony, `@overflow(wrap)`, `@budget`, ~0.2 s `blood check`) and **Rust** (**Forge native** `forge build --release` for ~40–60 ms incremental builds vs **LLVM** `forge build --release --llvm` for peak SIMD/LTO), guided by a built-in **branchless digital-logic decoder / MUX / SWAR** optimization playbook.
+- **Gate 1.5 Code Quality & Isolated Hardware Telemetry (Gate 2):** Penalizes compiler warnings (`-2 pts` each, capped at `-10`) and anti-DoS Peak RSS regressions (`>2.5×` baseline, `-25 pts`), while measuring `min`/`median`/`p95`/`stddev`/`jitter%` over cached shared `TempInputFile` descriptors, Peak RSS, page faults, `perf stat` (`IPC`, `cache_misses`, `branch_misses`), `blood profile`, `@budget`, and stripped binary size.
+- **Rolling 2-Gen Build GC & Target-Scoped SQLite Memory:** Automatically reclaims build directories and `.shared_target` binaries older than `--keep-gens 2` (never touching `baseline/`, active champions, or original user files), exposes `redforge clean` + `redforge_clean_workspace`, and scopes `verified_rules` / `dead_ends` per target in SQLite.
+- **Self-Hosted & Dogfooded (3×):** CrustyRedForge self-optimized [`corpus.rs`](crates/redforge-core/src/corpus.rs) (**-26.2% latency**) and twice self-optimized [`contract.rs`](crates/redforge-core/src/contract.rs): first **3.8×** (`v1.1.0`), then another **3.11× / -67.9%** (`v1.2.0`) using a safe `#![forbid(unsafe_code)]` 256-bit `[u64; 4]` decoder + 8-byte SWAR Mycroft gate that beat `unsafe` SSE2 16-byte SIMD (`30.86 ms` vs `32.61 ms`).
 
 ---
 
 ## How It Works
 
 <div align="center">
-  <img src="docs/assets/architecture.png" alt="CrustyRedForge v1.1.0 Evolutionary Pipeline Diagram" width="960" />
+  <img src="docs/assets/architecture.png" alt="CrustyRedForge v1.2.0 Evolutionary Pipeline Diagram" width="960" />
 </div>
 
-1. **Baseline & Oracle Lock:** Compile the input kernel (`.rs` or `.blood`), generate the deterministic 492-frame corpus, and lock the reference SHA-256 + baseline latency/RSS/binary telemetry.
-2. **Parallel Beam Fan-Out (`P1..Pn`):** Each generation proposes `N` distinct rewrites across Blood `v0.0.22`, Rust/Forge native, and Rust/LLVM, informed by deduplicated SQLite `verified_rules` and `dead_ends`.
-3. **Gate 1 (Parallel) + Self-Healing:** Validate with the zero-alloc lexer-aware security scanner (Rust + Blood ambient I/O & FFI), compile in an isolated `[workspace]` with a shared `CARGO_TARGET_DIR`, and verify bit-exact SHA-256 under a zero-polling `Condvar` watchdog. Failures feed compiler `stderr` or delta-shrunk `shrunk_hex` into up to `max_repairs` repair turns.
-4. **Gate 2 (Sequential Isolated) + Selection:** Benchmark bit-exact survivors sequentially over a shared `TempInputFile`, compute renormalized composite scores (with balanced cross-language binary-size clamping), promote top-`K` diverse parents into the beam, preserve `best_for_output_lang` across truncation, and export the champion cleanly (even on `Ctrl+C` / UI `STOP`).
+1. **Baseline & Cached Oracle Lock:** Compile the input kernel (`.rs` or `.blood`), generate the deterministic + adversarial corpus (`standard|security|stress`), pre-encode Gate 1/2 wires into cached shared `TempInputFile` descriptors, and lock the reference SHA-256 + baseline telemetry.
+2. **Adaptive Beam Fan-Out (`P1..Pn`):** Query target-scoped SQLite `verified_rules` (target-first) and isolated `dead_ends`, escalating exploration temperature on stagnation while encouraging branchless decoders, LUTs, SWAR gates, or SIMD.
+3. **Gate 1 (Parallel) + Self-Healing + Gate 1.5:** Validate with the 256-bit decoder + 8-byte SWAR lexer-aware security scanner (Rust + Blood ambient I/O & FFI), compile in an isolated `[workspace]` with shared `CARGO_TARGET_DIR`, count actionable warnings, and verify bit-exact SHA-256 under a zero-polling `Condvar` watchdog.
+4. **Gate 2 + Rolling 2-Gen GC + Selection:** Benchmark bit-exact survivors sequentially, compute renormalized + Gate 1.5 scores (with anti-DoS RSS guard), reclaim stale build artifacts older than `gen - keep_gens`, preserve `best_for_output_lang`, and export the champion cleanly (even on `Ctrl+C` / UI `STOP`).
 
 ---
 
-## Modes, Security Profiles & Output Language
+## Modes, Security Profiles, Corpus & GC Controls
 
 | Control | Flag / UI | Options | Behavior |
 | :--- | :--- | :--- | :--- |
-| **Optimization Mode** | `--persistent` | `false` *(default)* / `true` | Standard stops after `patience = 2` (`min_delta = 1.5`). **Persistent** raises `patience = 8`, lowers `min_delta = 0.25`, and runs up to `max(generations, 25)` rounds until convergence or cooperative `Ctrl+C` / UI `STOP` (exporting the best champion found so far). |
-| **Security Profile** | `--security-profile` | `strict` *(default)* / `relaxed` | **`strict`** enforces `#![forbid(unsafe_code)]`, `RUSTFLAGS="-F unsafe-code"`, lexer-aware Rust + Blood ambient I/O/FFI checks, and Linux `bwrap`/`prlimit` sandboxing. **`relaxed`** permits `unsafe` Rust / SIMD intrinsics end-to-end for extreme max-perf while still enforcing 100% bit-exact Gate 1 SHA-256. |
+| **Optimization Mode** | `--persistent` | `false` *(default)* / `true` | Standard stops after `patience = 2` (`min_delta = 1.5`). **Persistent** raises `patience = 8`, lowers `min_delta = 0.25`, escalates exploration temperature on stagnation, and runs up to `max(generations, 25)` rounds until convergence or cooperative `Ctrl+C` / UI `STOP`. |
+| **Security Profile** | `--security-profile` | `strict` *(default)* / `relaxed` | **`strict`** enforces `#![forbid(unsafe_code)]`, `RUSTFLAGS="-F unsafe-code"`, lexer-aware Rust + Blood ambient I/O/FFI checks, and Linux `bwrap`/`prlimit` sandboxing. **`relaxed`** permits `unsafe` Rust / SIMD intrinsics end-to-end for max-perf exploration while preserving 100% bit-exact Gate 1 SHA-256. |
 | **Target Output Language** | `--output-lang` | `auto` *(default)* / `rust` / `blood` | Allows intermediate `Rust ⇄ Blood` ping-pong exploration, tracks `best_for_output_lang` across every generation (immune to `beam.truncate`), and exports the final verified champion in **`rust`**, **`blood`**, or **`auto`**. |
+| **Adversarial Corpus** | `--corpus-profile` | `standard` *(default)* / `security` / `stress` | Adds targeted security probes (Unicode bidi/tags/C1, ANSI escapes, path/delimiter traps) and anti-DoS stress inputs (sparse IDs `10_000_000` / `u64::MAX`, 32 KiB streaming payloads). |
+| **Rolling Build GC** | `--keep-gens` / `clean` | `2` *(default)* / `0..N` | Automatically deletes candidate workspaces and `.shared_target` binaries older than `gen - keep_gens` without ever touching `baseline/`, active champions, or original user files. Run `redforge clean` anytime to reclaim disk space. |
 
 ---
 
@@ -95,17 +97,18 @@ All 4 builds verified **492 / 492 frames bit-exact** (`SHA-256: 88109a5f5fedf61f
 
 ### 2. Self-Optimization Dogfooding (Inside `redforge-core`)
 
-| Internal Hot Path | SHA-256 Verified | Toolchain | Baseline → Champion | Peak RSS | Score Delta |
+| Internal Hot Path | SHA-256 Verified | Toolchain & Profile | Baseline → Champion | Peak RSS | Score Delta |
 | :--- | :---: | :--- | :---: | :---: | :---: |
-| [`corpus.rs`](crates/redforge-core/src/corpus.rs) (stack decimal + zero-copy slicing) | `ad87e29c1dcc…` ✓ | `forge-native` | `32.02 ms → 23.65 ms` (**-26.2%**) | `1,140 KB` | **`+15.6`** |
-| [`contract.rs`](crates/redforge-core/src/contract.rs) (`[u16; 256]` dispatch + byte JSON) | `7b1d1f9e7e9f…` ✓ | `forge-native` | **`57.77 ms → 15.14 ms` (3.8× / -73.8%)** | **`1,076 KB` (-10.6%)** | **`+44.2`** |
+| [`corpus.rs`](crates/redforge-core/src/corpus.rs) (stack decimal + zero-copy slicing) | `ad87e29c1dcc…` ✓ | `forge-native` (`strict`) | `32.02 ms → 23.65 ms` (**-26.2%**) | `1,140 KB` | **`+15.6`** |
+| [`contract.rs`](crates/redforge-core/src/contract.rs) Pass 1 (`[u16; 256]` dispatch + byte JSON) | `7b1d1f9e7e9f…` ✓ | `forge-native` (`strict`) | `57.77 ms → 15.14 ms` (**3.8× / -73.8%**) | **`1,076 KB` (-10.6%)** | **`+44.2`** |
+| [`contract.rs`](crates/redforge-core/src/contract.rs) Pass 2 (`[u64; 4]` decoder + 8B SWAR vs SSE2) | `e93944fdc1a4…` ✓ | `forge-native` (`strict`) | **`96.09 ms → 30.86 ms` (3.11× / -67.9%)** *(beats `unsafe` SSE2 `32.61 ms`)* | `1,088 KB` | **`+33.6`** |
 
 ---
 
 ## Quickstart
 
 ```bash
-# 1. Run unit + E2E integration tests (21/21)
+# 1. Run unit + E2E integration tests (27/27)
 cargo test --workspace
 
 # 2. Check detected toolchains (Blood v0.0.22, Forge v0.2.3, Cargo, GNU time, perf)
@@ -117,10 +120,12 @@ cargo run --release -p redforge-cli -- evaluate \
   --candidate examples/kernels/blood_candidate/src/main.blood \
   --backend blood
 
-# 4. Run standard evolution (offline dry-run or live LLM via REDFORGE_API_KEY)
+# 4. Run evolution with adversarial corpus & rolling 2-gen GC (dry-run or live LLM)
 cargo run --release -p redforge-cli -- evolve \
   --target examples/kernels/rust_baseline/src/main.rs \
   --name kv_hash_kernel \
+  --corpus-profile security \
+  --keep-gens 2 \
   --generations 2 \
   --max-repairs 2 \
   --export-champion exported_champion.rs \
@@ -131,10 +136,14 @@ cargo run --release -p redforge-cli -- evolve \
   --target examples/kernels/blood_candidate/src/main.blood \
   --name my_kernel \
   --persistent \
+  --corpus-profile stress \
   --security-profile strict \
   --output-lang rust          # auto | rust | blood
 
-# 6. Launch native egui GPU interface
+# 6. Reclaim build artifacts safely (never touches original sources or SQLite DB)
+cargo run --release -p redforge-cli -- clean --workspace .redforge_tmp --keep-shared-cache
+
+# 7. Launch native egui GPU interface
 cargo run --release -p redforge-ui
 ```
 
@@ -142,18 +151,18 @@ cargo run --release -p redforge-ui
 
 ## MCP Server & AI Agents
 
-CrustyRedForge exposes a strict **JSON-RPC 2.0 MCP** server over `stdin`/`stdout` with cached `BaselineOracle` evaluation (keyed by `(baseline_path, sha256, bench_scale)`), lexer-aware pre-compile validation, and full schema discovery for `persistent`, `security_profile`, `output_lang`, `bench_scale`, and `max_repairs`:
+CrustyRedForge exposes a strict **JSON-RPC 2.0 MCP** server over `stdin`/`stdout` with cached `BaselineOracle` evaluation (keyed by `(baseline_path, sha256, bench_scale)`), lexer-aware pre-compile validation, and full schema discovery for `persistent`, `security_profile`, `output_lang`, `corpus_profile`, `gc_keep_window`, `bench_scale`, and `max_repairs`:
 
 ```bash
 cargo run --release -p redforge-cli -- mcp --db redforge_memory.db
 ```
 
-- **MCP Tools:** `redforge_doctor`, `redforge_evaluate_candidate`, `redforge_run_evolve`, `redforge_record_rule`, `redforge_query_memory`.
-- **Agent Contract:** Read [`AGENTS.md`](AGENTS.md) for the mandatory `Rust ⇄ Blood v0.0.22` contract (`package.blood`, `[u8]` slices, zero `as` casts, `@overflow(wrap)`, `@budget` placement, and framed ABI [`contracts/abi_spec.md`](contracts/abi_spec.md)).
+- **MCP Tools:** `redforge_doctor`, `redforge_evaluate_candidate`, `redforge_run_evolve`, `redforge_record_rule`, `redforge_query_memory`, `redforge_clean_workspace`.
+- **Agent Contract:** Read [`AGENTS.md`](AGENTS.md) for the mandatory `Rust ⇄ Blood v0.0.22` contract (`package.blood`, `[u8]` slices, zero `as` casts, `@overflow(wrap)`, `@budget` placement, branchless digital-logic decoder/MUX/SWAR patterns, and framed ABI [`contracts/abi_spec.md`](contracts/abi_spec.md)).
 
 ### Cloud & Devcontainers
 
-- **GitHub Actions CI:** [`.github/workflows/evolve.yml`](.github/workflows/evolve.yml) installs Blood `v0.0.22` + Forge `v0.2.3`, runs tests, verifies Blood bit-exact, evolves, and uploads `redforge_report.json`, `redforge_memory.db`, and `exported_champion.rs`.
+- **GitHub Actions CI:** [`.github/workflows/evolve.yml`](.github/workflows/evolve.yml) installs Blood `v0.0.22` + Forge `v0.2.3`, runs tests, verifies Blood bit-exact, evolves with `--corpus-profile security --keep-gens 2`, runs `redforge clean`, and uploads `redforge_report.json`, `redforge_memory.db`, and `exported_champion.rs`.
 - **GitHub Codespaces:** [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) provisions Ubuntu 24.04 + Rust + Blood `v0.0.22` + Forge automatically.
 - **Kaggle Linux Runner:** [`cloud/kaggle_runner.ipynb`](cloud/kaggle_runner.ipynb) ready to clone and evolve `cyuxSz/CrustyRedForge`.
 

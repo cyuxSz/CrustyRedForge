@@ -31,6 +31,30 @@ impl SplitMix64 {
     }
 }
 
+/// Selects optional adversarial corpus probes added alongside deterministic boundary, property, and fuzz frames.
+/// - `Standard`: default boundary + property + fuzz corpus.
+/// - `Security`: adds Unicode bidi/invisible/tag/C1 controls, ANSI escape attacks, and path/delimiter edge cases.
+/// - `Stress`: adds all `Security` probes plus sparse huge-ID (`10_000_000`, `u64::MAX`) and large 32 KB streaming frames
+///   designed to catch `O(max_id)` memory-bomb DoS and `O(N^2)` regressions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CorpusProfile {
+    #[default]
+    Standard,
+    Security,
+    Stress,
+}
+
+impl CorpusProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Security => "security",
+            Self::Stress => "stress",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CorpusConfig {
     pub seed: u64,
@@ -38,6 +62,8 @@ pub struct CorpusConfig {
     pub fuzz_cases: usize,
     pub max_payload_bytes: usize,
     pub custom_corpus_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub profile: CorpusProfile,
 }
 
 impl Default for CorpusConfig {
@@ -48,6 +74,7 @@ impl Default for CorpusConfig {
             fuzz_cases: 320,
             max_payload_bytes: 4096,
             custom_corpus_dir: None,
+            profile: CorpusProfile::Standard,
         }
     }
 }
@@ -59,11 +86,12 @@ pub struct Corpus {
 }
 
 impl Corpus {
-    /// Generates boundary edge cases + structured property inputs + adversarial fuzz inputs
-    /// + optional domain-specific seed files from `custom_corpus_dir`.
+    /// Generates boundary edge cases, structured property inputs, adversarial fuzz inputs,
+    /// optional domain-specific seed files from `custom_corpus_dir`, and optional `CorpusProfile`
+    /// security/stress probes.
     pub fn generate(cfg: &CorpusConfig) -> Self {
         let mut rng = SplitMix64::new(cfg.seed);
-        let mut frames = Vec::with_capacity(24 + cfg.property_cases + cfg.fuzz_cases);
+        let mut frames = Vec::with_capacity(32 + cfg.property_cases + cfg.fuzz_cases);
 
         if let Some(dir) = &cfg.custom_corpus_dir
             && let Ok(entries) = load_custom_frames(dir)
@@ -84,6 +112,41 @@ impl Corpus {
         frames.push(b"key=val;dup=1;dup=2;empty=;trailing=;\n".to_vec());
         frames.push(b"overflow=18446744073709551615;overflow2=99999999999999999999999;\n".to_vec());
         frames.push(b"=no_key;valid=42;bad_digits=42a;zero=0;\n".to_vec());
+
+        // 1b. Optional adversarial security & stress probes (Unicode/bidi/ANSI, paths, sparse huge IDs)
+        if matches!(cfg.profile, CorpusProfile::Security | CorpusProfile::Stress) {
+            // Unicode bidi overrides, zero-width, BOM, C1 CSI, Unicode Tags & Variation Selectors
+            frames.push(
+                "safe_\u{202E}rlo\u{200B}zwsp\u{FEFF}bom\u{00AD}shy\u{061C}alm\u{180E}mvs\u{009B}c1\u{FFF9}ia\u{FE0F}vs\u{E0001}tag\u{E0100}vs2_á_ñ_日本語_🦀\r\n"
+                    .as_bytes()
+                    .to_vec(),
+            );
+            // ANSI CSI / OSC / DCS / PM / APC + incomplete escape sequences
+            frames.push(
+                b"a\x1b[31;1mred\x1b[0m b\x1b]0;title\x07c\x1b]8;;https://ex\x1b\\d\x1bPdcs\x1b\\e\x1b^pm\x07f\x1b(Bg\x1b[12\x1b"
+                    .to_vec(),
+            );
+            // Path traversal, native Unix colons/backslashes, NUL bytes, Markdown/entity triggers
+            frames.push(
+                b"../etc/passwd;slot\\1.dat;slot:1.sav;dir/\0file;   #hdr;1. item;a_b;_c_;&amp;|\r\n\r\n"
+                    .to_vec(),
+            );
+            // Sparse extreme numeric IDs (catches O(max_id) allocation DoS)
+            frames.push(
+                b"id=0;id=1;id=10000000;id=4294967295;id=18446744073709551615;neg=-1;\n".to_vec(),
+            );
+        }
+
+        if cfg.profile == CorpusProfile::Stress {
+            // 32 KiB structured streaming frame (exposes O(N^2) / repeated-alloc bottlenecks)
+            let mut large = Vec::with_capacity(32 * 1024);
+            let pattern =
+                b"sparse_id=10000000;k1=42;u=\xc3\xa1_\xc3\xa9;\x1b[32mok\x1b[0m;slot:1=99;\n";
+            while large.len() + pattern.len() <= 32 * 1024 {
+                large.extend_from_slice(pattern);
+            }
+            frames.push(large);
+        }
 
         // 2. Structured property-based cases
         for i in 0..cfg.property_cases {
@@ -269,5 +332,33 @@ mod tests {
         let payload = b"aaaaaaa=BAD_TOKEN;bbbbbbbb".to_vec();
         let shrunk = shrink_failing_input(payload, |slice| slice.contains(&b'='));
         assert_eq!(shrunk, b"=");
+    }
+
+    #[test]
+    fn corpus_profiles_add_adversarial_security_and_stress_probes() {
+        let std_c = Corpus::generate(&CorpusConfig {
+            property_cases: 4,
+            fuzz_cases: 4,
+            profile: CorpusProfile::Standard,
+            ..Default::default()
+        });
+        let sec_c = Corpus::generate(&CorpusConfig {
+            property_cases: 4,
+            fuzz_cases: 4,
+            profile: CorpusProfile::Security,
+            ..Default::default()
+        });
+        let stress_c = Corpus::generate(&CorpusConfig {
+            property_cases: 4,
+            fuzz_cases: 4,
+            profile: CorpusProfile::Stress,
+            ..Default::default()
+        });
+        assert_eq!(sec_c.frames.len(), std_c.frames.len() + 4);
+        assert_eq!(stress_c.frames.len(), sec_c.frames.len() + 1);
+        assert!(
+            stress_c.frames.iter().any(|f| f.len() >= 30_000),
+            "Stress profile must include >=30KB streaming frame"
+        );
     }
 }

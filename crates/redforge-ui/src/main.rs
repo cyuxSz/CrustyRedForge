@@ -147,6 +147,7 @@ impl RedforgeApp {
             persistent: self.persistent,
             security_profile: self.security_profile,
             output_language: self.output_language,
+            gc_keep_window: 2,
             timeout_ms: 15_000,
             corpus: CorpusConfig::default(),
             weights: ScoreWeights::default(),

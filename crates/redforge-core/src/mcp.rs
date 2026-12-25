@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
 use crate::ai_client::AiConfig;
-use crate::compiler::{ToolchainStatus, compile_candidate_with_safety};
+use crate::compiler::{ToolchainStatus, clean_workspace, compile_candidate_with_safety};
 use crate::contract::{Backend, CandidateProposal, Language, validate_candidate};
-use crate::corpus::{Corpus, CorpusConfig};
+use crate::corpus::{Corpus, CorpusConfig, CorpusProfile};
 use crate::loop_engine::{LoopConfig, run_evolution_loop};
 use crate::memory::EvolutionaryMemory;
 use crate::oracle::{BaselineOracle, ScoreWeights, sha256_hex};
@@ -122,7 +122,7 @@ pub fn handle_jsonrpc_line(
                     },
                     {
                         "name": "redforge_run_evolve",
-                        "description": "Run a multi-generation evolutionary cycle on a target kernel and persist all findings to SQLite.",
+                        "description": "Run a multi-generation evolutionary cycle on a target kernel with rolling build GC and persist all findings to SQLite.",
                         "inputSchema": {
                             "type": "object",
                             "required": ["target_path"],
@@ -134,10 +134,23 @@ pub fn handle_jsonrpc_line(
                                 "persistent": { "type": "boolean", "default": false },
                                 "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
                                 "output_lang": { "type": "string", "enum": ["auto", "rust", "blood"], "default": "auto" },
+                                "corpus_profile": { "type": "string", "enum": ["standard", "security", "stress"], "default": "standard" },
+                                "gc_keep_window": { "type": "integer", "minimum": 1, "default": 2 },
                                 "bench_scale": { "type": "integer", "minimum": 1, "default": 1 },
                                 "max_repairs": { "type": "integer", "minimum": 0, "default": 2 },
                                 "candidates_file": { "type": "string" },
                                 "db_path": { "type": "string" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "redforge_clean_workspace",
+                        "description": "Safely reclaim disk space from temporary candidate builds and .shared_target without touching original source files or SQLite memory.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "workdir": { "type": "string", "default": ".redforge_mcp_tmp" },
+                                "keep_shared_cache": { "type": "boolean", "default": true }
                             }
                         }
                     },
@@ -295,6 +308,19 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 .max(1) as usize;
             let max_repair_attempts =
                 args.get("max_repairs").and_then(Value::as_u64).unwrap_or(2) as u32;
+            let gc_keep_window = args
+                .get("gc_keep_window")
+                .and_then(Value::as_u64)
+                .unwrap_or(2) as u32;
+            let corpus_profile = match args
+                .get("corpus_profile")
+                .and_then(Value::as_str)
+                .unwrap_or("standard")
+            {
+                "security" => CorpusProfile::Security,
+                "stress" => CorpusProfile::Stress,
+                _ => CorpusProfile::Standard,
+            };
 
             let cfg = LoopConfig {
                 target_name,
@@ -334,8 +360,12 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                     "blood" => crate::loop_engine::OutputLanguage::Blood,
                     _ => crate::loop_engine::OutputLanguage::Auto,
                 },
+                gc_keep_window,
                 timeout_ms: 15_000,
-                corpus: CorpusConfig::default(),
+                corpus: CorpusConfig {
+                    profile: corpus_profile,
+                    ..Default::default()
+                },
                 weights: ScoreWeights::default(),
             };
             let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
@@ -343,6 +373,19 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 Ok(outcome) => serde_json::to_value(outcome).unwrap_or(json!({})),
                 Err(e) => json!({ "error": e }),
             }
+        }
+        "redforge_clean_workspace" => {
+            let workdir = args
+                .get("workdir")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(".redforge_mcp_tmp"));
+            let keep_shared_cache = args
+                .get("keep_shared_cache")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let rep = clean_workspace(&workdir, keep_shared_cache);
+            serde_json::to_value(rep).unwrap_or(json!({}))
         }
         "redforge_evaluate_candidate" => {
             let Some(base_path) = args.get("baseline_path").and_then(Value::as_str) else {

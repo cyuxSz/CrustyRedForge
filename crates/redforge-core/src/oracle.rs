@@ -52,7 +52,13 @@ pub struct Telemetry {
     pub median_ms: f64,
     pub p95_ms: f64,
     pub stddev_ms: f64,
+    #[serde(default)]
+    pub jitter_pct: f64,
     pub binary_bytes: u64,
+    #[serde(default)]
+    pub warning_count: u32,
+    #[serde(default)]
+    pub rss_regression_warning: Option<String>,
     pub hw: HardwareProfile,
 }
 
@@ -72,6 +78,11 @@ pub struct BaselineOracle {
     pub timeout_ms: u64,
     /// Optional Gate 2 repetition multiplier (>1 scales stream work above `execve` startup noise).
     pub bench_scale: usize,
+    gate1_wire: Vec<u8>,
+    bench_wire: Vec<u8>,
+    expected_bench_sha256: String,
+    shared_gate1_in: Option<TempInputFile>,
+    shared_bench_in: Option<TempInputFile>,
 }
 
 pub struct RunCapture {
@@ -400,8 +411,35 @@ pub fn benchmark_binary(
     timeout_ms: u64,
     budget_warnings: Vec<String>,
 ) -> Result<(Vec<u8>, Telemetry), String> {
-    let shared_in = TempInputFile::create(wire_input);
-    let run_once = || match &shared_in {
+    let owned_in = TempInputFile::create(wire_input);
+    benchmark_binary_with_file(
+        binary,
+        work_dir,
+        language,
+        wire_input,
+        owned_in.as_ref(),
+        binary_bytes,
+        warmup,
+        iterations,
+        timeout_ms,
+        budget_warnings,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn benchmark_binary_with_file(
+    binary: &Path,
+    work_dir: Option<&Path>,
+    language: Language,
+    wire_input: &[u8],
+    shared_in: Option<&TempInputFile>,
+    binary_bytes: u64,
+    warmup: usize,
+    iterations: usize,
+    timeout_ms: u64,
+    budget_warnings: Vec<String>,
+) -> Result<(Vec<u8>, Telemetry), String> {
+    let run_once = || match shared_in {
         Some(tf) => run_binary_once_from_file(binary, tf, timeout_ms),
         None => run_binary_once(binary, wire_input, timeout_ms),
     };
@@ -434,8 +472,13 @@ pub fn benchmark_binary(
     let mean = samples.iter().sum::<f64>() / (samples.len() as f64);
     let variance = samples.iter().map(|s| (s - mean).powi(2)).sum::<f64>() / (samples.len() as f64);
     let stddev_ms = variance.sqrt();
+    let jitter_pct = if median_ms > 0.0 {
+        ((stddev_ms / median_ms) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
 
-    let hw = match &shared_in {
+    let hw = match shared_in {
         Some(tf) => collect_hardware_profile_with_file(
             binary,
             work_dir,
@@ -463,7 +506,10 @@ pub fn benchmark_binary(
             median_ms,
             p95_ms,
             stddev_ms,
+            jitter_pct,
             binary_bytes,
+            warning_count: 0,
+            rss_regression_warning: None,
             hw,
         },
     ))
@@ -496,7 +542,8 @@ impl BaselineOracle {
 
     /// Establishes the baseline oracle with an optional Gate 2 scaling factor (`bench_scale >= 1`)
     /// so Gate 1 runs on the exact corpus while Gate 2 benchmarks a repeated stream to overcome
-    /// `execve` startup noise.
+    /// `execve` startup noise. Pre-encodes wires and caches shared `TempInputFile`s once for the
+    /// entire multi-generation session.
     #[allow(clippy::too_many_arguments)]
     pub fn establish_with_scale(
         binary_path: &Path,
@@ -511,18 +558,36 @@ impl BaselineOracle {
     ) -> Result<Self, String> {
         let scale = bench_scale.max(1);
         let gate1_wire = corpus.encode_wire();
+        let shared_gate1_in = TempInputFile::create(&gate1_wire);
+
         let expected_raw = if scale == 1 {
             None
         } else {
-            Some(run_binary_once(binary_path, &gate1_wire, timeout_ms)?.stdout)
+            let cap = match &shared_gate1_in {
+                Some(tf) => run_binary_once_from_file(binary_path, tf, timeout_ms)?,
+                None => run_binary_once(binary_path, &gate1_wire, timeout_ms)?,
+            };
+            Some(cap.stdout)
         };
 
         let bench_wire = scale_wire_stream(&gate1_wire, scale);
-        let (bench_raw, baseline_telemetry) = benchmark_binary(
+        let shared_bench_in = if scale == 1 {
+            None
+        } else {
+            TempInputFile::create(&bench_wire)
+        };
+        let bench_tf = if scale == 1 {
+            shared_gate1_in.as_ref()
+        } else {
+            shared_bench_in.as_ref()
+        };
+
+        let (bench_raw, baseline_telemetry) = benchmark_binary_with_file(
             binary_path,
             work_dir,
             language,
             &bench_wire,
+            bench_tf,
             binary_bytes,
             warmup,
             iterations,
@@ -530,6 +595,7 @@ impl BaselineOracle {
             Vec::new(),
         )?;
 
+        let expected_bench_sha256 = sha256_hex(&bench_raw);
         let expected_raw = expected_raw.unwrap_or(bench_raw);
         let expected_frames = decode_frames(&expected_raw)?;
         if expected_frames.len() != corpus.frames.len() {
@@ -549,13 +615,21 @@ impl BaselineOracle {
             baseline_telemetry,
             timeout_ms,
             bench_scale: scale,
+            gate1_wire,
+            bench_wire,
+            expected_bench_sha256,
+            shared_gate1_in,
+            shared_bench_in,
         })
     }
 
-    /// Gate 1 only (can run concurrently across candidates).
+    /// Gate 1 only (can run concurrently across candidates, reusing cached wire & temp file).
     pub fn verify_gate1(&self, candidate_bin: &Path, corpus: &Corpus) -> Gate1Result {
-        let wire = corpus.encode_wire();
-        let cap = match run_binary_once(candidate_bin, &wire, self.timeout_ms) {
+        let cap = match &self.shared_gate1_in {
+            Some(tf) => run_binary_once_from_file(candidate_bin, tf, self.timeout_ms),
+            None => run_binary_once(candidate_bin, &self.gate1_wire, self.timeout_ms),
+        };
+        let cap = match cap {
             Ok(c) => c,
             Err(err) => {
                 return Gate1Result {
@@ -608,6 +682,37 @@ impl BaselineOracle {
         gate1: Gate1Result,
         budget_warnings: Vec<String>,
     ) -> EvalReport {
+        self.benchmark_gate2_with_quality(
+            candidate_bin,
+            work_dir,
+            language,
+            binary_bytes,
+            corpus,
+            warmup,
+            iterations,
+            weights,
+            gate1,
+            budget_warnings,
+            0,
+        )
+    }
+
+    /// Gate 2 with Gate 1.5 quality & anti-DoS scoring (compiler warning penalty + >2.5x Peak RSS guard).
+    #[allow(clippy::too_many_arguments)]
+    pub fn benchmark_gate2_with_quality(
+        &self,
+        candidate_bin: &Path,
+        work_dir: Option<&Path>,
+        language: Language,
+        binary_bytes: u64,
+        corpus: &Corpus,
+        warmup: usize,
+        iterations: usize,
+        weights: &ScoreWeights,
+        gate1: Gate1Result,
+        budget_warnings: Vec<String>,
+        warning_count: u32,
+    ) -> EvalReport {
         if !gate1.passed {
             return EvalReport {
                 gate1,
@@ -616,21 +721,26 @@ impl BaselineOracle {
             };
         }
 
-        let wire = scale_wire_stream(&corpus.encode_wire(), self.bench_scale);
-        let expected_bench_raw = scale_wire_stream(&self.expected_raw, self.bench_scale);
-        match benchmark_binary(
+        let bench_tf = if self.bench_scale == 1 {
+            self.shared_gate1_in.as_ref()
+        } else {
+            self.shared_bench_in.as_ref()
+        };
+
+        match benchmark_binary_with_file(
             candidate_bin,
             work_dir,
             language,
-            &wire,
+            &self.bench_wire,
+            bench_tf,
             binary_bytes,
             warmup,
             iterations,
             self.timeout_ms,
             budget_warnings,
         ) {
-            Ok((bench_out, telemetry)) => {
-                if bench_out != expected_bench_raw {
+            Ok((bench_out, mut telemetry)) => {
+                if sha256_hex(&bench_out) != self.expected_bench_sha256 {
                     return EvalReport {
                         gate1: Gate1Result {
                             passed: false,
@@ -645,8 +755,21 @@ impl BaselineOracle {
                         score_delta: -100.0,
                     };
                 }
-                let score_delta =
-                    compute_score_delta(&self.baseline_telemetry, &telemetry, weights);
+                telemetry.warning_count = warning_count;
+                let base_rss = self.baseline_telemetry.hw.peak_rss_kb;
+                let cand_rss = telemetry.hw.peak_rss_kb;
+                if base_rss > 0 && cand_rss > base_rss.saturating_mul(5) / 2 {
+                    let ratio = (cand_rss as f64) / (base_rss as f64);
+                    telemetry.rss_regression_warning = Some(format!(
+                        "Peak RSS spiked {ratio:.2}x above baseline ({cand_rss}KB vs {base_rss}KB — potential O(max_id)/DoS allocation)"
+                    ));
+                }
+                let score_delta = compute_score_delta_with_quality(
+                    &self.baseline_telemetry,
+                    &telemetry,
+                    weights,
+                    warning_count,
+                );
                 EvalReport {
                     gate1,
                     telemetry: Some(telemetry),
@@ -775,6 +898,18 @@ impl BaselineOracle {
 /// Positive score means improvement over baseline (e.g., +50.0, +10.0).
 /// Automatically renormalizes weights when optional telemetry (e.g., `peak_rss_kb == 0`) is unavailable.
 pub fn compute_score_delta(base: &Telemetry, cand: &Telemetry, w: &ScoreWeights) -> f64 {
+    compute_score_delta_with_quality(base, cand, w, cand.warning_count)
+}
+
+/// Composite score with Gate 1.5 quality & anti-DoS adjustments:
+/// - Compiler warnings deduct `2.0` pts each (capped at `-10.0` pts).
+/// - Severe Peak RSS blowups (`> 2.5x` baseline) deduct `-25.0` pts to discourage `O(max_id)` memory bombs.
+pub fn compute_score_delta_with_quality(
+    base: &Telemetry,
+    cand: &Telemetry,
+    w: &ScoreWeights,
+    warning_count: u32,
+) -> f64 {
     let pct_improve = |b: f64, c: f64| -> f64 {
         if b <= 0.0 {
             0.0
@@ -833,7 +968,13 @@ pub fn compute_score_delta(base: &Telemetry, cand: &Telemetry, w: &ScoreWeights)
         return 0.0;
     }
 
-    let raw = weighted_sum * (total_weight / available_weight);
+    let mut raw = weighted_sum * (total_weight / available_weight);
+    // Gate 1.5 quality penalty for compiler warnings
+    raw -= (warning_count.min(5) as f64) * 2.0;
+    // Anti-DoS Peak RSS blowup guard (> 2.5x baseline)
+    if base.hw.peak_rss_kb > 0 && cand.hw.peak_rss_kb > base.hw.peak_rss_kb.saturating_mul(5) / 2 {
+        raw -= 25.0;
+    }
     (raw * 10.0).round() / 10.0
 }
 
@@ -848,7 +989,10 @@ mod tests {
             median_ms: 10.0,
             p95_ms: 11.0,
             stddev_ms: 0.5,
+            jitter_pct: 5.0,
             binary_bytes: 400_000,
+            warning_count: 0,
+            rss_regression_warning: None,
             hw: HardwareProfile {
                 peak_rss_kb: 4000,
                 instructions: Some(1_000_000),
@@ -860,7 +1004,10 @@ mod tests {
             median_ms: 5.0,
             p95_ms: 5.5,
             stddev_ms: 0.2,
+            jitter_pct: 4.0,
             binary_bytes: 200_000,
+            warning_count: 0,
+            rss_regression_warning: None,
             hw: HardwareProfile {
                 peak_rss_kb: 2000,
                 instructions: Some(500_000),
@@ -878,7 +1025,10 @@ mod tests {
             median_ms: 10.0,
             p95_ms: 11.0,
             stddev_ms: 0.5,
+            jitter_pct: 5.0,
             binary_bytes: 400_000,
+            warning_count: 0,
+            rss_regression_warning: None,
             hw: HardwareProfile {
                 peak_rss_kb: 0,
                 instructions: None,
@@ -890,7 +1040,10 @@ mod tests {
             median_ms: 5.0,
             p95_ms: 5.5,
             stddev_ms: 0.2,
+            jitter_pct: 4.0,
             binary_bytes: 200_000,
+            warning_count: 0,
+            rss_regression_warning: None,
             hw: HardwareProfile {
                 peak_rss_kb: 0,
                 instructions: None,
@@ -899,5 +1052,41 @@ mod tests {
         };
         let score = compute_score_delta(&base, &cand, &ScoreWeights::default());
         assert!((score - 50.0).abs() < 0.01, "expected 50.0, got {score}");
+    }
+
+    #[test]
+    fn score_delta_penalizes_compiler_warnings_and_rss_dos_spike() {
+        let base = Telemetry {
+            min_ms: 9.0,
+            median_ms: 10.0,
+            p95_ms: 11.0,
+            stddev_ms: 0.5,
+            jitter_pct: 5.0,
+            binary_bytes: 400_000,
+            warning_count: 0,
+            rss_regression_warning: None,
+            hw: HardwareProfile {
+                peak_rss_kb: 1000,
+                instructions: None,
+                ..Default::default()
+            },
+        };
+        let warned = Telemetry {
+            warning_count: 3,
+            ..base.clone()
+        };
+        let s_warn = compute_score_delta(&base, &warned, &ScoreWeights::default());
+        assert!(
+            (s_warn - (-6.0)).abs() < 0.01,
+            "3 warnings must deduct 6.0 pts, got {s_warn}"
+        );
+
+        let mut rss_bomb = base.clone();
+        rss_bomb.hw.peak_rss_kb = 4000; // 4x baseline -> triggers >2.5x anti-DoS penalty
+        let s_bomb = compute_score_delta(&base, &rss_bomb, &ScoreWeights::default());
+        assert!(
+            s_bomb < -50.0,
+            "4x RSS blowup must trigger strong anti-DoS penalty, got {s_bomb}"
+        );
     }
 }

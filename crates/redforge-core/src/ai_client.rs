@@ -84,6 +84,23 @@ impl AiConfig {
     }
 }
 
+/// Computes adaptive exploration temperature: stays focused (`0.25`) while improving,
+/// then escalates during stagnation to break local optima in `--persistent` runs.
+pub fn adaptive_temperature(stagnant_gens: u32, persistent: bool) -> f64 {
+    match stagnant_gens {
+        0 => 0.25,
+        1 => 0.42,
+        2 => 0.58,
+        _ => {
+            if persistent {
+                0.72
+            } else {
+                0.62
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn generate_candidates(
     cfg: &AiConfig,
@@ -96,6 +113,8 @@ pub fn generate_candidates(
     dead_ends: &[DeadEnd],
     blood_available: bool,
     allow_unsafe_rust: bool,
+    stagnant_gens: u32,
+    persistent: bool,
 ) -> Result<CandidateBatch, String> {
     if let Some(path) = &cfg.candidates_file {
         let raw = fs::read_to_string(path)
@@ -145,14 +164,37 @@ pub fn generate_candidates(
         })
         .unwrap_or_default();
 
+    let temperature = adaptive_temperature(stagnant_gens, persistent);
+    let stagnation_note = if stagnant_gens > 0 {
+        format!(
+            "\nSTAGNATION BREAKER (stagnant_gens={stagnant_gens}, temp={temperature:.2}): Do NOT repeat minor tweaks. Try a qualitatively different layout or branchless digital-logic architecture:\n\
+- 256-bit register decoder (`[u64; 4]` = 32 B, `(MASK[b>>6] >> (b&63)) & 1`) or compact `[u8; 256]` class decoder instead of match chains.\n\
+- Branchless MUX select (`0u64.wrapping_sub(cond as u64)` mask + AND/OR/XOR) for unpredictable transitions.\n\
+- SWAR 8-byte bit-parallel logic gates (`u64::from_ne_bytes`) + hardware priority encoder (`trailing_zeros() >> 3`) to fast-skip clean spans.\n\
+- {}",
+            if allow_unsafe_rust {
+                "RELAXED profile active: you may also test bounded `get_unchecked` or `std::arch::x86_64` SSE2/AVX2 16-way parallel decoders (`_mm_cmpeq_epi8` + `_mm_movemask_epi8` + `trailing_zeros`) while preserving 100% bit-exact Gate 1 SHA-256."
+            } else {
+                "STRICT profile active: keep `#![forbid(unsafe_code)]`; achieve max throughput via safe SWAR 8-byte chunks, 256-bit decoders, reusable scratch buffers, and bulk slice copies."
+            }
+        )
+    } else {
+        String::new()
+    };
+
     let system_prompt = include_str!("../../../AGENTS.md");
     let user_prompt = format!(
         "Generation: {generation}\n\
 Current champion language: {lang}\n\
 Hardware & Telemetry Digest:\n{telemetry_summary}\n\n\
-Verified rules from SQLite memory:\n{rules_text}\n\n\
-Known dead ends (DO NOT REPEAT):\n{dead_text}\n\n\
-Blood v0.0.22 compiler available on host: {blood_available}\n\n\
+Verified rules from SQLite memory (target-prioritized):\n{rules_text}\n\n\
+Known dead ends for this target (DO NOT REPEAT):\n{dead_text}\n\n\
+Blood v0.0.22 compiler available on host: {blood_available}\n\
+Engineering & Security Quality Gate (Gate 1.5):\n\
+- Zero compiler warnings (every warning deducts -2 pts); keep Peak RSS well below 2.5x baseline (anti-DoS guard).\n\
+- NEVER allocate memory proportional to untrusted IDs/values (`O(max_id)` DoS); keep allocations `O(N)`.\n\
+- NEVER silently omit valid inputs/filenames or swallow errors; preserve full Unicode, bounds, and overflow semantics.\n\
+- Consider branchless digital-logic primitives (256-bit `[u64; 4]` bitmask decoders, MUX mask-select, SWAR 8-byte byte-gates + `trailing_zeros()` priority encoders) to cut branch misses.{stagnation_note}\n\n\
 Produce 2 to 4 distinct candidate rewrites (`P1`, `P2`, `P3`, optionally `P4`) in STRICT JSON matching contracts/target_contract.schema.json.\n\
 Follow the iterative `Rust ⇄ Blood` ping-pong methodology:\n\
 - Odd generations (Gen 1, 3, ...) when Blood is available: include at least one clean zero-alloc Blood `v0.0.22` architectural exploration (`P1`, flat `[u8]`/`[i32; N]` stack arrays, `@overflow(wrap)`, no lifetimes) alongside fast Rust `forge` native rewrites (`P2`, `P3`) to test bold algorithmic leaps.\n\
@@ -161,7 +203,7 @@ Current champion source code (Beam #1):\n```\n{current_best_code}\n```{secondary
         lang = current_best_lang.as_str()
     );
 
-    let raw_content = dispatch_llm(cfg, system_prompt, &user_prompt)?;
+    let raw_content = dispatch_llm(cfg, system_prompt, &user_prompt, temperature)?;
     parse_and_validate_batch(&raw_content, allow_unsafe_rust).map_err(|e| e.to_string())
 }
 
@@ -193,7 +235,7 @@ Exact error / diagnostic:\n```\n{diagnostic}\n```\n\
 {shrunk_section}\n\
 Return a SINGLE repaired candidate as STRICT JSON object (NOT a batch array) with keys:\n\
 `id`, `language`, `backend`, `strategy`, `hypothesis`, `invariants`, `source_code`.\n\
-Keep the same `id`, `language`, and `backend`. Fix the exact bug without dropping any invariant.\n\n\
+Keep the same `id`, `language`, and `backend`. Fix the exact bug without dropping any invariant or introducing compiler warnings.\n\n\
 Failing candidate source code:\n```\n{bad_code}\n```\n\n\
 Reference baseline source code (for exact semantics):\n```\n{baseline_code}\n```",
         id = failing.id,
@@ -203,7 +245,7 @@ Reference baseline source code (for exact semantics):\n```\n{baseline_code}\n```
         bad_code = failing.source_code
     );
 
-    let raw_content = dispatch_llm(cfg, system_prompt, &user_prompt)?;
+    let raw_content = dispatch_llm(cfg, system_prompt, &user_prompt, 0.20)?;
     parse_and_validate_single(&raw_content, allow_unsafe_rust).map_err(|e| e.to_string())
 }
 
@@ -257,14 +299,19 @@ where
     Err(format!("{provider_label} request exhausted retries"))
 }
 
-fn dispatch_llm(cfg: &AiConfig, system_prompt: &str, user_prompt: &str) -> Result<String, String> {
+fn dispatch_llm(
+    cfg: &AiConfig,
+    system_prompt: &str,
+    user_prompt: &str,
+    temperature: f64,
+) -> Result<String, String> {
     let key = cfg.api_key.as_deref().unwrap_or("");
     match cfg.provider {
         AiProvider::OpenAiCompatible => {
-            call_openai_compatible(cfg, key, system_prompt, user_prompt)
+            call_openai_compatible(cfg, key, system_prompt, user_prompt, temperature)
         }
-        AiProvider::Gemini => call_gemini(cfg, key, system_prompt, user_prompt),
-        AiProvider::Anthropic => call_anthropic(cfg, key, system_prompt, user_prompt),
+        AiProvider::Gemini => call_gemini(cfg, key, system_prompt, user_prompt, temperature),
+        AiProvider::Anthropic => call_anthropic(cfg, key, system_prompt, user_prompt, temperature),
     }
 }
 
@@ -273,6 +320,7 @@ fn call_openai_compatible(
     key: &str,
     system_prompt: &str,
     user_prompt: &str,
+    temperature: f64,
 ) -> Result<String, String> {
     let url = cfg
         .api_url
@@ -281,7 +329,7 @@ fn call_openai_compatible(
 
     let body = json!({
         "model": cfg.model,
-        "temperature": 0.25,
+        "temperature": temperature,
         "response_format": { "type": "json_object" },
         "messages": [
             { "role": "system", "content": system_prompt },
@@ -317,6 +365,7 @@ fn call_gemini(
     key: &str,
     system_prompt: &str,
     user_prompt: &str,
+    temperature: f64,
 ) -> Result<String, String> {
     // Pass Gemini API key exclusively via `x-goog-api-key` header (never in URL query string).
     let url = cfg.api_url.clone().unwrap_or_else(|| {
@@ -330,7 +379,7 @@ fn call_gemini(
         "system_instruction": { "parts": [{ "text": system_prompt }] },
         "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }],
         "generationConfig": {
-            "temperature": 0.25,
+            "temperature": temperature,
             "responseMimeType": "application/json"
         }
     });
@@ -363,6 +412,7 @@ fn call_anthropic(
     key: &str,
     system_prompt: &str,
     user_prompt: &str,
+    temperature: f64,
 ) -> Result<String, String> {
     let url = cfg
         .api_url
@@ -372,7 +422,7 @@ fn call_anthropic(
     let body = json!({
         "model": cfg.model,
         "max_tokens": 8192,
-        "temperature": 0.25,
+        "temperature": temperature,
         "system": system_prompt,
         "messages": [{ "role": "user", "content": user_prompt }]
     });
@@ -575,5 +625,18 @@ fn main() -> io::Result<()> {
                 source_code: p2_rust_single_pass.into(),
             },
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_temperature_escalates_on_stagnation() {
+        assert!((adaptive_temperature(0, true) - 0.25).abs() < 1e-6);
+        assert!(adaptive_temperature(1, true) > adaptive_temperature(0, true));
+        assert!(adaptive_temperature(2, true) > adaptive_temperature(1, true));
+        assert!(adaptive_temperature(4, true) > adaptive_temperature(4, false));
     }
 }

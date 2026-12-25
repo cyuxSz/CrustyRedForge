@@ -5,6 +5,7 @@ use crate::ai_client::{
 };
 use crate::compiler::{
     CompileArtifact, ToolchainStatus, cleanup_losing_candidates, compile_candidate_with_safety,
+    gc_stale_workspace_artifacts,
 };
 use crate::contract::{Backend, CandidateProposal, Language};
 use crate::corpus::{Corpus, CorpusConfig};
@@ -19,6 +20,10 @@ use std::thread;
 
 fn default_bench_scale() -> usize {
     1
+}
+
+fn default_gc_keep_window() -> u32 {
+    2
 }
 
 /// Controls security boundaries during evolutionary optimization.
@@ -98,6 +103,8 @@ pub struct LoopConfig {
     pub security_profile: SecurityProfile,
     #[serde(default)]
     pub output_language: OutputLanguage,
+    #[serde(default = "default_gc_keep_window")]
+    pub gc_keep_window: u32,
     pub timeout_ms: u64,
     pub corpus: CorpusConfig,
     pub weights: ScoreWeights,
@@ -136,6 +143,8 @@ pub struct LoopOutcome {
     pub best_source_code: Option<String>,
     #[serde(default)]
     pub token_usage: TokenUsage,
+    #[serde(default)]
+    pub disk_reclaimed_bytes: u64,
 }
 
 /// Real-time progress events consumed by `redforge-ui` or streaming CLI loggers.
@@ -360,6 +369,7 @@ where
         cfg.generations.max(1)
     };
     let mut stagnant_gens: u32 = 0;
+    let mut total_reclaimed_bytes: u64 = 0;
 
     type CandidatePrepErr = Box<(CandidateProposal, String, Vec<PathBuf>)>;
 
@@ -376,8 +386,12 @@ where
             total_generations,
         });
 
-        let learned = memory.top_rules(8).unwrap_or_default();
-        let dead_ends = memory.recent_dead_ends(8).unwrap_or_default();
+        let learned = memory
+            .top_rules_for_target(&cfg.target_name, 8)
+            .unwrap_or_default();
+        let dead_ends = memory
+            .recent_dead_ends_for_target(&cfg.target_name, 8)
+            .unwrap_or_default();
         let champion = &beam[0];
 
         // Select a diverse secondary parent from the active beam (if beam_width >= 2)
@@ -431,11 +445,16 @@ where
         let telemetry_summary = format!(
             "{mode_note}\n\
 {out_lang_note}\n\
-Baseline: median={:.3}ms (p95={:.3}ms, std={:.3}ms), bin={}B, hw=[{}]\n\
+Corpus profile: {} ({} frames, bench_scale={})\n\
+Baseline: median={:.3}ms (p95={:.3}ms, std={:.3}ms, jitter={:.1}%), bin={}B, hw=[{}]\n\
 Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
+            cfg.corpus.profile.as_str(),
+            corpus.frames.len(),
+            cfg.bench_scale,
             oracle.baseline_telemetry.median_ms,
             oracle.baseline_telemetry.p95_ms,
             oracle.baseline_telemetry.stddev_ms,
+            oracle.baseline_telemetry.jitter_pct,
             oracle.baseline_telemetry.binary_bytes,
             baseline_hw_digest,
             champion.score,
@@ -454,6 +473,8 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
             &dead_ends,
             toolchain.blood_available,
             allow_unsafe,
+            stagnant_gens,
+            cfg.persistent,
         )?;
 
         // Phase A (Parallel): Compile + Gate 1 Bit-Exact + Self-Healing Repair Loop
@@ -693,7 +714,7 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                 break;
             }
 
-            let report = oracle.benchmark_gate2(
+            let report = oracle.benchmark_gate2_with_quality(
                 &prep.artifact.binary_path,
                 Some(&prep.artifact.work_dir),
                 prep.proposal.language,
@@ -704,6 +725,7 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                 &cfg.weights,
                 prep.gate1,
                 prep.artifact.budget_warnings.clone(),
+                prep.artifact.warning_count,
             );
 
             let _ = memory.record_candidate(
@@ -762,13 +784,21 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                     );
                 }
 
+                let mut digest = tel.hw.format_digest();
+                if tel.warning_count > 0 {
+                    digest.push_str(&format!(", warnings={}", tel.warning_count));
+                }
+                if let Some(rss_w) = &tel.rss_regression_warning {
+                    digest.push_str(&format!(", rss_alert=[{rss_w}]"));
+                }
+
                 let entry = BeamEntry {
                     lang: prep.proposal.language,
                     code: prep.proposal.source_code.clone(),
                     score: report.score_delta,
                     source_path: Some(prep.src_file.clone()),
                     work_dir: Some(prep.artifact.work_dir.clone()),
-                    hw_digest: tel.hw.format_digest(),
+                    hw_digest: digest,
                 };
                 if let Some(req) = cfg.output_language.target_lang()
                     && entry.lang == req
@@ -800,9 +830,17 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
         beam.dedup_by(|a, b| a.code == b.code && a.lang == b.lang);
         beam.truncate(cfg.beam_width.max(1));
 
-        // Clean up losing candidate directories from this generation, keeping winning beam + requested output_lang champion dirs
+        // Clean up losing candidate directories from this generation, plus rolling GC of stale
+        // generations & `.shared_target` artifacts older than `cfg.gc_keep_window` behind (never touching baseline).
         let keep_dirs = collect_keep_dirs(&beam, &best_for_output_lang);
         cleanup_losing_candidates(&gen_created_dirs, &keep_dirs);
+        let gc_rep = gc_stale_workspace_artifacts(
+            &cfg.workspace_dir,
+            generation,
+            cfg.gc_keep_window,
+            &keep_dirs,
+        );
+        total_reclaimed_bytes = total_reclaimed_bytes.saturating_add(gc_rep.reclaimed_bytes);
 
         if !evaluated.is_empty() || !cancelled_in_gen {
             let gen_winner = evaluated
@@ -870,6 +908,7 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
         best_source_path: best.source_path.clone(),
         best_source_code: Some(best.code.clone()),
         token_usage: session_token_usage(),
+        disk_reclaimed_bytes: total_reclaimed_bytes,
     };
     emit(ProgressEvent::Completed(outcome.clone()));
     Ok(outcome)

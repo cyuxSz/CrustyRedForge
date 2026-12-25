@@ -54,6 +54,7 @@ fn e2e_dry_run_evolution_and_shrinker_rejection() {
         persistent: false,
         security_profile: redforge_core::loop_engine::SecurityProfile::Strict,
         output_language: redforge_core::loop_engine::OutputLanguage::Auto,
+        gc_keep_window: 2,
         timeout_ms: 15_000,
         corpus: CorpusConfig {
             seed: 42,
@@ -61,6 +62,7 @@ fn e2e_dry_run_evolution_and_shrinker_rejection() {
             fuzz_cases: 24,
             max_payload_bytes: 512,
             custom_corpus_dir: None,
+            profile: Default::default(),
         },
         weights: ScoreWeights::default(),
     };
@@ -511,6 +513,8 @@ fn mcp_initialize_version_and_tools_list_advertise_v110_options() {
         "persistent",
         "security_profile",
         "output_lang",
+        "corpus_profile",
+        "gc_keep_window",
         "bench_scale",
         "max_repairs",
     ] {
@@ -519,6 +523,13 @@ fn mcp_initialize_version_and_tools_list_advertise_v110_options() {
             "redforge_run_evolve schema must advertise `{key}`"
         );
     }
+
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"] == "redforge_clean_workspace"),
+        "tools/list must advertise redforge_clean_workspace"
+    );
 
     let eval_tool = tools
         .iter()
@@ -638,6 +649,7 @@ fn main() -> io::Result<()> {
         persistent: false,
         security_profile: profile,
         output_language: OutputLanguage::Rust,
+        gc_keep_window: 2,
         timeout_ms: 15_000,
         corpus: CorpusConfig {
             seed: 7,
@@ -645,6 +657,7 @@ fn main() -> io::Result<()> {
             fuzz_cases: 8,
             max_payload_bytes: 256,
             custom_corpus_dir: None,
+            profile: Default::default(),
         },
         weights: ScoreWeights::default(),
     };

@@ -268,21 +268,59 @@ impl EvolutionaryMemory {
                     latency_delta_pct, rss_delta_pct, created_at
              FROM verified_rules ORDER BY score_delta DESC LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |r| {
-            Ok(LearnedRule {
-                id: r.get(0)?,
-                target_name: r.get(1)?,
-                from_lang: r.get(2)?,
-                to_lang: r.get(3)?,
-                strategy: r.get(4)?,
-                hypothesis: r.get(5)?,
-                score_delta: r.get(6)?,
-                latency_delta_pct: r.get(7)?,
-                rss_delta_pct: r.get(8)?,
-                created_at: r.get(9)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![limit as i64], Self::map_rule)?;
         Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// Prioritizes verified rules learned on `target_name` (indexed via `idx_verified_rules_target_score`),
+    /// then backfills remaining slots with top portable cross-target wins.
+    pub fn top_rules_for_target(
+        &self,
+        target_name: &str,
+        limit: usize,
+    ) -> Result<Vec<LearnedRule>, MemoryError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, target_name, from_lang, to_lang, strategy, hypothesis, score_delta,
+                    latency_delta_pct, rss_delta_pct, created_at
+             FROM verified_rules
+             WHERE target_name = ?1
+             ORDER BY score_delta DESC LIMIT ?2",
+        )?;
+        let mut rules: Vec<LearnedRule> = stmt
+            .query_map(params![target_name, limit as i64], Self::map_rule)?
+            .filter_map(Result::ok)
+            .collect();
+
+        if rules.len() < limit {
+            let remaining = (limit - rules.len()) as i64;
+            let mut other_stmt = self.conn.prepare(
+                "SELECT id, target_name, from_lang, to_lang, strategy, hypothesis, score_delta,
+                        latency_delta_pct, rss_delta_pct, created_at
+                 FROM verified_rules
+                 WHERE target_name != ?1
+                 ORDER BY score_delta DESC LIMIT ?2",
+            )?;
+            let others = other_stmt
+                .query_map(params![target_name, remaining], Self::map_rule)?
+                .filter_map(Result::ok);
+            rules.extend(others);
+        }
+        Ok(rules)
+    }
+
+    fn map_rule(r: &rusqlite::Row<'_>) -> rusqlite::Result<LearnedRule> {
+        Ok(LearnedRule {
+            id: r.get(0)?,
+            target_name: r.get(1)?,
+            from_lang: r.get(2)?,
+            to_lang: r.get(3)?,
+            strategy: r.get(4)?,
+            hypothesis: r.get(5)?,
+            score_delta: r.get(6)?,
+            latency_delta_pct: r.get(7)?,
+            rss_delta_pct: r.get(8)?,
+            created_at: r.get(9)?,
+        })
     }
 
     pub fn recent_dead_ends(&self, limit: usize) -> Result<Vec<DeadEnd>, MemoryError> {
@@ -290,18 +328,37 @@ impl EvolutionaryMemory {
             "SELECT id, target_name, language, strategy, failure_reason, shrunk_hex, created_at
              FROM dead_ends ORDER BY id DESC LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |r| {
-            Ok(DeadEnd {
-                id: r.get(0)?,
-                target_name: r.get(1)?,
-                language: r.get(2)?,
-                strategy: r.get(3)?,
-                failure_reason: r.get(4)?,
-                shrunk_hex: r.get(5)?,
-                created_at: r.get(6)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![limit as i64], Self::map_dead_end)?;
         Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// Returns dead ends strictly scoped to `target_name` (indexed via `idx_dead_ends_target`)
+    /// so failures from unrelated projects never pollute the current kernel's prompt.
+    pub fn recent_dead_ends_for_target(
+        &self,
+        target_name: &str,
+        limit: usize,
+    ) -> Result<Vec<DeadEnd>, MemoryError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, target_name, language, strategy, failure_reason, shrunk_hex, created_at
+             FROM dead_ends
+             WHERE target_name = ?1
+             ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![target_name, limit as i64], Self::map_dead_end)?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    fn map_dead_end(r: &rusqlite::Row<'_>) -> rusqlite::Result<DeadEnd> {
+        Ok(DeadEnd {
+            id: r.get(0)?,
+            target_name: r.get(1)?,
+            language: r.get(2)?,
+            strategy: r.get(3)?,
+            failure_reason: r.get(4)?,
+            shrunk_hex: r.get(5)?,
+            created_at: r.get(6)?,
+        })
     }
 
     pub fn count_candidates(&self) -> Result<i64, MemoryError> {
@@ -369,5 +426,54 @@ mod tests {
         let rows = mem.recent_dead_ends(10).expect("dead");
         assert_eq!(rows.len(), 1, "identical dead ends must deduplicate");
         assert_eq!(rows[0].shrunk_hex.as_deref(), Some("deadbeef"));
+    }
+
+    #[test]
+    fn target_scoped_queries_isolate_dead_ends_and_prioritize_target_rules() {
+        let mem = EvolutionaryMemory::open(Path::new(":memory:")).expect("open");
+        mem.record_verified_rule(
+            "target_b",
+            "rust",
+            "rust",
+            "global_win",
+            "h",
+            90.0,
+            50.0,
+            0.0,
+        )
+        .expect("r_b");
+        mem.record_verified_rule(
+            "target_a",
+            "rust",
+            "rust",
+            "local_win",
+            "h",
+            20.0,
+            15.0,
+            0.0,
+        )
+        .expect("r_a");
+        mem.record_dead_end("target_b", "rust", "bad_b", "compile err", None)
+            .expect("d_b");
+        mem.record_dead_end("target_a", "rust", "bad_a", "bit mismatch", Some("0a"))
+            .expect("d_a");
+
+        let rules_a = mem.top_rules_for_target("target_a", 5).expect("rules_a");
+        assert_eq!(rules_a.len(), 2);
+        assert_eq!(
+            rules_a[0].target_name, "target_a",
+            "same-target rules must be prioritized first"
+        );
+        assert_eq!(rules_a[1].target_name, "target_b");
+
+        let dead_a = mem
+            .recent_dead_ends_for_target("target_a", 5)
+            .expect("dead_a");
+        assert_eq!(
+            dead_a.len(),
+            1,
+            "dead_ends from other targets must not leak"
+        );
+        assert_eq!(dead_a[0].strategy, "bad_a");
     }
 }

@@ -2,9 +2,9 @@
 
 use clap::{Parser, Subcommand};
 use redforge_core::ai_client::AiConfig;
-use redforge_core::compiler::{ToolchainStatus, compile_candidate_with_safety};
+use redforge_core::compiler::{ToolchainStatus, clean_workspace, compile_candidate_with_safety};
 use redforge_core::contract::{Backend, Language};
-use redforge_core::corpus::{Corpus, CorpusConfig};
+use redforge_core::corpus::{Corpus, CorpusConfig, CorpusProfile};
 use redforge_core::loop_engine::{
     LoopConfig, ProgressEvent, run_evolution_loop_cancellable, save_outcome_json,
 };
@@ -62,6 +62,12 @@ enum Commands {
         /// Target final output language after intermediate `Rust ⇄ Blood` exploration: `auto` (default), `rust`, or `blood`
         #[arg(long, default_value = "auto")]
         output_lang: String,
+        /// Adversarial corpus profile: `standard` (default), `security` (Unicode/bidi/ANSI/paths/sparse-ID), or `stress` (adds 32 KiB streaming probe)
+        #[arg(long, default_value = "standard")]
+        corpus_profile: String,
+        /// Rolling GC window: automatically reclaim candidate build artifacts older than N generations behind (default: 2; original baseline is never touched)
+        #[arg(long, default_value_t = 2)]
+        keep_gens: u32,
         #[arg(long, default_value_t = 15000)]
         timeout_ms: u64,
         #[arg(long)]
@@ -92,6 +98,14 @@ enum Commands {
         #[arg(long, default_value = "strict")]
         security_profile: String,
     },
+    /// Safely clean temporary build directories & stale .shared_target artifacts without touching user source files or SQLite memory
+    Clean {
+        #[arg(long, default_value = ".redforge_tmp")]
+        workdir: PathBuf,
+        /// Keep compiled dependency cache inside .shared_target (only sweep ephemeral candidate binaries)
+        #[arg(long)]
+        keep_shared_cache: bool,
+    },
     /// Inspect verified optimization rules and dead ends stored in SQLite memory
     Memory {
         #[arg(long, default_value = "redforge_memory.db")]
@@ -113,6 +127,21 @@ fn main() {
             let st = ToolchainStatus::detect();
             println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
         }
+        Commands::Clean {
+            workdir,
+            keep_shared_cache,
+        } => {
+            let rep = clean_workspace(&workdir, keep_shared_cache);
+            let mb = (rep.reclaimed_bytes as f64) / (1024.0 * 1024.0);
+            println!(
+                "[CLEAN] {} -> removed {} dir(s), {} file(s), reclaimed {:.2} MiB ({} B)",
+                workdir.display(),
+                rep.removed_dirs,
+                rep.removed_files,
+                mb,
+                rep.reclaimed_bytes
+            );
+        }
         Commands::Evolve {
             target,
             name,
@@ -127,6 +156,8 @@ fn main() {
             persistent,
             security_profile,
             output_lang,
+            corpus_profile,
+            keep_gens,
             timeout_ms,
             corpus_dir,
             candidates_file,
@@ -150,8 +181,14 @@ fn main() {
                 "blood" => redforge_core::loop_engine::OutputLanguage::Blood,
                 _ => redforge_core::loop_engine::OutputLanguage::Auto,
             };
+            let c_profile = match corpus_profile.to_ascii_lowercase().as_str() {
+                "security" | "sec" => CorpusProfile::Security,
+                "stress" | "dos" => CorpusProfile::Stress,
+                _ => CorpusProfile::Standard,
+            };
             let corpus_cfg = CorpusConfig {
                 custom_corpus_dir: corpus_dir,
+                profile: c_profile,
                 ..Default::default()
             };
 
@@ -171,6 +208,7 @@ fn main() {
                 persistent,
                 security_profile: sec_profile,
                 output_language: out_lang,
+                gc_keep_window: keep_gens,
                 timeout_ms,
                 corpus: corpus_cfg,
                 weights: ScoreWeights::default(),
@@ -239,8 +277,19 @@ fn main() {
                             .as_ref()
                             .map(|t| t.hw.peak_rss_kb)
                             .unwrap_or(0);
+                        let warns = c
+                            .report
+                            .telemetry
+                            .as_ref()
+                            .map(|t| t.warning_count)
+                            .unwrap_or(0);
+                        let warn_tag = if warns > 0 {
+                            format!(" | WARN x{warns}")
+                        } else {
+                            String::new()
+                        };
                         println!(
-                            "  {} [{}/{}] {:<32} | {:<12} | repairs={} | score={:+.1} | {:.3}ms | {}KB RSS",
+                            "  {} [{}/{}] {:<32} | {:<12} | repairs={} | score={:+.1} | {:.3}ms | {}KB RSS{}",
                             c.proposal.id,
                             c.proposal.language.as_str(),
                             c.compiler_used,
@@ -249,8 +298,17 @@ fn main() {
                             c.repair_attempts,
                             c.report.score_delta,
                             ms,
-                            rss
+                            rss,
+                            warn_tag
                         );
+                        if let Some(rss_warn) = c
+                            .report
+                            .telemetry
+                            .as_ref()
+                            .and_then(|t| t.rss_regression_warning.as_deref())
+                        {
+                            println!("    └─ [ANTI-DOS] {rss_warn}");
+                        }
                         if let Some(hex) = &c.report.gate1.shrunk_counterexample_hex {
                             println!("    └─ shrunk counterexample hex: {hex}");
                         }
@@ -265,6 +323,13 @@ fn main() {
                         println!(
                             "[REDFORGE] Stopped cleanly after {} completed generation(s).",
                             outcome.generations.len()
+                        );
+                    }
+                    if outcome.disk_reclaimed_bytes > 0 {
+                        println!(
+                            "[GC] Reclaimed {:.2} MiB of stale build artifacts (rolling keep={} gens)",
+                            (outcome.disk_reclaimed_bytes as f64) / (1024.0 * 1024.0),
+                            cfg.gc_keep_window
                         );
                     }
                     if let Some(best) = &outcome.best_source_path {
