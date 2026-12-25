@@ -1,0 +1,112 @@
+namespace blood_candidate
+
+// Zero-copy Blood v0.0.22 reference kernel bit-exact against examples/kernels/rust_baseline/src/main.rs.
+// Implements the REDFORGE framed binary ABI (`[u32_le len][payload]` on stdin/stdout).
+
+@overflow(wrap)
+@inline(always)
+fn fnv1a_step(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 0x0000_0100_0000_01B3u64
+}
+
+@overflow(wrap)
+@inline(always)
+fn add_wrap(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+fn parse_u64_strict(bytes: [u8]) -> Option<u64> {
+    let n = bytes.len()
+    if n == 0 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    let max_div10: u64 = 1844674407370955161u64
+    while i < n {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let digit = (b - 48u8).to_u64()
+        if acc > max_div10 || (acc == max_div10 && digit > 5u64) {
+            return .None
+        }
+        acc = acc * 10u64 + digit
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+fn process_frame(frame: [u8], mut out: std.bytes.Bytes) {
+    let count: u64 = 0u64
+    let sum: u64 = 0u64
+    let hash: u64 = 0xCBF2_9CE4_8422_2325u64
+
+    let n = frame.len()
+    let i: u64 = 0u64
+    while i < n {
+        let start = i
+        while i < n && frame[i] != 59u8 && frame[i] != 10u8 {
+            i += 1u64
+        }
+        let end = i
+        if i < n {
+            i += 1u64
+        }
+        if end == start {
+            continue
+        }
+        let eq = std.bytes.find_byte(frame, start, end, 61u8)
+        if eq < end && eq > start {
+            count += 1u64
+            let k = start
+            while k < eq {
+                hash = fnv1a_step(hash, frame[k])
+                k += 1u64
+            }
+            let val_slice = frame[eq + 1u64..end]
+            match parse_u64_strict(val_slice) {
+                .Some(v) => {
+                    sum = add_wrap(sum, v)
+                }
+                .None => {}
+            }
+        }
+    }
+
+    out.push_u32_le(24u32)
+    out.push_u64_le(count)
+    out.push_u64_le(sum)
+    out.push_u64_le(hash)
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let raw = std.sys.Stdio.read_all_bytes(256u64 * 1024u64 * 1024u64)?
+    let r = std.bytes.Reader.new(raw.view_of())
+    let out = std.bytes.Bytes.with_capacity(65_536u64)
+
+    loop {
+        match r.u32_le() {
+            .None => break,
+            .Some(len32) => {
+                let len = len32.to_u64()
+                match r.take(len) {
+                    .None => break,
+                    .Some(frame) => {
+                        process_frame(frame, mut out)
+                    }
+                }
+            }
+        }
+    }
+
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+test "fnv1a determinism" (seed: u64, mut random: std.Tape) {
+    let b = random.pick(255u64).to_u8()
+    let a = fnv1a_step(0xCBF2_9CE4_8422_2325u64, b)
+    let c = fnv1a_step(0xCBF2_9CE4_8422_2325u64, b)
+    assert a == c
+}

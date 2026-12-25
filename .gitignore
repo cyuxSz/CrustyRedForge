@@ -1,0 +1,15 @@
+/target
+/worktrees
+/external_targets
+/.redforge_tmp
+/.redforge_eval_tmp
+/.redforge_mcp_tmp
+/*.db
+/*.db-journal
+/*.db-wal
+/*.db-shm
+*.fprof
+.blood/
+redforge_report.json
+exported_champion.*
+.DS_Store

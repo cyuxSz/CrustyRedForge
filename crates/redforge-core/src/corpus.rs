@@ -1,0 +1,246 @@
+#![forbid(unsafe_code)]
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Deterministic SplitMix64 PRNG (zero external RNG dependencies, reproducible across OS/arch).
+#[derive(Debug, Clone)]
+pub struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    pub fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    pub fn next_usize(&mut self, max_exclusive: usize) -> usize {
+        if max_exclusive <= 1 {
+            return 0;
+        }
+        (self.next_u64() as usize) % max_exclusive
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CorpusConfig {
+    pub seed: u64,
+    pub property_cases: usize,
+    pub fuzz_cases: usize,
+    pub max_payload_bytes: usize,
+    pub custom_corpus_dir: Option<PathBuf>,
+}
+
+impl Default for CorpusConfig {
+    fn default() -> Self {
+        Self {
+            seed: 0xC0DE_B100_D001,
+            property_cases: 160,
+            fuzz_cases: 320,
+            max_payload_bytes: 4096,
+            custom_corpus_dir: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Corpus {
+    pub seed: u64,
+    pub frames: Vec<Vec<u8>>,
+}
+
+impl Corpus {
+    /// Generates boundary edge cases + structured property inputs + adversarial fuzz inputs
+    /// + optional domain-specific seed files from `custom_corpus_dir`.
+    pub fn generate(cfg: &CorpusConfig) -> Self {
+        let mut rng = SplitMix64::new(cfg.seed);
+        let mut frames = Vec::with_capacity(24 + cfg.property_cases + cfg.fuzz_cases);
+
+        if let Some(dir) = &cfg.custom_corpus_dir
+            && let Ok(entries) = load_custom_frames(dir)
+        {
+            frames.extend(entries);
+        }
+
+        // 1. Mandatory boundary & adversarial edge cases
+        frames.push(Vec::new()); // empty
+        frames.push(vec![0u8]); // single zero
+        frames.push(vec![0xFFu8]); // single max byte
+        frames.push(vec![b'\n'; 64]); // newline flood
+        frames.push(vec![b';'; 64]); // delimiter flood
+        frames.push(vec![b' '; 128]); // whitespace flood
+        frames.push(vec![0u8; 256]); // null block
+        frames.push(vec![0xFFu8; 256]); // 0xFF block
+        frames.push((0u8..=255u8).collect()); // full byte alphabet
+        frames.push(b"key=val;dup=1;dup=2;empty=;trailing=;\n".to_vec());
+        frames.push(b"overflow=18446744073709551615;overflow2=99999999999999999999999;\n".to_vec());
+        frames.push(b"=no_key;valid=42;bad_digits=42a;zero=0;\n".to_vec());
+
+        // 2. Structured property-based cases
+        for i in 0..cfg.property_cases {
+            let record_count = 1 + rng.next_usize(64);
+            let mut buf = Vec::with_capacity(record_count * 24);
+            for r in 0..record_count {
+                let key_len = 1 + rng.next_usize(14);
+                for _ in 0..key_len {
+                    let ch = b'a' + (rng.next_usize(26) as u8);
+                    buf.push(ch);
+                }
+                buf.push(b'=');
+                let val = (rng.next_u64() % 1_000_000).wrapping_add((i as u64) * 13 + r as u64);
+                buf.extend_from_slice(val.to_string().as_bytes());
+                buf.push(if rng.next_usize(4) == 0 { b'\n' } else { b';' });
+            }
+            frames.push(buf);
+        }
+
+        // 3. Adversarial fuzzing cases (arbitrary binary + bit-flipped structured mutations)
+        for idx in 0..cfg.fuzz_cases {
+            if idx % 3 == 0 && !frames.is_empty() {
+                let base_idx = rng.next_usize(frames.len());
+                let mut mutated = frames[base_idx].clone();
+                if !mutated.is_empty() {
+                    let flips = 1 + rng.next_usize(8);
+                    for _ in 0..flips {
+                        let pos = rng.next_usize(mutated.len());
+                        mutated[pos] ^= 1u8 << (rng.next_usize(8) as u8);
+                    }
+                }
+                frames.push(mutated);
+            } else {
+                let len = 1 + rng.next_usize(cfg.max_payload_bytes.max(2));
+                let mut buf = vec![0u8; len];
+                let mut offset = 0;
+                while offset < len {
+                    let word = rng.next_u64().to_le_bytes();
+                    let take = (len - offset).min(8);
+                    buf[offset..offset + take].copy_from_slice(&word[..take]);
+                    offset += take;
+                }
+                frames.push(buf);
+            }
+        }
+
+        Self {
+            seed: cfg.seed,
+            frames,
+        }
+    }
+
+    pub fn encode_wire(&self) -> Vec<u8> {
+        encode_frames(&self.frames)
+    }
+}
+
+fn load_custom_frames(dir: &Path) -> Result<Vec<Vec<u8>>, std::io::Error> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    paths.sort();
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        if let Ok(bytes) = fs::read(p) {
+            out.push(bytes);
+        }
+    }
+    Ok(out)
+}
+
+pub fn encode_frames(frames: &[Vec<u8>]) -> Vec<u8> {
+    let total: usize = frames.iter().map(|f| 4 + f.len()).sum();
+    let mut out = Vec::with_capacity(total);
+    for frame in frames {
+        let len = frame.len() as u32;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(frame);
+    }
+    out
+}
+
+pub fn decode_frames(mut raw: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    let mut frames = Vec::new();
+    while !raw.is_empty() {
+        if raw.len() < 4 {
+            return Err(format!("truncated frame header ({} bytes left)", raw.len()));
+        }
+        let len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+        raw = &raw[4..];
+        if raw.len() < len {
+            return Err(format!(
+                "truncated frame body: expected {len} bytes, got {}",
+                raw.len()
+            ));
+        }
+        frames.push(raw[..len].to_vec());
+        raw = &raw[len..];
+    }
+    Ok(frames)
+}
+
+/// Delta-debugging style shrinker: reduces a failing payload to the minimal failing byte slice.
+pub fn shrink_failing_input<F>(mut failing: Vec<u8>, mut still_fails: F) -> Vec<u8>
+where
+    F: FnMut(&[u8]) -> bool,
+{
+    if failing.is_empty() {
+        return failing;
+    }
+    if still_fails(&[]) {
+        return Vec::new();
+    }
+    let mut chunk_size = (failing.len() / 2).max(1);
+    while chunk_size >= 1 && failing.len() > 1 {
+        let mut reduced = false;
+        let mut i = 0;
+        while i < failing.len() {
+            let end = (i + chunk_size).min(failing.len());
+            let mut candidate = Vec::with_capacity(failing.len() - (end - i));
+            candidate.extend_from_slice(&failing[..i]);
+            candidate.extend_from_slice(&failing[end..]);
+            if still_fails(&candidate) {
+                failing = candidate;
+                reduced = true;
+                break;
+            }
+            i += chunk_size;
+        }
+        if !reduced {
+            if chunk_size == 1 {
+                break;
+            }
+            chunk_size /= 2;
+        }
+    }
+    failing
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_roundtrip() {
+        let frames = vec![vec![], vec![1, 2, 3], b"hello=world\n".to_vec()];
+        let wire = encode_frames(&frames);
+        let decoded = decode_frames(&wire).expect("valid wire");
+        assert_eq!(frames, decoded);
+    }
+
+    #[test]
+    fn shrinker_finds_minimal_trigger() {
+        let payload = b"aaaaaaa=BAD_TOKEN;bbbbbbbb".to_vec();
+        let shrunk = shrink_failing_input(payload, |slice| slice.contains(&b'='));
+        assert_eq!(shrunk, b"=");
+    }
+}

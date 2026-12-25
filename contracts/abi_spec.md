@@ -1,0 +1,23 @@
+# REDFORGE Mandatory Kernel ABI Specification (v1.0.1)
+
+Every optimizable kernel (Rust or Blood) implements a minimal framed stream over `stdin`/`stdout`:
+
+```text
+Request stream  (stdin):  [u32_le len_0][bytes_0][u32_le len_1][bytes_1]... EOF
+Response stream (stdout): [u32_le out_0][bytes_0][u32_le out_1][bytes_1]... EOF
+```
+
+## Optional GPU / Hardware Telemetry Side-Channel (`stderr`)
+Kernels that invoke GPU compute (Vulkan / WGPU / Blood `ui`) MAY emit structured diagnostic lines on `stderr` without affecting `stdout` bit-exactness:
+
+```text
+REDFORGE_METRIC:gpu_ms=1.42
+REDFORGE_METRIC:vram_kb=4096
+```
+
+The oracle parses these markers automatically while keeping `stdout` 100% pure for SHA-256 verification.
+
+## Exit Codes & Timeouts
+- `0`: Clean EOF after processing all frames.
+- `!= 0`: Panic, trap, or malformed frame (Gate 1 fail).
+- Exceeding `--timeout-ms` kills the child process immediately and records a `timeout` dead end in SQLite.

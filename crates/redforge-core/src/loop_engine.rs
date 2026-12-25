@@ -1,0 +1,715 @@
+#![forbid(unsafe_code)]
+
+use crate::ai_client::{
+    AiConfig, TokenUsage, generate_candidates, repair_candidate, session_token_usage,
+};
+use crate::compiler::{
+    CompileArtifact, ToolchainStatus, cleanup_losing_candidates, compile_candidate,
+};
+use crate::contract::{Backend, CandidateProposal, Language};
+use crate::corpus::{Corpus, CorpusConfig};
+use crate::memory::EvolutionaryMemory;
+use crate::oracle::{BaselineOracle, EvalReport, Gate1Result, ScoreWeights};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+fn default_bench_scale() -> usize {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoopConfig {
+    pub target_name: String,
+    pub baseline_source: PathBuf,
+    pub baseline_language: Language,
+    pub workspace_dir: PathBuf,
+    pub memory_db: PathBuf,
+    pub generations: u32,
+    pub beam_width: usize,
+    pub max_repair_attempts: u32,
+    pub convergence_min_delta: f64,
+    pub warmup_runs: usize,
+    pub bench_runs: usize,
+    #[serde(default = "default_bench_scale")]
+    pub bench_scale: usize,
+    pub timeout_ms: u64,
+    pub corpus: CorpusConfig,
+    pub weights: ScoreWeights,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvaluatedCandidate {
+    pub proposal: CandidateProposal,
+    pub compile_ms: f64,
+    pub compiler_used: String,
+    pub repair_attempts: u32,
+    pub report: EvalReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenerationSummary {
+    pub generation: u32,
+    pub candidates: Vec<EvaluatedCandidate>,
+    pub winner_id: Option<String>,
+    pub winner_score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoopOutcome {
+    pub target_name: String,
+    pub toolchain: ToolchainStatus,
+    pub baseline_sha256: String,
+    pub baseline_ms: f64,
+    pub baseline_rss_kb: u64,
+    pub baseline_bytes: u64,
+    pub baseline_hw_digest: String,
+    pub generations: Vec<GenerationSummary>,
+    pub best_score: f64,
+    pub best_language: Language,
+    pub best_source_path: Option<PathBuf>,
+    pub best_source_code: Option<String>,
+    #[serde(default)]
+    pub token_usage: TokenUsage,
+}
+
+/// Real-time progress events consumed by `redforge-ui` or streaming CLI loggers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ProgressEvent {
+    BaselineEstablished {
+        sha256: String,
+        median_ms: f64,
+        rss_kb: u64,
+        binary_bytes: u64,
+        hw_digest: String,
+    },
+    GenerationStarted {
+        generation: u32,
+        total_generations: u32,
+    },
+    CandidateRepairing {
+        generation: u32,
+        id: String,
+        attempt: u32,
+        reason: String,
+    },
+    CandidateCompiled {
+        generation: u32,
+        id: String,
+        language: String,
+        compiler_used: String,
+        compile_ms: f64,
+    },
+    CandidateEvaluated {
+        generation: u32,
+        candidate: EvaluatedCandidate,
+    },
+    GenerationFinished {
+        summary: GenerationSummary,
+    },
+    Completed(LoopOutcome),
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+struct BeamEntry {
+    lang: Language,
+    code: String,
+    score: f64,
+    source_path: Option<PathBuf>,
+    work_dir: Option<PathBuf>,
+    hw_digest: String,
+}
+
+struct PreparedCandidate {
+    proposal: CandidateProposal,
+    artifact: CompileArtifact,
+    src_file: PathBuf,
+    gate1: Gate1Result,
+    repair_attempts: u32,
+    created_dirs: Vec<PathBuf>,
+}
+
+/// Validates that a repaired candidate preserves exact `(id, language, backend)` identity
+/// so the LLM cannot silently drift from Blood to Rust or switch backends mid-repair.
+pub fn validate_repair_identity(
+    original: &CandidateProposal,
+    repaired: &CandidateProposal,
+) -> Result<(), String> {
+    if repaired.id != original.id
+        || repaired.language != original.language
+        || repaired.backend != original.backend
+    {
+        return Err(format!(
+            "repair drifted identity: expected ({}, {:?}, {:?}), got ({}, {:?}, {:?})",
+            original.id,
+            original.language,
+            original.backend,
+            repaired.id,
+            repaired.language,
+            repaired.backend
+        ));
+    }
+    Ok(())
+}
+
+pub fn run_evolution_loop(cfg: &LoopConfig, ai_cfg: &AiConfig) -> Result<LoopOutcome, String> {
+    run_evolution_loop_with_progress(cfg, ai_cfg, |_| {})
+}
+
+pub fn run_evolution_loop_with_progress<F>(
+    cfg: &LoopConfig,
+    ai_cfg: &AiConfig,
+    on_event: F,
+) -> Result<LoopOutcome, String>
+where
+    F: FnMut(ProgressEvent) + Send,
+{
+    run_evolution_loop_cancellable(cfg, ai_cfg, Arc::new(AtomicBool::new(false)), on_event)
+}
+
+pub fn run_evolution_loop_cancellable<F>(
+    cfg: &LoopConfig,
+    ai_cfg: &AiConfig,
+    cancel_flag: Arc<AtomicBool>,
+    on_event: F,
+) -> Result<LoopOutcome, String>
+where
+    F: FnMut(ProgressEvent) + Send,
+{
+    let is_cancelled = || cancel_flag.load(Ordering::Relaxed);
+    let emitter = Arc::new(Mutex::new(on_event));
+    let emit = |ev: ProgressEvent| {
+        if let Ok(mut cb) = emitter.lock() {
+            cb(ev);
+        }
+    };
+
+    if is_cancelled() {
+        return Err("Evolution cycle cancelled by user".into());
+    }
+
+    let toolchain = ToolchainStatus::detect();
+    fs::create_dir_all(&cfg.workspace_dir).map_err(|e| e.to_string())?;
+
+    let baseline_code = fs::read_to_string(&cfg.baseline_source).map_err(|e| {
+        format!(
+            "failed reading baseline {}: {e}",
+            cfg.baseline_source.display()
+        )
+    })?;
+
+    let corpus = Corpus::generate(&cfg.corpus);
+    let base_dir = cfg.workspace_dir.join("baseline");
+    let base_backend = match cfg.baseline_language {
+        Language::Rust => Backend::Forge,
+        Language::Blood => Backend::Blood,
+    };
+
+    let base_art = compile_candidate(
+        &base_dir,
+        "redforge_baseline",
+        cfg.baseline_language,
+        base_backend,
+        &baseline_code,
+        toolchain.forge_available,
+    )
+    .map_err(|e| format!("baseline compile failed: {e}"))?;
+
+    if is_cancelled() {
+        return Err("Evolution cycle cancelled by user".into());
+    }
+
+    let oracle = BaselineOracle::establish_with_scale(
+        &base_art.binary_path,
+        Some(&base_art.work_dir),
+        cfg.baseline_language,
+        base_art.binary_bytes,
+        &corpus,
+        cfg.warmup_runs,
+        cfg.bench_runs,
+        cfg.timeout_ms,
+        cfg.bench_scale,
+    )?;
+
+    let memory = EvolutionaryMemory::open(&cfg.memory_db).map_err(|e| e.to_string())?;
+    let run_id = memory
+        .start_run(
+            &cfg.target_name,
+            &oracle.expected_sha256,
+            oracle.baseline_telemetry.median_ms,
+            oracle.baseline_telemetry.hw.peak_rss_kb,
+            oracle.baseline_telemetry.binary_bytes,
+        )
+        .map_err(|e| e.to_string())?;
+
+    let baseline_hw_digest = oracle.baseline_telemetry.hw.format_digest();
+    emit(ProgressEvent::BaselineEstablished {
+        sha256: oracle.expected_sha256.clone(),
+        median_ms: oracle.baseline_telemetry.median_ms,
+        rss_kb: oracle.baseline_telemetry.hw.peak_rss_kb,
+        binary_bytes: oracle.baseline_telemetry.binary_bytes,
+        hw_digest: baseline_hw_digest.clone(),
+    });
+
+    let mut beam = vec![BeamEntry {
+        lang: cfg.baseline_language,
+        code: baseline_code.clone(),
+        score: 0.0,
+        source_path: Some(cfg.baseline_source.clone()),
+        work_dir: Some(base_dir),
+        hw_digest: baseline_hw_digest.clone(),
+    }];
+    let mut history = Vec::new();
+    const CONVERGENCE_PATIENCE: u32 = 2;
+    let mut stagnant_gens: u32 = 0;
+
+    for generation in 1..=cfg.generations {
+        if is_cancelled() {
+            return Err("Evolution cycle cancelled by user".into());
+        }
+
+        emit(ProgressEvent::GenerationStarted {
+            generation,
+            total_generations: cfg.generations,
+        });
+
+        let learned = memory.top_rules(8).unwrap_or_default();
+        let dead_ends = memory.recent_dead_ends(8).unwrap_or_default();
+        let champion = &beam[0];
+
+        // Select a diverse secondary parent from the active beam (if beam_width >= 2)
+        let secondary_parent = beam
+            .iter()
+            .skip(1)
+            .find(|b| b.code != champion.code)
+            .map(|b| (b.lang, b.code.as_str(), b.score));
+
+        let secondary_digest = beam
+            .iter()
+            .skip(1)
+            .find(|b| b.code != champion.code)
+            .map(|b| {
+                format!(
+                    "\nCurrent Beam #2: score={:+.1} pts ({}), hw=[{}]",
+                    b.score,
+                    b.lang.as_str(),
+                    b.hw_digest
+                )
+            })
+            .unwrap_or_default();
+
+        let telemetry_summary = format!(
+            "Baseline: median={:.3}ms (p95={:.3}ms, std={:.3}ms), bin={}B, hw=[{}]\n\
+Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
+            oracle.baseline_telemetry.median_ms,
+            oracle.baseline_telemetry.p95_ms,
+            oracle.baseline_telemetry.stddev_ms,
+            oracle.baseline_telemetry.binary_bytes,
+            baseline_hw_digest,
+            champion.score,
+            champion.lang.as_str(),
+            champion.hw_digest
+        );
+
+        let batch = generate_candidates(
+            ai_cfg,
+            generation,
+            champion.lang,
+            &champion.code,
+            secondary_parent,
+            &telemetry_summary,
+            &learned,
+            &dead_ends,
+            toolchain.blood_available,
+        )?;
+
+        // Phase A (Parallel): Compile + Gate 1 Bit-Exact + Self-Healing Repair Loop
+        let mut compile_errors: Vec<(CandidateProposal, String, Vec<PathBuf>)> = Vec::new();
+        let mut prepared: Vec<PreparedCandidate> = Vec::new();
+
+        let results: Vec<Result<PreparedCandidate, (CandidateProposal, String, Vec<PathBuf>)>> =
+            thread::scope(|s| {
+                let mut handles = Vec::new();
+                for initial_proposal in batch.candidates {
+                    let ws = cfg.workspace_dir.clone();
+                    let forge_ok = toolchain.forge_available;
+                    let blood_ok = toolchain.blood_available;
+                    let max_repairs = cfg.max_repair_attempts;
+                    let oracle_ref = &oracle;
+                    let corpus_ref = &corpus;
+                    let ai_ref = ai_cfg;
+                    let base_code_ref = &baseline_code;
+                    let emitter_clone = Arc::clone(&emitter);
+                    let cancel_clone = Arc::clone(&cancel_flag);
+
+                    handles.push(s.spawn(move || {
+                        let emit_local = |ev: ProgressEvent| {
+                            if let Ok(mut cb) = emitter_clone.lock() {
+                                cb(ev);
+                            }
+                        };
+
+                        let mut proposal = initial_proposal;
+                        let mut created_dirs = Vec::new();
+                        if proposal.language == Language::Blood && !blood_ok {
+                            return Err((
+                                proposal,
+                                "blood compiler not installed on host".into(),
+                                created_dirs,
+                            ));
+                        }
+
+                        let mut attempt: u32 = 0;
+                        loop {
+                            if cancel_clone.load(Ordering::Relaxed) {
+                                return Err((proposal, "cancelled by user".into(), created_dirs));
+                            }
+
+                            let cand_dir =
+                                ws.join(format!("gen_{generation}_{}_r{attempt}", proposal.id));
+                            created_dirs.push(cand_dir.clone());
+                            let crate_name =
+                                format!("rf_g{}_{}", generation, proposal.id.to_lowercase());
+                            let src_file = match proposal.language {
+                                Language::Rust => cand_dir.join("src/main.rs"),
+                                Language::Blood => cand_dir.join("src/main.blood"),
+                            };
+
+                            match compile_candidate(
+                                &cand_dir,
+                                &crate_name,
+                                proposal.language,
+                                proposal.backend,
+                                &proposal.source_code,
+                                forge_ok,
+                            ) {
+                                Ok(artifact) => {
+                                    emit_local(ProgressEvent::CandidateCompiled {
+                                        generation,
+                                        id: proposal.id.clone(),
+                                        language: proposal.language.as_str().into(),
+                                        compiler_used: artifact.compiler_used.clone(),
+                                        compile_ms: artifact.compile_ms,
+                                    });
+
+                                    let gate1 =
+                                        oracle_ref.verify_gate1(&artifact.binary_path, corpus_ref);
+                                    if gate1.passed
+                                        || attempt >= max_repairs
+                                        || !ai_ref.has_live_llm()
+                                        || cancel_clone.load(Ordering::Relaxed)
+                                    {
+                                        return Ok(PreparedCandidate {
+                                            proposal,
+                                            artifact,
+                                            src_file,
+                                            gate1,
+                                            repair_attempts: attempt,
+                                            created_dirs,
+                                        });
+                                    }
+
+                                    // Gate 1 failed and we have repair turns remaining
+                                    let reason = gate1
+                                        .failure_reason
+                                        .clone()
+                                        .unwrap_or_else(|| "bit-for-bit divergence".into());
+                                    attempt += 1;
+                                    emit_local(ProgressEvent::CandidateRepairing {
+                                        generation,
+                                        id: proposal.id.clone(),
+                                        attempt,
+                                        reason: reason.clone(),
+                                    });
+
+                                    match repair_candidate(
+                                        ai_ref,
+                                        &proposal,
+                                        attempt,
+                                        "GATE_1_BIT_MISMATCH",
+                                        &reason,
+                                        gate1.shrunk_counterexample_hex.as_deref(),
+                                        base_code_ref,
+                                    ) {
+                                        Ok(fixed) => {
+                                            if validate_repair_identity(&proposal, &fixed).is_ok() {
+                                                proposal = fixed;
+                                            } else {
+                                                return Ok(PreparedCandidate {
+                                                    proposal,
+                                                    artifact,
+                                                    src_file,
+                                                    gate1,
+                                                    repair_attempts: attempt,
+                                                    created_dirs,
+                                                });
+                                            }
+                                        }
+                                        Err(_) => {
+                                            return Ok(PreparedCandidate {
+                                                proposal,
+                                                artifact,
+                                                src_file,
+                                                gate1,
+                                                repair_attempts: attempt,
+                                                created_dirs,
+                                            });
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    let err_str = err.to_string();
+                                    if attempt >= max_repairs
+                                        || !ai_ref.has_live_llm()
+                                        || cancel_clone.load(Ordering::Relaxed)
+                                    {
+                                        return Err((proposal, err_str, created_dirs));
+                                    }
+                                    attempt += 1;
+                                    emit_local(ProgressEvent::CandidateRepairing {
+                                        generation,
+                                        id: proposal.id.clone(),
+                                        attempt,
+                                        reason: "compile error".into(),
+                                    });
+                                    match repair_candidate(
+                                        ai_ref,
+                                        &proposal,
+                                        attempt,
+                                        "COMPILE_ERROR",
+                                        &err_str,
+                                        None,
+                                        base_code_ref,
+                                    ) {
+                                        Ok(fixed) => {
+                                            if validate_repair_identity(&proposal, &fixed).is_ok() {
+                                                proposal = fixed;
+                                            } else {
+                                                return Err((
+                                                    proposal,
+                                                    format!("{err_str} (repair drifted identity)"),
+                                                    created_dirs,
+                                                ));
+                                            }
+                                        }
+                                        Err(_) => return Err((proposal, err_str, created_dirs)),
+                                    }
+                                }
+                            }
+                        }
+                    }));
+                }
+
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("worker thread panicked"))
+                    .collect()
+            });
+
+        let mut gen_created_dirs: Vec<PathBuf> = Vec::new();
+        for res in results {
+            match res {
+                Ok(p) => {
+                    gen_created_dirs.extend(p.created_dirs.iter().cloned());
+                    prepared.push(p);
+                }
+                Err((prop, msg, dirs)) => {
+                    gen_created_dirs.extend(dirs.iter().cloned());
+                    compile_errors.push((prop, msg, dirs));
+                }
+            }
+        }
+
+        if is_cancelled() {
+            let keep_dirs: Vec<PathBuf> = beam.iter().filter_map(|b| b.work_dir.clone()).collect();
+            cleanup_losing_candidates(&gen_created_dirs, &keep_dirs);
+            return Err("Evolution cycle cancelled by user".into());
+        }
+
+        for (prop, msg, _) in compile_errors {
+            let _ = memory.record_dead_end(
+                &cfg.target_name,
+                prop.language.as_str(),
+                &prop.strategy,
+                &msg,
+                None,
+            );
+        }
+
+        // Phase B (Strictly Sequential): Isolated Gate 2 Benchmarking so hardware metrics never contend
+        let mut evaluated = Vec::with_capacity(prepared.len());
+        let prev_best_score = beam[0].score;
+        let prev_best_lang = beam[0].lang;
+
+        for prep in prepared {
+            if is_cancelled() {
+                let keep_dirs: Vec<PathBuf> =
+                    beam.iter().filter_map(|b| b.work_dir.clone()).collect();
+                cleanup_losing_candidates(&gen_created_dirs, &keep_dirs);
+                return Err("Evolution cycle cancelled by user".into());
+            }
+
+            let report = oracle.benchmark_gate2(
+                &prep.artifact.binary_path,
+                Some(&prep.artifact.work_dir),
+                prep.proposal.language,
+                prep.artifact.binary_bytes,
+                &corpus,
+                cfg.warmup_runs,
+                cfg.bench_runs,
+                &cfg.weights,
+                prep.gate1,
+                prep.artifact.budget_warnings.clone(),
+            );
+
+            let _ = memory.record_candidate(
+                run_id,
+                generation,
+                &prep.proposal.id,
+                prep.proposal.language.as_str(),
+                prep.proposal.backend.as_str(),
+                &prep.proposal.strategy,
+                report.gate1.passed,
+                report.score_delta,
+                report.telemetry.as_ref().map(|t| t.median_ms),
+                report.telemetry.as_ref().map(|t| t.hw.peak_rss_kb),
+                report.telemetry.as_ref().map(|t| t.binary_bytes),
+                &prep.proposal.source_code,
+            );
+
+            if !report.gate1.passed {
+                let _ = memory.record_dead_end(
+                    &cfg.target_name,
+                    prep.proposal.language.as_str(),
+                    &prep.proposal.strategy,
+                    report
+                        .gate1
+                        .failure_reason
+                        .as_deref()
+                        .unwrap_or("gate1 failed"),
+                    report.gate1.shrunk_counterexample_hex.as_deref(),
+                );
+            } else if let Some(tel) = &report.telemetry {
+                if report.score_delta > prev_best_score {
+                    let lat_pct = if oracle.baseline_telemetry.median_ms > 0.0 {
+                        (oracle.baseline_telemetry.median_ms - tel.median_ms)
+                            / oracle.baseline_telemetry.median_ms
+                            * 100.0
+                    } else {
+                        0.0
+                    };
+                    let rss_pct = if oracle.baseline_telemetry.hw.peak_rss_kb > 0 {
+                        (oracle.baseline_telemetry.hw.peak_rss_kb as f64
+                            - tel.hw.peak_rss_kb as f64)
+                            / oracle.baseline_telemetry.hw.peak_rss_kb as f64
+                            * 100.0
+                    } else {
+                        0.0
+                    };
+                    let _ = memory.record_verified_rule(
+                        &cfg.target_name,
+                        prev_best_lang.as_str(),
+                        prep.proposal.language.as_str(),
+                        &prep.proposal.strategy,
+                        &prep.proposal.hypothesis,
+                        report.score_delta,
+                        lat_pct,
+                        rss_pct,
+                    );
+                }
+
+                beam.push(BeamEntry {
+                    lang: prep.proposal.language,
+                    code: prep.proposal.source_code.clone(),
+                    score: report.score_delta,
+                    source_path: Some(prep.src_file.clone()),
+                    work_dir: Some(prep.artifact.work_dir.clone()),
+                    hw_digest: tel.hw.format_digest(),
+                });
+            }
+
+            let ev = EvaluatedCandidate {
+                proposal: prep.proposal,
+                compile_ms: prep.artifact.compile_ms,
+                compiler_used: prep.artifact.compiler_used,
+                repair_attempts: prep.repair_attempts,
+                report,
+            };
+            emit(ProgressEvent::CandidateEvaluated {
+                generation,
+                candidate: ev.clone(),
+            });
+            evaluated.push(ev);
+        }
+
+        // Keep top-K diverse beam sorted by score descending
+        beam.sort_by(|a, b| b.score.total_cmp(&a.score));
+        beam.dedup_by(|a, b| a.code == b.code && a.lang == b.lang);
+        beam.truncate(cfg.beam_width.max(1));
+
+        // Clean up losing candidate directories from this generation, keeping only winning beam dirs
+        let keep_dirs: Vec<PathBuf> = beam.iter().filter_map(|b| b.work_dir.clone()).collect();
+        cleanup_losing_candidates(&gen_created_dirs, &keep_dirs);
+
+        let gen_winner = evaluated
+            .iter()
+            .filter(|e| e.report.gate1.passed)
+            .max_by(|a, b| a.report.score_delta.total_cmp(&b.report.score_delta));
+
+        let winner_id = gen_winner.map(|w| w.proposal.id.clone());
+        let winner_score = gen_winner
+            .map(|w| w.report.score_delta)
+            .unwrap_or(beam[0].score);
+        let improvement = beam[0].score - prev_best_score;
+
+        let summary = GenerationSummary {
+            generation,
+            candidates: evaluated,
+            winner_id,
+            winner_score,
+        };
+        emit(ProgressEvent::GenerationFinished {
+            summary: summary.clone(),
+        });
+        history.push(summary);
+
+        if generation > 1 {
+            if improvement < cfg.convergence_min_delta {
+                stagnant_gens += 1;
+                if stagnant_gens >= CONVERGENCE_PATIENCE {
+                    break;
+                }
+            } else {
+                stagnant_gens = 0;
+            }
+        }
+    }
+
+    let best = &beam[0];
+    let outcome = LoopOutcome {
+        target_name: cfg.target_name.clone(),
+        toolchain,
+        baseline_sha256: oracle.expected_sha256,
+        baseline_ms: oracle.baseline_telemetry.median_ms,
+        baseline_rss_kb: oracle.baseline_telemetry.hw.peak_rss_kb,
+        baseline_bytes: oracle.baseline_telemetry.binary_bytes,
+        baseline_hw_digest,
+        generations: history,
+        best_score: best.score,
+        best_language: best.lang,
+        best_source_path: best.source_path.clone(),
+        best_source_code: Some(best.code.clone()),
+        token_usage: session_token_usage(),
+    };
+    emit(ProgressEvent::Completed(outcome.clone()));
+    Ok(outcome)
+}
+
+pub fn save_outcome_json(outcome: &LoopOutcome, out_path: &Path) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(outcome).map_err(|e| e.to_string())?;
+    fs::write(out_path, json).map_err(|e| e.to_string())
+}

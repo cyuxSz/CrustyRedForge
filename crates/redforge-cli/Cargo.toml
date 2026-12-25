@@ -1,0 +1,14 @@
+[package]
+name = "redforge-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "redforge"
+path = "src/main.rs"
+
+[dependencies]
+redforge-core = { path = "../redforge-core" }
+clap.workspace = true
+serde_json.workspace = true

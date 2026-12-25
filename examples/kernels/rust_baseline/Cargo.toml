@@ -1,0 +1,4 @@
+[package]
+name = "kv_hash_baseline"
+version = "1.0.1"
+edition = "2024"

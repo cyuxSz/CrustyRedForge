@@ -1,0 +1,16 @@
+# Generic target manifest template for CrustyRedForge
+# Add your own repositories and hot-path kernels below.
+
+[[target]]
+name = "example-rust-kernel"
+repo = "https://github.com/your-org/your-rust-project"
+language = "rust"
+kernel_entry = "examples/kernels/rust_baseline/src/main.rs"
+notes = "Replace with your target Rust crate and hot-path binary ABI adapter."
+
+[[target]]
+name = "example-mesh-kernel"
+repo = "https://github.com/your-org/your-3d-engine"
+language = "rust"
+kernel_entry = "examples/kernels/mesh_weld_kernel/src/main.rs"
+notes = "Example 3D vertex quantization and welding kernel."

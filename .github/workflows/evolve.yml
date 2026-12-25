@@ -1,0 +1,109 @@
+name: Redforge v1.0.2 Cloud Evolution & Differential CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      target_file:
+        description: "Target kernel source file (.rs or .blood)"
+        default: "examples/kernels/rust_baseline/src/main.rs"
+      generations:
+        description: "Number of evolutionary generations"
+        default: "2"
+      dry_run:
+        description: "Run offline deterministic dry-run (no LLM key needed)"
+        type: boolean
+        default: true
+
+jobs:
+  evolve-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system tools (Clang, LLD, GNU time)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld time
+
+      - name: Cache Forge BLAKE3 store, Blood store & Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.forge/store
+            ~/.blood
+            ~/.cargo/registry
+          key: redforge-v102-${{ runner.os }}-${{ hashFiles('Cargo.toml') }}
+          restore-keys: redforge-v102-${{ runner.os }}-
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Blood v0.0.22
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.22/tools/install/install.sh
+          sh install.sh --version 0.0.22
+          echo "$HOME/.blood/bin" >> $GITHUB_PATH
+
+      - name: Install Forge compiler
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh
+          echo "$HOME/.forge/bin" >> $GITHUB_PATH
+
+      - name: Run Unit + E2E Integration Tests
+        run: cargo test -p redforge-core
+
+      - name: Build redforge-cli
+        run: |
+          if command -v forge >/dev/null 2>&1; then
+            forge build --release -p redforge-cli || cargo build --release -p redforge-cli
+          else
+            cargo build --release -p redforge-cli
+          fi
+
+      - name: Doctor check
+        run: ./target/release/redforge doctor
+
+      - name: Verify Blood v0.0.22 candidate bit-exact against Rust baseline
+        run: |
+          ./target/release/redforge evaluate \
+            --baseline examples/kernels/rust_baseline/src/main.rs \
+            --candidate examples/kernels/blood_candidate/src/main.blood \
+            --backend blood \
+            --bench-runs 5
+
+      - name: Run Evolutionary Verification & Benchmark Loop
+        env:
+          REDFORGE_PROVIDER: ${{ secrets.REDFORGE_PROVIDER }}
+          REDFORGE_API_URL: ${{ secrets.REDFORGE_API_URL }}
+          REDFORGE_API_KEY: ${{ secrets.REDFORGE_API_KEY }}
+          REDFORGE_MODEL: ${{ secrets.REDFORGE_MODEL }}
+        run: |
+          DRY_FLAG=""
+          if [ "${{ github.event_name != 'workflow_dispatch' || inputs.dry_run == true }}" = "true" ] || [ -z "$REDFORGE_API_KEY" ]; then
+            DRY_FLAG="--dry-run"
+          fi
+          ./target/release/redforge evolve \
+            --target "${{ inputs.target_file || 'examples/kernels/rust_baseline/src/main.rs' }}" \
+            --name "ci_kernel" \
+            --generations "${{ inputs.generations || '2' }}" \
+            --max-repairs 2 \
+            --bench-runs 7 \
+            --db redforge_memory.db \
+            --report-json redforge_report.json \
+            --export-champion exported_champion.rs \
+            $DRY_FLAG
+
+      - name: Print SQLite Evolutionary Memory
+        run: ./target/release/redforge memory --db redforge_memory.db
+
+      - name: Upload Report, Champion & SQLite Knowledge Base
+        uses: actions/upload-artifact@v4
+        with:
+          name: redforge-v102-artifacts
+          path: |
+            redforge_report.json
+            redforge_memory.db
+            exported_champion.rs

@@ -1,0 +1,50 @@
+# REDFORGE v1.0.2 — Mandatory Agent Contract (`Rust ⇄ Blood`)
+
+You are operating inside **REDFORGE**, an automated evolutionary superoptimization engine bridging:
+- **Blood (`v0.0.22`)**: architectural exploration without lifetime ceremony, compile-time ownership, zero `unsafe`, typed effects (`needs`/`provide`), `@budget`, `blood check` (~0.2s incremental), `blood profile --release --alloc --no-checksum` (PMU), and `pkg/verify` (`std.Tape`).
+- **Rust + Forge (`v0.2.3`)**: zero-LLVM native codegen (`forge build --release`) + LLVM cross-check (`forge build --release --llvm`), sharing `~/.forge/store` (BLAKE3 CoW cache) and `forge size`.
+
+## Non-Negotiable Rules for Every Candidate
+
+1. **Bit-for-Bit Determinism (Gate 1 — Hard Fail):**
+   - Every candidate MUST emit **byte-identical stdout** against the baseline oracle across all boundary, property-based, and fuzzing frames.
+   - NEVER strip edge cases, bounds checks, validation, or overflow semantics to win latency.
+   - Any single byte divergence triggers automatic rejection + delta-debugging input shrinking + optional targeted repair turn.
+   - Hot path MUST be strictly pure: no `SystemTime::now`, no `Instant::now`, no unseeded RNG, no ambient filesystem/network I/O.
+
+2. **Mandatory Framed Binary ABI (`contracts/abi_spec.md`):**
+   - Loop reading `stdin` until clean EOF:
+     - Read `u32` little-endian length `N`
+     - Read `N` raw payload bytes
+   - Compute deterministic output bytes `out`
+   - Write to `stdout`:
+     - Write `u32` little-endian length `out.len()`
+     - Write `out` raw bytes
+   - Flush `stdout` before exiting with code `0`.
+
+3. **Zero-Allocation & Mechanical Sympathy:**
+   - Do NOT silence the borrow checker with `.clone()`, `Arc<Mutex<_>>`, `RefCell`, or per-frame `Vec<String>` allocations.
+   - Favor flat contiguous slices, Structure-of-Arrays (SoA), index arenas, reusable scratch buffers, pre-sized buffered I/O, and branchless / SIMD-friendly loops.
+   - Rust candidates MUST include `#![forbid(unsafe_code)]` (also enforced via `RUSTFLAGS="-F unsafe-code"`) unless explicitly unlocked.
+   - Blood candidates MUST pass `blood check`, declare effects explicitly, and respect `@budget` diagnostics when present.
+
+4. **Blood `v0.0.22` Critical Syntax Rules (Compile on First Try):**
+   - **Manifest (`package.blood`, NOT `blood.toml`):** `Package { name: "..." version: "0.1.0" src: "src" entry: "<ns>.main" }`. Every `src/main.blood` MUST start with `namespace <ns>` matching `entry`.
+   - **No `import` statements:** use full qualified paths (`std.sys.Stdio`, `std.bytes.Bytes`, `std.bytes.Reader`, `std.collections.Vec`).
+   - **No `as` casts:** use explicit conversion methods (`.to_u8()`, `.to_u32()`, `.to_u64()`, `.to_i64()`, `.to_usize()`).
+   - **Overflow checks stay ON in `--release`:** annotate wrapping hash/math functions with `@overflow(wrap)` instead of relying on unchecked wrap.
+   - **`@budget(max_heap_allocs: 0)` disables inlining:** place `@budget` on test wrappers or entry harnesses, NEVER on inner hot leaf functions.
+   - **Avoid accidental clones:** `Vec.get(i)` clones elements; borrow with `v[i]` or `v.get_view(i)`.
+   - **Raw binary ABI I/O:** read with `std.sys.Stdio.read_all_bytes(cap)?`, parse with `std.bytes.Reader.new(raw.view_of())` (`u32_le()`, `take(n)`), build output with `std.bytes.Bytes.with_capacity(n)` (`push_u32_le`, `push_u64_le`), write with `std.sys.Stdio.write_out(out.view_of())?`.
+   - **Entry signature:** `pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError }`.
+   - **Static linting (optional):** `bandage` (`anveld-dev/bandage`) can analyze Blood workspaces offline (~0.2s) for dead code, unused deps, and cycles.
+
+5. **Strict Output Contract (`contracts/target_contract.schema.json`):**
+   - Output STRICT JSON only (no markdown prose outside the JSON object when called via LLM API).
+   - Required fields per candidate: `id` (`P1`, `P2`, ...), `language`, `backend`, `strategy`, `hypothesis`, `invariants`, `source_code`.
+   - During a **repair turn**, return a single candidate JSON object with the same `(id, language, backend)` fixing the reported compiler error or shrunk counterexample without dropping invariants.
+
+6. **Evolutionary Memory Discipline:**
+   - Read `verified_rules` and `dead_ends` from SQLite before proposing candidates.
+   - NEVER repeat a strategy listed in `dead_ends` unless you explicitly fix the shrunk counterexample.
+   - Use the hardware profiler digest (`median_ms`, `p95_ms`, `peak_rss_kb`, `page_faults`, `instructions`, `cache_misses`, `branch_misses`, `blood_profile`, `@budget`, `binary_bytes`) to justify every mutation.

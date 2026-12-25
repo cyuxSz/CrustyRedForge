@@ -1,0 +1,551 @@
+#![forbid(unsafe_code)]
+
+use crate::ai_client::AiConfig;
+use crate::compiler::{ToolchainStatus, compile_candidate};
+use crate::contract::{Backend, CandidateProposal, Language, validate_candidate};
+use crate::corpus::{Corpus, CorpusConfig};
+use crate::loop_engine::{LoopConfig, run_evolution_loop};
+use crate::memory::EvolutionaryMemory;
+use crate::oracle::{BaselineOracle, ScoreWeights, sha256_hex};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static MCP_CALL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct CachedOracle {
+    base_lang: Language,
+    corpus: Corpus,
+    oracle: BaselineOracle,
+}
+
+#[derive(Default)]
+pub struct McpServerState {
+    oracle_cache: HashMap<(String, String), CachedOracle>,
+    toolchain: Option<ToolchainStatus>,
+    pub cache_hits: u64,
+}
+
+impl McpServerState {
+    fn toolchain(&mut self) -> ToolchainStatus {
+        self.toolchain
+            .get_or_insert_with(ToolchainStatus::detect)
+            .clone()
+    }
+}
+
+/// JSON-RPC 2.0 Model Context Protocol (MCP) stdio server with full SQLite memory persistence.
+/// Allows Antigravity, Gemini CLI, or Claude Code to run bit-exact Rust <-> Blood evaluations directly.
+pub fn run_mcp_stdio_server(default_db: PathBuf) -> io::Result<()> {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout().lock();
+    let mut state = McpServerState::default();
+
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(resp) = handle_jsonrpc_line(&line, &default_db, &mut state) {
+            writeln!(stdout, "{resp}")?;
+            stdout.flush()?;
+        }
+    }
+    Ok(())
+}
+
+/// Processes a single JSON-RPC 2.0 line. Returns `None` for notifications (no `"id"` field)
+/// in strict compliance with the JSON-RPC 2.0 specification.
+pub fn handle_jsonrpc_line(
+    line: &str,
+    default_db: &Path,
+    state: &mut McpServerState,
+) -> Option<Value> {
+    let req: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(e) => {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": format!("Parse error: {e}") }
+            }));
+        }
+    };
+
+    // JSON-RPC 2.0: any incoming message without an `id` field is a notification and MUST NOT receive a response.
+    let id = req.get("id")?.clone();
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    let resp = match method {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "redforge-mcp", "version": "1.0.2" }
+            }
+        }),
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": [
+                    {
+                        "name": "redforge_doctor",
+                        "description": "Detect installed Blood v0.0.22, Forge, Cargo, perf, GNU time, and Windows RSS support.",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "redforge_evaluate_candidate",
+                        "description": "Compile a Rust (Forge/LLVM) or Blood candidate, benchmark it bit-for-bit against a baseline kernel, and persist results/rules/dead_ends to SQLite memory.",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["baseline_path", "candidate_code", "language", "backend"],
+                            "properties": {
+                                "baseline_path": { "type": "string" },
+                                "candidate_code": { "type": "string" },
+                                "language": { "type": "string", "enum": ["rust", "blood"] },
+                                "backend": { "type": "string", "enum": ["forge", "llvm", "blood"] },
+                                "target_name": { "type": "string", "default": "mcp_kernel" },
+                                "strategy": { "type": "string", "default": "mcp_candidate" },
+                                "hypothesis": { "type": "string", "default": "Agent-proposed optimization via MCP" },
+                                "db_path": { "type": "string" },
+                                "record_memory": { "type": "boolean", "default": true }
+                            }
+                        }
+                    },
+                    {
+                        "name": "redforge_run_evolve",
+                        "description": "Run a multi-generation evolutionary cycle on a target kernel and persist all findings to SQLite.",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["target_path"],
+                            "properties": {
+                                "target_path": { "type": "string" },
+                                "target_name": { "type": "string", "default": "mcp_evolve" },
+                                "generations": { "type": "integer", "default": 2 },
+                                "dry_run": { "type": "boolean", "default": true },
+                                "candidates_file": { "type": "string" },
+                                "db_path": { "type": "string" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "redforge_record_rule",
+                        "description": "Explicitly record a verified cross-language optimization rule into SQLite evolutionary memory.",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["target_name", "from_lang", "to_lang", "strategy", "hypothesis", "score_delta"],
+                            "properties": {
+                                "target_name": { "type": "string" },
+                                "from_lang": { "type": "string" },
+                                "to_lang": { "type": "string" },
+                                "strategy": { "type": "string" },
+                                "hypothesis": { "type": "string" },
+                                "score_delta": { "type": "number" },
+                                "latency_delta_pct": { "type": "number", "default": 0.0 },
+                                "rss_delta_pct": { "type": "number", "default": 0.0 },
+                                "db_path": { "type": "string" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "redforge_query_memory",
+                        "description": "Read top verified optimization rules and known dead ends from SQLite evolutionary memory.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "db_path": { "type": "string" },
+                                "limit": { "type": "integer", "default": 10 }
+                            }
+                        }
+                    }
+                ]
+            }
+        }),
+        "tools/call" => {
+            let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let result_val = dispatch_tool(tool_name, &args, default_db, state);
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": serde_json::to_string_pretty(&result_val).unwrap_or_default() }]
+                }
+            })
+        }
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("Method not found: {method}") }
+        }),
+    };
+
+    Some(resp)
+}
+
+fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpServerState) -> Value {
+    let resolve_db = |a: &Value| -> PathBuf {
+        a.get("db_path")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_db.to_path_buf())
+    };
+
+    match name {
+        "redforge_doctor" => serde_json::to_value(state.toolchain()).unwrap_or(json!({})),
+        "redforge_query_memory" => {
+            let db = resolve_db(args);
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
+            match EvolutionaryMemory::open(&db) {
+                Ok(mem) => json!({
+                    "db_path": db,
+                    "verified_rules": mem.top_rules(limit).unwrap_or_default(),
+                    "dead_ends": mem.recent_dead_ends(limit).unwrap_or_default()
+                }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+        "redforge_record_rule" => {
+            let db = resolve_db(args);
+            let target_name = args
+                .get("target_name")
+                .and_then(Value::as_str)
+                .unwrap_or("mcp");
+            let from_lang = args
+                .get("from_lang")
+                .and_then(Value::as_str)
+                .unwrap_or("rust");
+            let to_lang = args
+                .get("to_lang")
+                .and_then(Value::as_str)
+                .unwrap_or("rust");
+            let strategy = args
+                .get("strategy")
+                .and_then(Value::as_str)
+                .unwrap_or("manual");
+            let hypothesis = args.get("hypothesis").and_then(Value::as_str).unwrap_or("");
+            let score_delta = args
+                .get("score_delta")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let lat_pct = args
+                .get("latency_delta_pct")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let rss_pct = args
+                .get("rss_delta_pct")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+
+            match EvolutionaryMemory::open(&db).and_then(|m| {
+                m.record_verified_rule(
+                    target_name,
+                    from_lang,
+                    to_lang,
+                    strategy,
+                    hypothesis,
+                    score_delta,
+                    lat_pct,
+                    rss_pct,
+                )
+            }) {
+                Ok(()) => json!({ "ok": true, "db_path": db }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+        "redforge_run_evolve" => {
+            let Some(target_path) = args.get("target_path").and_then(Value::as_str) else {
+                return json!({ "error": "missing target_path" });
+            };
+            let target = PathBuf::from(target_path);
+            let target_name = args
+                .get("target_name")
+                .and_then(Value::as_str)
+                .unwrap_or("mcp_evolve")
+                .to_string();
+            let generations = args.get("generations").and_then(Value::as_u64).unwrap_or(2) as u32;
+            let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
+            let candidates_file = args
+                .get("candidates_file")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+            let db = resolve_db(args);
+            let seq = MCP_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
+
+            let cfg = LoopConfig {
+                target_name,
+                baseline_language: Language::from_path(&target),
+                baseline_source: target,
+                workspace_dir: PathBuf::from(format!(
+                    ".redforge_mcp_tmp/evolve_{}_{}",
+                    std::process::id(),
+                    seq
+                )),
+                memory_db: db,
+                generations,
+                beam_width: 2,
+                max_repair_attempts: 2,
+                convergence_min_delta: 1.5,
+                warmup_runs: 1,
+                bench_runs: 5,
+                bench_scale: 1,
+                timeout_ms: 15_000,
+                corpus: CorpusConfig::default(),
+                weights: ScoreWeights::default(),
+            };
+            let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
+            match run_evolution_loop(&cfg, &ai_cfg) {
+                Ok(outcome) => serde_json::to_value(outcome).unwrap_or(json!({})),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+        "redforge_evaluate_candidate" => {
+            let Some(base_path) = args.get("baseline_path").and_then(Value::as_str) else {
+                return json!({ "error": "missing baseline_path" });
+            };
+            let Some(code) = args.get("candidate_code").and_then(Value::as_str) else {
+                return json!({ "error": "missing candidate_code" });
+            };
+            let lang = match args
+                .get("language")
+                .and_then(Value::as_str)
+                .unwrap_or("rust")
+            {
+                "blood" => Language::Blood,
+                _ => Language::Rust,
+            };
+            let backend = match args
+                .get("backend")
+                .and_then(Value::as_str)
+                .unwrap_or("forge")
+            {
+                "blood" => Backend::Blood,
+                "llvm" => Backend::Llvm,
+                _ => Backend::Forge,
+            };
+            let target_name = args
+                .get("target_name")
+                .and_then(Value::as_str)
+                .unwrap_or("mcp_kernel");
+            let strategy = args
+                .get("strategy")
+                .and_then(Value::as_str)
+                .unwrap_or("mcp_candidate");
+            let hypothesis = args
+                .get("hypothesis")
+                .and_then(Value::as_str)
+                .unwrap_or("Agent-proposed optimization via MCP");
+            let record_memory = args
+                .get("record_memory")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let db = resolve_db(args);
+
+            // Mandatory contract & security validation BEFORE compiling untrusted MCP code
+            let proposal = CandidateProposal {
+                id: "P1".into(),
+                language: lang,
+                backend,
+                strategy: strategy.to_string(),
+                hypothesis: hypothesis.to_string(),
+                invariants: vec!["bit-exact ABI".into()],
+                source_code: code.to_string(),
+            };
+            if let Err(err) = validate_candidate(&proposal, false) {
+                return json!({
+                    "error": format!("candidate rejected by contract validator: {err}"),
+                    "contract_violation": true
+                });
+            }
+
+            let tc = state.toolchain();
+            let ws = PathBuf::from(".redforge_mcp_tmp");
+            let base_src = match std::fs::read_to_string(base_path) {
+                Ok(s) => s,
+                Err(e) => return json!({ "error": format!("read baseline failed: {e}") }),
+            };
+            let base_hash = sha256_hex(base_src.as_bytes());
+            let cache_key = (base_path.to_string(), base_hash.clone());
+            let oracle_cached = if state.oracle_cache.contains_key(&cache_key) {
+                state.cache_hits += 1;
+                true
+            } else {
+                let base_lang = Language::from_path(Path::new(base_path));
+                let base_backend = match base_lang {
+                    Language::Rust => Backend::Forge,
+                    Language::Blood => Backend::Blood,
+                };
+                let base_dir = ws.join(format!("baseline_{}", &base_hash[..12]));
+                let base_art = match compile_candidate(
+                    &base_dir,
+                    "mcp_baseline",
+                    base_lang,
+                    base_backend,
+                    &base_src,
+                    tc.forge_available,
+                ) {
+                    Ok(a) => a,
+                    Err(e) => return json!({ "error": format!("baseline compile failed: {e}") }),
+                };
+
+                let corpus = Corpus::generate(&CorpusConfig::default());
+                let oracle = match BaselineOracle::establish(
+                    &base_art.binary_path,
+                    Some(&base_art.work_dir),
+                    base_lang,
+                    base_art.binary_bytes,
+                    &corpus,
+                    1,
+                    5,
+                    15_000,
+                ) {
+                    Ok(o) => o,
+                    Err(e) => return json!({ "error": format!("oracle failed: {e}") }),
+                };
+                state.oracle_cache.insert(
+                    cache_key.clone(),
+                    CachedOracle {
+                        base_lang,
+                        corpus,
+                        oracle,
+                    },
+                );
+                false
+            };
+
+            let Some(cached) = state.oracle_cache.get(&cache_key) else {
+                return json!({ "error": "internal oracle cache error" });
+            };
+
+            let mem_opt = if record_memory {
+                EvolutionaryMemory::open(&db).ok()
+            } else {
+                None
+            };
+
+            let call_seq = MCP_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
+            let cand_dir = ws.join(format!("cand_{}_{}", std::process::id(), call_seq));
+            let cand_crate = format!("mcp_cand_{call_seq}");
+            let cand_art = match compile_candidate(
+                &cand_dir,
+                &cand_crate,
+                lang,
+                backend,
+                code,
+                tc.forge_available,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&cand_dir);
+                    let msg = format!("candidate compile failed: {e}");
+                    if let Some(mem) = &mem_opt {
+                        let _ =
+                            mem.record_dead_end(target_name, lang.as_str(), strategy, &msg, None);
+                    }
+                    return json!({ "error": msg, "persisted_to_memory": mem_opt.is_some() });
+                }
+            };
+
+            let report = cached.oracle.evaluate_candidate(
+                &cand_art.binary_path,
+                Some(&cand_art.work_dir),
+                lang,
+                cand_art.binary_bytes,
+                &cached.corpus,
+                1,
+                5,
+                &ScoreWeights::default(),
+                cand_art.budget_warnings.clone(),
+            );
+            let _ = std::fs::remove_dir_all(&cand_dir);
+
+            let mut persisted = false;
+            if let Some(mem) = &mem_opt
+                && let Ok(run_id) = mem.start_run(
+                    target_name,
+                    &cached.oracle.expected_sha256,
+                    cached.oracle.baseline_telemetry.median_ms,
+                    cached.oracle.baseline_telemetry.hw.peak_rss_kb,
+                    cached.oracle.baseline_telemetry.binary_bytes,
+                )
+            {
+                let _ = mem.record_candidate(
+                    run_id,
+                    1,
+                    "MCP",
+                    lang.as_str(),
+                    backend.as_str(),
+                    strategy,
+                    report.gate1.passed,
+                    report.score_delta,
+                    report.telemetry.as_ref().map(|t| t.median_ms),
+                    report.telemetry.as_ref().map(|t| t.hw.peak_rss_kb),
+                    report.telemetry.as_ref().map(|t| t.binary_bytes),
+                    code,
+                );
+                if !report.gate1.passed {
+                    let _ = mem.record_dead_end(
+                        target_name,
+                        lang.as_str(),
+                        strategy,
+                        report
+                            .gate1
+                            .failure_reason
+                            .as_deref()
+                            .unwrap_or("gate1 failed"),
+                        report.gate1.shrunk_counterexample_hex.as_deref(),
+                    );
+                } else if report.score_delta > 0.0
+                    && let Some(tel) = &report.telemetry
+                {
+                    let lat_pct = if cached.oracle.baseline_telemetry.median_ms > 0.0 {
+                        (cached.oracle.baseline_telemetry.median_ms - tel.median_ms)
+                            / cached.oracle.baseline_telemetry.median_ms
+                            * 100.0
+                    } else {
+                        0.0
+                    };
+                    let rss_pct = if cached.oracle.baseline_telemetry.hw.peak_rss_kb > 0 {
+                        (cached.oracle.baseline_telemetry.hw.peak_rss_kb as f64
+                            - tel.hw.peak_rss_kb as f64)
+                            / cached.oracle.baseline_telemetry.hw.peak_rss_kb as f64
+                            * 100.0
+                    } else {
+                        0.0
+                    };
+                    let _ = mem.record_verified_rule(
+                        target_name,
+                        cached.base_lang.as_str(),
+                        lang.as_str(),
+                        strategy,
+                        hypothesis,
+                        report.score_delta,
+                        lat_pct,
+                        rss_pct,
+                    );
+                }
+                persisted = true;
+            }
+
+            json!({
+                "compiler_used": cand_art.compiler_used,
+                "compile_ms": cand_art.compile_ms,
+                "baseline_sha256": cached.oracle.expected_sha256,
+                "baseline_ms": cached.oracle.baseline_telemetry.median_ms,
+                "oracle_cached": oracle_cached,
+                "persisted_to_memory": persisted,
+                "report": report
+            })
+        }
+        _ => json!({ "error": format!("unknown tool: {name}") }),
+    }
+}
