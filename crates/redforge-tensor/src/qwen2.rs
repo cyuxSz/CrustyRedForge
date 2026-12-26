@@ -1255,16 +1255,79 @@ impl Qwen2Model {
         path: Path<'s>,
         pool: Option<&Pool<'s>>,
     ) -> Result<Vec<f32>, String> {
+        if tokens.is_empty() {
+            return Err("empty batch".into());
+        }
+        if cache.len + tokens.len() > cache.max_len {
+            return Err("KV cache is full".into());
+        }
+        let pos0 = cache.len;
+        let slots: Vec<(usize, usize)> = (0..tokens.len()).map(|p| (0, pos0 + p)).collect();
+        let mut out = self.batch_impl(
+            tokens,
+            &mut [cache],
+            &slots,
+            &[tokens.len() - 1],
+            path,
+            pool,
+        )?;
+        cache.len += tokens.len();
+        Ok(out.pop().unwrap_or_default())
+    }
+
+    /// One decode step for several sequences at once: `tokens[i]` goes at the next position of
+    /// `caches[i]`, and the logits of every sequence come back in order. Each weight row (the
+    /// head included) is read once per step for all of them instead of once per sequence, the
+    /// same way [`Self::prefill`] batches a prompt. Bit-exact with [`Self::forward`] on each
+    /// sequence alone.
+    pub fn decode_batch<'s>(
+        &'s self,
+        tokens: &[usize],
+        caches: &mut [&mut KvCache],
+        path: Path<'s>,
+        pool: Option<&Pool<'s>>,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        if tokens.is_empty() || tokens.len() != caches.len() {
+            return Err("one token per cache is needed".into());
+        }
+        if caches.iter().any(|c| c.len >= c.max_len) {
+            return Err("KV cache is full".into());
+        }
+        let slots: Vec<(usize, usize)> =
+            caches.iter().enumerate().map(|(i, c)| (i, c.len)).collect();
+        let heads: Vec<usize> = (0..tokens.len()).collect();
+        let out = self.batch_impl(tokens, caches, &slots, &heads, path, pool)?;
+        for c in caches.iter_mut() {
+            c.len += 1;
+        }
+        Ok(out)
+    }
+
+    /// Runs `tokens` as one batch: token `p` goes to `caches[slots[p].0]` at position
+    /// `slots[p].1`, and the logits of the rows in `heads` are returned. Callers check capacity
+    /// and advance `len`.
+    fn batch_impl<'s>(
+        &'s self,
+        tokens: &[usize],
+        caches: &mut [&mut KvCache],
+        slots: &[(usize, usize)],
+        heads: &[usize],
+        path: Path<'s>,
+        pool: Option<&Pool<'s>>,
+    ) -> Result<Vec<Vec<f32>>, String> {
         let c = &self.cfg;
         let n = tokens.len();
-        if n == 0 {
-            return Err("empty batch".into());
+        if n == 0 || slots.len() != n || heads.iter().any(|h| *h >= n) {
+            return Err("empty or inconsistent batch".into());
         }
         if let Some(t) = tokens.iter().find(|t| **t >= c.vocab) {
             return Err(format!("token {t} is outside the vocabulary"));
         }
-        if cache.len + n > cache.max_len {
-            return Err("KV cache is full".into());
+        if slots
+            .iter()
+            .any(|(ci, pos)| *ci >= caches.len() || *pos >= caches[*ci].max_len)
+        {
+            return Err("batch slot outside its cache".into());
         }
         let mm = |m: MatRef<'s>,
                   xs: &[f32],
@@ -1281,7 +1344,6 @@ impl Qwen2Model {
             Path::Optimized(_) | Path::Mixed(_) => Some(quantize_row_q8_0(x)),
             Path::Reference => None,
         };
-        let pos0 = cache.len;
         let (dim, kv_dim, ffn) = (c.dim, c.n_kv_head * c.head_dim, c.ffn_dim);
         let mut x = vec![0.0f32; n * dim];
         for (p, t) in tokens.iter().enumerate() {
@@ -1295,7 +1357,7 @@ impl Qwen2Model {
         let mut o = vec![0.0f32; n * dim];
         let mut gate = vec![0.0f32; n * ffn];
         let mut up = vec![0.0f32; n * ffn];
-        let mut scores = vec![0.0f32; pos0 + n];
+        let mut scores = vec![0.0f32; slots.iter().map(|s| s.1 + 1).max().unwrap_or(1)];
         for (li, l) in self.layers.iter().enumerate() {
             for p in 0..n {
                 rmsnorm(
@@ -1309,22 +1371,22 @@ impl Qwen2Model {
             mm(l.wq.get()?, &h, hq.as_deref(), n, path, &mut q);
             mm(l.wk.get()?, &h, hq.as_deref(), n, path, &mut k);
             mm(l.wv.get()?, &h, hq.as_deref(), n, path, &mut v);
-            for p in 0..n {
+            for (p, &(ci, pos)) in slots.iter().enumerate() {
                 self.qkv_post(
                     li,
-                    pos0 + p,
+                    pos,
                     &mut q[p * dim..(p + 1) * dim],
                     &mut k[p * kv_dim..(p + 1) * kv_dim],
                     &mut v[p * kv_dim..(p + 1) * kv_dim],
-                    cache,
+                    caches[ci],
                 );
             }
-            for p in 0..n {
+            for (p, &(ci, pos)) in slots.iter().enumerate() {
                 self.attend(
                     li,
-                    pos0 + p,
+                    pos,
                     &q[p * dim..(p + 1) * dim],
-                    cache,
+                    caches[ci],
                     &mut scores,
                     &mut att[p * dim..(p + 1) * dim],
                 );
@@ -1362,21 +1424,27 @@ impl Qwen2Model {
                 *a += b;
             }
         }
-        let last = x[(n - 1) * dim..].to_vec();
-        let mut xl = vec![0.0f32; dim];
-        rmsnorm(&last, &self.out_norm, c.rms_eps, &mut xl);
+        let nh = heads.len();
+        let mut xl = vec![0.0f32; nh * dim];
+        for (j, &p) in heads.iter().enumerate() {
+            rmsnorm(
+                &x[p * dim..(p + 1) * dim],
+                &self.out_norm,
+                c.rms_eps,
+                &mut xl[j * dim..(j + 1) * dim],
+            );
+        }
         let head = self.head();
-        let mut logits = vec![0.0f32; c.vocab];
+        let mut logits = vec![0.0f32; nh * c.vocab];
         mm(
             MatRef::Borrowed(head),
             &xl,
             quant(&xl).as_deref(),
-            1,
+            nh,
             path,
             &mut logits,
         );
-        cache.len += n;
-        Ok(logits)
+        Ok(logits.chunks(c.vocab).map(<[f32]>::to_vec).collect())
     }
 
     /// Weight bytes held in RAM.
@@ -2996,6 +3064,57 @@ mod tests {
         std::fs::write(root.join("tensor_benchmark_report.md"), report + &section).unwrap();
     }
 
+    #[test]
+    fn decode_batch_is_bit_exact_with_each_sequence_alone() {
+        let (m, _) = load_tiny();
+        let be = CpuSwarBackend;
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let prompts: [&[usize]; 3] = [&[5, 17, 33], &[2], &[64, 90, 11, 40, 1]];
+        for path in [Path::Reference, Path::Optimized(&be), Path::Mixed(&be)] {
+            let mut alone: Vec<KvCache> = prompts.iter().map(|_| m.new_cache(9)).collect();
+            let mut batch: Vec<KvCache> = prompts.iter().map(|_| m.new_cache(9)).collect();
+            for (i, pr) in prompts.iter().enumerate() {
+                m.prefill(pr, &mut alone[i], path, None).unwrap();
+                m.prefill(pr, &mut batch[i], path, None).unwrap();
+            }
+            for step in 0..3usize {
+                let toks: Vec<usize> = (0..3).map(|i| (step * 31 + i * 7 + 3) % 96).collect();
+                let expect: Vec<Vec<f32>> = toks
+                    .iter()
+                    .zip(alone.iter_mut())
+                    .map(|(t, c)| m.forward(*t, c, path).unwrap())
+                    .collect();
+                let mut refs: Vec<&mut KvCache> = batch.iter_mut().collect();
+                let got = if step == 1 {
+                    with_pool(3, |pool| m.decode_batch(&toks, &mut refs, path, Some(pool)))
+                } else {
+                    m.decode_batch(&toks, &mut refs, path, None)
+                }
+                .unwrap();
+                for (a, b) in expect.iter().zip(&got) {
+                    assert_eq!(bits(a), bits(b));
+                }
+            }
+            // Forks of one shared prefix decode together too.
+            let shared = Arc::new({
+                let mut c = m.new_cache(3);
+                m.prefill(&[8, 9, 10], &mut c, path, None).unwrap();
+                c
+            });
+            let mut f: Vec<KvCache> = (0..2).map(|_| KvCache::fork(&shared, 1).unwrap()).collect();
+            let mut refs: Vec<&mut KvCache> = f.iter_mut().collect();
+            let got = m.decode_batch(&[1, 2], &mut refs, path, None).unwrap();
+            let mut solo = m.new_cache(4);
+            m.prefill(&[8, 9, 10], &mut solo, path, None).unwrap();
+            assert_eq!(bits(&got[1]), bits(&m.forward(2, &mut solo, path).unwrap()));
+            // Full caches and mismatched lengths are errors.
+            let mut refs: Vec<&mut KvCache> = f.iter_mut().collect();
+            assert!(m.decode_batch(&[1, 2], &mut refs, path, None).is_err());
+            assert!(m.decode_batch(&[1], &mut refs, path, None).is_err());
+            assert!(m.decode_batch(&[], &mut [], path, None).is_err());
+        }
+    }
+
     /// Real model run: `models/real.gguf` (Qwen2.5-0.5B-Instruct Q4_0) in the workspace root.
     /// Writes `tensor_benchmark_report.md` there. Skips when the file is absent.
     #[test]
@@ -3392,67 +3511,101 @@ mod tests {
         println!("{embd_section}");
         // Shared prompt prefix, same run: N sequences continue one long prompt. Private caches
         // each prefill the prompt and keep their own copy; forks of one shared cache prefill it
-        // once and keep only their tails. Lossless: tail logits must match bit for bit.
+        // once and keep only their tails; the last mode also decodes the N tails together, one
+        // batched step for all of them. Lossless: tail logits must match bit for bit.
         let plen = long_ids.len().min(128);
         let prefix_ids = &long_ids[..plen];
-        let tails: Vec<&[usize]> = ab_seqs
+        let tl = ab_seqs
             .iter()
             .take(4)
-            .map(|s| &s[..s.len().min(8)])
-            .collect();
-        let tail_tokens: usize = tails.iter().map(|t| t.len()).sum();
-        let (priv_hash, priv_bytes, priv_secs, sh_hash, sh_bytes, sh_secs) = with_pool(0, |pool| {
-            let path = Path::Optimized(&backend);
-            let hash_into = |h: &mut u64, v: Vec<f32>| {
-                for x in v {
-                    *h = (*h ^ u64::from(x.to_bits())).wrapping_mul(0x0100_0000_01b3);
+            .map(Vec::len)
+            .min()
+            .unwrap_or(0)
+            .min(8);
+        let tails: Vec<&[usize]> = ab_seqs.iter().take(4).map(|s| &s[..tl]).collect();
+        let tail_tokens = tl * tails.len();
+        let fnv = |h: &mut u64, v: &[f32]| {
+            for x in v {
+                *h = (*h ^ u64::from(x.to_bits())).wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        let seed = 0xcbf2_9ce4_8422_2325u64;
+        let (priv_h, priv_bytes, priv_secs, sh_h, sh_bytes, sh_secs, bt_h, bt_secs) =
+            with_pool(0, |pool| {
+                let path = Path::Optimized(&backend);
+                let t0 = std::time::Instant::now();
+                let (mut ph, mut pb) = (vec![seed; tails.len()], 0usize);
+                for (i, tail) in tails.iter().enumerate() {
+                    let mut c = m.new_cache(plen + tl);
+                    for chunk in prefix_ids.chunks(64) {
+                        m.prefill(chunk, &mut c, path, Some(pool)).unwrap();
+                    }
+                    for t in *tail {
+                        fnv(
+                            &mut ph[i],
+                            &m.forward_pooled(*t, &mut c, path, pool).unwrap(),
+                        );
+                    }
+                    pb += c.own_bytes();
                 }
-            };
-            let t0 = std::time::Instant::now();
-            let (mut ph, mut pb) = (0xcbf2_9ce4_8422_2325u64, 0usize);
-            for tail in &tails {
-                let mut c = m.new_cache(plen + tail.len());
+                let ps = t0.elapsed().as_secs_f64();
+                let t1 = std::time::Instant::now();
+                let mut shared = m.new_cache(plen);
                 for chunk in prefix_ids.chunks(64) {
-                    m.prefill(chunk, &mut c, path, Some(pool)).unwrap();
+                    m.prefill(chunk, &mut shared, path, Some(pool)).unwrap();
                 }
-                for t in *tail {
-                    hash_into(&mut ph, m.forward_pooled(*t, &mut c, path, pool).unwrap());
+                let shared = Arc::new(shared);
+                let prefill_secs = t1.elapsed().as_secs_f64();
+                let (mut sh, mut sb) = (vec![seed; tails.len()], shared.own_bytes());
+                for (i, tail) in tails.iter().enumerate() {
+                    let mut c = KvCache::fork(&shared, tl).unwrap();
+                    for t in *tail {
+                        fnv(
+                            &mut sh[i],
+                            &m.forward_pooled(*t, &mut c, path, pool).unwrap(),
+                        );
+                    }
+                    sb += c.own_bytes();
                 }
-                pb += c.own_bytes();
-            }
-            let ps = t0.elapsed().as_secs_f64();
-            let t1 = std::time::Instant::now();
-            let mut shared = m.new_cache(plen);
-            for chunk in prefix_ids.chunks(64) {
-                m.prefill(chunk, &mut shared, path, Some(pool)).unwrap();
-            }
-            let shared = Arc::new(shared);
-            let (mut sh, mut sb) = (0xcbf2_9ce4_8422_2325u64, shared.own_bytes());
-            for tail in &tails {
-                let mut c = KvCache::fork(&shared, tail.len()).unwrap();
-                for t in *tail {
-                    hash_into(&mut sh, m.forward_pooled(*t, &mut c, path, pool).unwrap());
+                let ss = t1.elapsed().as_secs_f64();
+                let t2 = std::time::Instant::now();
+                let mut forks: Vec<KvCache> = tails
+                    .iter()
+                    .map(|_| KvCache::fork(&shared, tl).unwrap())
+                    .collect();
+                let mut bh = vec![seed; tails.len()];
+                for step in 0..tl {
+                    let toks: Vec<usize> = tails.iter().map(|t| t[step]).collect();
+                    let mut refs: Vec<&mut KvCache> = forks.iter_mut().collect();
+                    let out = m.decode_batch(&toks, &mut refs, path, Some(pool)).unwrap();
+                    for (i, l) in out.iter().enumerate() {
+                        fnv(&mut bh[i], l);
+                    }
                 }
-                sb += c.own_bytes();
-            }
-            (ph, pb, ps, sh, sb, t1.elapsed().as_secs_f64())
-        });
+                let bs = prefill_secs + t2.elapsed().as_secs_f64();
+                (ph, pb, ps, sh, sb, ss, bh, bs)
+            });
         assert_eq!(
-            priv_hash, sh_hash,
+            priv_h, sh_h,
             "shared-prefix caches must give bit-identical logits"
+        );
+        assert_eq!(
+            priv_h, bt_h,
+            "batched decode must give bit-identical logits"
         );
         let prefix_section = format!(
             "\n## Shared prompt prefix in the KV cache (same run, {} sequences, {plen}-token prefix, {tail_tokens} tail tokens, optimized path, pool)\n\n\
-             | Metric | Private caches | One shared prefix + private tails |\n|---|---|---|\n\
-             | KV cache bytes | {:.2} MiB | {:.2} MiB ({:.1}× less) |\n\
-             | Wall time (prefill + tails) | {priv_secs:.2} s | {sh_secs:.2} s |\n\
-             | Tail logits bit-identical | | {} |\n\
+             | Metric | Private caches | Shared prefix + private tails | Same, tails decoded together |\n|---|---|---|---|\n\
+             | KV cache bytes | {:.2} MiB | {:.2} MiB ({:.1}× less) | same |\n\
+             | Wall time (prefill + tails) | {priv_secs:.2} s | {sh_secs:.2} s | {bt_secs:.2} s |\n\
+             | Tail logits bit-identical | | {} | {} |\n\
              KV per position for this model: {} bytes (f32, {} layers × K and V × {} values).\n",
             tails.len(),
             mib(priv_bytes),
             mib(sh_bytes),
             priv_bytes as f64 / sh_bytes.max(1) as f64,
-            priv_hash == sh_hash,
+            priv_h == sh_h,
+            priv_h == bt_h,
             m.cfg.n_layer * 2 * m.cfg.n_kv_head * m.cfg.head_dim * 4,
             m.cfg.n_layer,
             m.cfg.n_kv_head * m.cfg.head_dim,
