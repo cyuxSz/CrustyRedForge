@@ -27,10 +27,10 @@
 //!
 //! Models without a twin (one `Q8_0` table for both uses) get a `Q4_0` sketch built at load.
 
-use super::{Matrix, Path, q8_q8_row_dot};
+use super::{Matrix, Path};
 use crate::gguf::{GgmlType, GgufFile, Q8_0_BLOCK_BYTES, quantize_row_q8_0};
-use crate::wide::{WideBlock, q4_wide_dot, widen};
-use crate::{Q4Block, Q8Block, f16_to_f32, f32_to_f16};
+use crate::rows8::CpuRows8Backend;
+use crate::{ComputeBackend, Q4Block, Q8Block, f16_to_f32, f32_to_f16, q8_0_row_dot};
 use std::borrow::Cow;
 
 const RB: usize = Q8_0_BLOCK_BYTES as usize;
@@ -201,6 +201,30 @@ fn sketch_block(b: &[u8]) -> Q4Block {
         d_bits,
         qs: std::array::from_fn(|j| n(j) | (n(j + 16) << 4)),
     }
+}
+
+/// The `k` rows with the largest bounds (all of them if there are fewer).
+fn top_rows(ub: &[f32], k: usize) -> Vec<u32> {
+    let mut top: Vec<u32> = Vec::with_capacity(k + 1);
+    let mut floor = f32::NEG_INFINITY;
+    if k > 64 {
+        let mut all: Vec<u32> = (0u32..).take(ub.len()).collect();
+        let k = k.min(all.len());
+        if k < all.len() {
+            all.select_nth_unstable_by(k, |a, b| ub[*b as usize].total_cmp(&ub[*a as usize]));
+        }
+        all.truncate(k);
+        return all;
+    }
+    for (r, u) in (0u32..).zip(ub) {
+        if top.len() < k || *u > floor {
+            let at = top.partition_point(|t| ub[*t as usize] >= *u);
+            top.insert(at, r);
+            top.truncate(k);
+            floor = top.last().map_or(floor, |t| ub[*t as usize]);
+        }
+    }
+    top
 }
 
 struct RowInfo {
@@ -410,12 +434,13 @@ impl<'a, S: RowSource> LeanHead<'a, S> {
         if !(xn.is_finite() && yn.is_finite() && fixed.is_finite()) {
             return None;
         }
-        let wide: Vec<WideBlock> = widen(xq);
         let (bpr, k) = (self.cols / 32, self.dirs.len());
         let mut ub = vec![0f32; self.rows];
         par_runs(&mut ub, |start, part| {
+            let end = start + part.len();
+            CpuRows8Backend.q4_0_rows(&self.sketch[start * bpr..end * bpr], xq, 1, part);
             for (o, i) in part.iter_mut().zip(start..) {
-                let coarse = q4_wide_dot(&self.sketch[i * bpr..(i + 1) * bpr], &wide);
+                let coarse = *o;
                 let mut p = 0f64;
                 for (a, b) in self.proj[i * k..(i + 1) * k].iter().zip(&c) {
                     p += f64::from(*a) * b;
@@ -442,7 +467,7 @@ impl<'a, S: RowSource> LeanHead<'a, S> {
                     self.source
                         .read_at(u64::from(*r) * rb as u64, &mut buf)
                         .map_err(|e| format!("reading a head row: {e}"))?;
-                    Ok((*r, q8_q8_row_dot(&buf, xq)))
+                    Ok((*r, q8_0_row_dot(&buf, xq)))
                 })
                 .collect()
         };
@@ -477,9 +502,7 @@ impl<'a, S: RowSource> LeanHead<'a, S> {
                     }
                     return;
                 }
-                for (o, row) in c.iter_mut().zip(b.chunks(rb)) {
-                    *o = q8_q8_row_dot(row, xq);
-                }
+                CpuRows8Backend.q8_0_rows(b, xq, 1, c);
             }
         });
         match failed.into_inner() {
@@ -531,23 +554,23 @@ impl<'a, S: RowSource> LeanHead<'a, S> {
         let seeds = match keep {
             Keep::TopK(k) => k.max(4),
             _ => 4,
-        }
-        .min(self.rows);
-        let mut order: Vec<u32> = (0u32..).take(self.rows).collect();
+        };
         let by_bound =
             |a: &u32, b: &u32| ub[*b as usize].total_cmp(&ub[*a as usize]).then(a.cmp(b));
-        if seeds < self.rows {
-            order.select_nth_unstable_by(seeds, by_bound);
+        if seeds > self.rows / 8 {
+            return full(HeadStats::default());
         }
-        let mut found = self.score(&order[..seeds], &xq)?;
+        let first = top_rows(&ub, seeds);
+        let mut found = self.score(&first, &xq)?;
         let mut best: Vec<f32> = found.iter().map(|f| f.1).collect();
         best.sort_unstable_by(|a, b| b.total_cmp(a));
         let mut t = Self::threshold(&best, keep);
-        let mut left: Vec<u32> = order[seeds..]
-            .iter()
-            .copied()
-            .filter(|r| ub[*r as usize] >= t)
-            .collect();
+        let mut left: Vec<u32> = Vec::new();
+        for (r, u) in (0u32..).zip(&ub) {
+            if *u >= t && !first.contains(&r) {
+                left.push(r);
+            }
+        }
         let stats = |n| HeadStats {
             rows_read: n,
             full_scan: false,
@@ -697,7 +720,7 @@ mod tests {
     fn full(raw: &[u8], cols: usize, x: &[f32]) -> Vec<f32> {
         let xq = quantize_row_q8_0(x);
         raw.chunks(cols / 32 * RB)
-            .map(|r| q8_q8_row_dot(r, &xq))
+            .map(|r| q8_0_row_dot(r, &xq))
             .collect()
     }
 

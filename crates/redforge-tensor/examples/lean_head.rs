@@ -1,15 +1,15 @@
 //! Greedy decoding of `tools/lean_head/prompts.tsv` with the LM head in RAM or left on disk.
 //!
-//! `lean_head MODEL PROMPTS [--head ram|lean] [--kernel swar|wide] [--dirs FILE] [--k N]
-//!  [--embd ram|disk] [--draft N] [--min-ngram N] [--kind NAME] [--threads N] [--save-dirs FILE] [--tokens OUT] [--every N]`
+//! `lean_head MODEL PROMPTS [--head ram|lean|stream] [--kernel swar|rows8] [--dirs FILE] [--k N]
+//!  [--embd ram|disk] [--layers ram|disk] [--draft N] [--min-ngram N] [--kind NAME] [--threads N] [--save-dirs FILE] [--tokens OUT] [--every N]`
 //!
 //! One process per configuration, so the RSS figures belong to it alone. `--save-dirs` computes
 //! the directions from a built-in text and exits; the file only changes speed, never the tokens.
 
 use redforge_tensor::gguf::{GgufFile, GgufLimits};
 use redforge_tensor::qwen2::lean_head::{FileRows, LeanHead, directions, states};
-use redforge_tensor::qwen2::{Path, Qwen2Model, Tokenizer, argmax, with_pool};
-use redforge_tensor::wide::CpuWideBackend;
+use redforge_tensor::qwen2::{Path, Qwen2Model, Streaming, Tokenizer, argmax, with_pool};
+use redforge_tensor::rows8::CpuRows8Backend;
 use redforge_tensor::{ComputeBackend, CpuSwarBackend};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -66,7 +66,9 @@ fn main() -> Res<()> {
         opt.insert(k, v);
     }
     let get = |k: &str, d: &str| opt.get(k).cloned().unwrap_or_else(|| d.to_string());
-    let lean = get("--head", "ram") == "lean";
+    let head_mode = get("--head", "ram");
+    let lean = head_mode == "lean";
+    let layers_disk = get("--layers", "ram") == "disk";
     let k: usize = get("--k", "8").parse()?;
     let threads: usize = get("--threads", "0").parse()?;
     let embd_disk = get("--embd", "ram") == "disk";
@@ -74,10 +76,10 @@ fn main() -> Res<()> {
     let min_n: usize = get("--min-ngram", "2").parse()?;
     let only = get("--kind", "");
     let every: usize = get("--every", "1").parse::<usize>()?.max(1);
-    let wide = CpuWideBackend;
+    let rows8 = CpuRows8Backend;
     let swar = CpuSwarBackend;
     let backend: &dyn ComputeBackend = match get("--kernel", "swar").as_str() {
-        "wide" => &wide,
+        "rows8" => &rows8,
         _ => &swar,
     };
     let path = Path::Optimized(backend);
@@ -87,15 +89,16 @@ fn main() -> Res<()> {
     let mut r = std::io::BufReader::new(std::fs::File::open(&model)?);
     let g = GgufFile::read_header(&mut r, &lim)?;
     let tok = Tokenizer::from_gguf(&g)?;
-    let mut m = if lean {
-        Qwen2Model::load_without_head(&g, &mut r, &lim)?
-    } else {
-        Qwen2Model::load(&g, &mut r, &lim)?
-    };
-    if embd_disk {
-        m.stream_embedding(&g, std::fs::File::open(&model)?)?;
-    }
-    let m = m;
+    let m = Qwen2Model::load_streaming(
+        &g,
+        std::fs::File::open(&model)?,
+        &lim,
+        Streaming {
+            embedding: embd_disk,
+            layers: layers_disk,
+            head: head_mode != "ram",
+        },
+    )?;
     let load = t0.elapsed();
 
     if let Some(out) = opt.get("--save-dirs") {
@@ -213,13 +216,14 @@ fn main() -> Res<()> {
     };
     let ms = |d: Duration, n: usize| 1e3 * d.as_secs_f64() / n.max(1) as f64;
     println!(
-        "| {}{} | {} | {} | {:.1} | {:.1} | {:.1} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.0} / {} / {} / {} | {full} | {:.1} | {:.2} / {:.2} |",
-        if lean {
-            format!("head on disk, k={k}")
-        } else {
-            "head in RAM".into()
+        "| {}{}{} | {} | {} | {:.1} | {:.1} | {:.1} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.0} / {} / {} / {} | {full} | {:.1} | {:.2} / {:.2} |",
+        match head_mode.as_str() {
+            "ram" => "head in RAM".to_string(),
+            "lean" => format!("head on disk, k={k}"),
+            _ => "head streamed whole".to_string(),
         },
         if embd_disk { ", embedding on disk" } else { "" },
+        if layers_disk { ", layers on disk" } else { "" },
         backend.name(),
         max_draft,
         (m.resident_bytes() + head.as_ref().map_or(0, LeanHead::resident_bytes)) as f64 / 1048576.0,

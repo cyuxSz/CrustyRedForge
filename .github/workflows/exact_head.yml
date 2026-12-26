@@ -2,7 +2,7 @@ name: Exact head cascade (real model, CPU)
 
 on:
   push:
-    branches: ["claude/exact-head-cascade"]
+    branches: ["claude/exact-head-cascade", "claude/head-kernel", "claude/forge-join"]
   workflow_dispatch:
 
 permissions:
@@ -51,6 +51,11 @@ jobs:
 
   bench:
     # Same tokens, before and after, on one runner; one process per configuration.
+    # Several copies, because each runner can be a different CPU and kernels rank differently.
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3, 4]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -70,13 +75,15 @@ jobs:
           fi
           echo "7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed  models/real.gguf" | sha256sum -c -
       - name: Build
-        run: cargo build -p redforge-tensor --release --example lean_head
+        run: |
+          cargo build -p redforge-tensor --release --example lean_head
+          RUSTFLAGS="-C target-cpu=native" cargo build -p redforge-tensor --release --example lean_head --target-dir target/native
       - name: Before and after (interleaved rounds)
         env:
-          LEAN_HEAD_CEILING: 1
+          LEAN_HEAD_CEILING: ${{ matrix.copy == 1 && 1 || 0 }}
         run: bash tools/lean_head/bench.sh models/real.gguf
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: lean-head-report
+          name: lean-head-report-${{ matrix.copy }}
           path: lean_head_report.md

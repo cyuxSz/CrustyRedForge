@@ -34,10 +34,8 @@ same() { # reference, candidate
 
 table "Every prompt, once" | tee -a "$report"
 run full-ram --head ram
-run full-lean --head lean --k 8 --dirs "$tmp/dirs"
-run full-all --head lean --k 8 --dirs "$tmp/dirs" --kernel wide --draft 4
+run full-lean --head lean --k 8 --dirs "$tmp/dirs" --kernel rows8 --draft 2
 same full-ram full-lean
-same full-ram full-all
 n=$(wc -l < "$tmp/full-ram")
 [ "$fail" = 0 ] && { echo; echo "Same tokens on the $n prompts."; } | tee -a "$report"
 
@@ -45,22 +43,35 @@ n=$(wc -l < "$tmp/full-ram")
 table "Each switch alone and combined, three rounds" | tee -a "$report"
 for round in 1 2 3; do
   run "ram-$round" --every 5 --head ram
-  run "ram-wide-$round" --every 5 --head ram --kernel wide
-  run "ram-embd-$round" --every 5 --head ram --embd disk
-  run "ram-draft-$round" --every 5 --head ram --draft 4
+  run "ram-rows8-$round" --every 5 --head ram --kernel rows8
   run "lean-$round" --every 5 --head lean --k 8 --dirs "$tmp/dirs"
-  run "lean-wide-$round" --every 5 --head lean --kernel wide --k 8 --dirs "$tmp/dirs"
-  run "lean-all-$round" --every 5 --head lean --kernel wide --k 8 --dirs "$tmp/dirs" --draft 4
+  run "lean-rows8-$round" --every 5 --head lean --kernel rows8 --k 8 --dirs "$tmp/dirs"
 done
+table "What stays in the file" | tee -a "$report"
+for round in 1 2; do
+  run "ram-embd-$round" --every 5 --head ram --embd disk --kernel rows8
+  run "lean-layers-$round" --every 5 --head lean --layers disk --kernel rows8 --k 8 --dirs "$tmp/dirs"
+  run "ram-all-$round" --every 5 --head stream --embd disk --layers disk --kernel rows8
+done
+if [ -x target/native/release/examples/lean_head ]; then
+  table "The same, compiled for this CPU (target-cpu=native)" | tee -a "$report"
+  portable=$bin
+  bin=target/native/release/examples/lean_head
+  for round in 1 2; do
+    run "ram-native-$round" --every 5 --head ram
+    run "ram-native-rows8-$round" --every 5 --head ram --kernel rows8
+    run "lean-native-rows8-$round" --every 5 --head lean --kernel rows8 --k 8 --dirs "$tmp/dirs"
+  done
+  bin=$portable
+fi
 
 # Drafts depend on the kind of text, so each kind is timed apart.
 for kind in facts code json list copy prose; do
   every=1
   [ "$kind" = facts ] && every=5
   table "Drafts on: $kind" | tee -a "$report"
-  run "k-$kind-0" --every "$every" --kind "$kind" --head ram --kernel wide
-  for d in 2 4; do
-    run "k-$kind-$d" --every "$every" --kind "$kind" --head ram --kernel wide --draft "$d"
+  for d in 0 2 4; do
+    run "k-$kind-$d" --every "$every" --kind "$kind" --head ram --kernel rows8 --draft "$d"
     same "k-$kind-0" "k-$kind-$d"
   done
 done
@@ -71,13 +82,13 @@ for f in "$tmp"/ram-* "$tmp"/lean-*; do same ram-1 "$(basename "$f")"; done
 # Opt-in, because it drops the machine's page cache and needs sudo.
 if [ "${LEAN_HEAD_CEILING:-0}" = 1 ] && command -v systemd-run > /dev/null && sudo -n true 2> /dev/null; then
   { echo; echo "## Under a memory ceiling (cgroup MemoryMax, page cache included, no swap)"; echo; echo "$head_row"; echo "$rule"; } | tee -a "$report"
-  for mb in 460 380; do
-    for h in "ram" "ram --embd disk" "lean"; do
+  for mb in 460 380 260 160 80; do
+    for h in "ram --embd disk" "lean" "lean --layers disk" "stream --embd disk --layers disk"; do
       echo "Ceiling $mb MiB, head $h:" | tee -a "$report"
       echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
       sudo systemd-run --quiet --pipe --wait --collect --uid="$(id -u)" --working-directory="$PWD" \
         -p MemoryMax="${mb}M" -p MemorySwapMax=0 \
-        "$PWD/$bin" "$PWD/$model" "$PWD/$prompts" --head $h --every 5 --kernel wide --k 8 --dirs "$tmp/dirs" \
+        "$PWD/$bin" "$PWD/$model" "$PWD/$prompts" --head $h --every 5 --kernel rows8 --k 8 --dirs "$tmp/dirs" \
         --tokens "$tmp/cap-${h// /_}-$mb" 2> "$tmp/err" | tee -a "$report" \
         || echo "  killed or failed" | tee -a "$report"
       if [ -s "$tmp/cap-${h// /_}-$mb" ]; then
