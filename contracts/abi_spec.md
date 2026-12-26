@@ -21,3 +21,5 @@ The oracle parses these markers automatically while keeping `stdout` 100% pure f
 - `0`: Clean EOF after processing all frames.
 - `!= 0`: Panic, trap, or malformed frame (Gate 1 fail).
 - Exceeding `--timeout-ms` kills the child process immediately and records a `timeout` dead end in SQLite.
+- Writing far more to `stdout` than the baseline did (over twice its output plus 1 MiB) or over 1 MiB to `stderr` kills the child process and fails Gate 1.
+- A run may use up to 2 GiB of memory, in every language and in sanitizer builds too.

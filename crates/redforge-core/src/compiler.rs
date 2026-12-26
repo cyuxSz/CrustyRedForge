@@ -32,25 +32,66 @@ pub struct ToolchainStatus {
     pub rattle_available: bool,
     #[serde(default)]
     pub rattle_version: Option<String>,
+    #[serde(default)]
+    pub go_available: bool,
+    #[serde(default)]
+    pub go_version: Option<String>,
     pub perf_available: bool,
     pub gnu_time_available: bool,
     pub windows_rss_fallback: bool,
+    /// Isolation candidates run under: `bwrap+prlimit`, `prlimit`, `bwrap` or `none`.
+    #[serde(default)]
+    pub sandbox: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_warning: Option<String>,
 }
 
 impl ToolchainStatus {
     pub fn detect() -> Self {
-        let blood_version = probe_version("blood", &["--no-color", "--version"])
-            .or_else(|| probe_version("blood", &["--version"]));
-        let forge_version = probe_forge();
-        let cargo_version = probe_version("cargo", &["--version"]);
-        let zig_version = probe_version("zig", &["version"]);
-        let clang_version = probe_first_line("clang", &["--version"]);
-        let gcc_version = probe_first_line("gcc", &["--version"]);
         let rattle_bin = crate::adapters::resolve_rattle_bin();
-        let rattle_version =
-            probe_first_line(rattle_bin.to_string_lossy().as_ref(), &["--version"]);
-        let perf_available = probe_version("perf", &["--version"]).is_some();
+        let rattle = rattle_bin.to_string_lossy();
+        // Each probe starts a process and some take a while, so they all run at once.
+        let (
+            blood_version,
+            forge_version,
+            cargo_version,
+            zig_version,
+            clang_version,
+            gcc_version,
+            rattle_version,
+            go_version,
+            perf_version,
+        ) = std::thread::scope(|s| {
+            let blood = s.spawn(|| {
+                probe_version("blood", &["--no-color", "--version"])
+                    .or_else(|| probe_version("blood", &["--version"]))
+            });
+            let forge = s.spawn(probe_forge);
+            let cargo = s.spawn(|| probe_version("cargo", &["--version"]));
+            let zig = s.spawn(|| probe_version("zig", &["version"]));
+            let clang = s.spawn(|| probe_first_line("clang", &["--version"]));
+            let gcc = s.spawn(|| probe_first_line("gcc", &["--version"]));
+            let rattle = s.spawn(|| probe_first_line(&rattle, &["--version"]));
+            let go = s.spawn(|| probe_version("go", &["version"]));
+            let perf = s.spawn(|| probe_version("perf", &["--version"]));
+            let found = |probe: std::thread::ScopedJoinHandle<'_, Option<String>>| {
+                probe.join().unwrap_or_default()
+            };
+            (
+                found(blood),
+                found(forge),
+                found(cargo),
+                found(zig),
+                found(clang),
+                found(gcc),
+                found(rattle),
+                found(go),
+                found(perf),
+            )
+        });
+        let perf_available = perf_version.is_some();
         let gnu_time_available = Path::new("/usr/bin/time").exists();
+        let sandbox = crate::sandbox::sandbox_status();
 
         Self {
             blood_available: blood_version.is_some(),
@@ -67,9 +108,13 @@ impl ToolchainStatus {
             gcc_version,
             rattle_available: rattle_version.is_some(),
             rattle_version,
+            go_available: go_version.is_some(),
+            go_version,
             perf_available,
             gnu_time_available,
             windows_rss_fallback: cfg!(windows),
+            sandbox: sandbox.label.into(),
+            sandbox_warning: sandbox.warning.clone(),
         }
     }
 }
@@ -230,15 +275,21 @@ pub fn compile_candidate_with_toolchain(
     tc: &ToolchainStatus,
     allow_unsafe: bool,
 ) -> Result<CompileArtifact, CompileError> {
-    fs::create_dir_all(work_dir.join("src"))?;
-    crate::adapters::adapter_for(language).compile(
-        work_dir,
+    // Compilers run inside `work_dir`, so a relative path would be resolved twice: the output
+    // would be looked for in `work_dir/work_dir`. Adapters always get an absolute one.
+    let abs_dir = std::path::absolute(work_dir)?;
+    fs::create_dir_all(abs_dir.join("src"))?;
+    let mut artifact = crate::adapters::adapter_for(language).compile(
+        &abs_dir,
         crate_name,
         backend,
         source_code,
         tc,
         allow_unsafe,
-    )
+    )?;
+    // Callers match this against the path they passed in when they decide what to delete.
+    artifact.work_dir = work_dir.to_path_buf();
+    Ok(artifact)
 }
 
 /// Removes directories of losing candidates after a generation completes, keeping only
@@ -679,17 +730,33 @@ pub(crate) fn compile_rust_internal(
     })
 }
 
-fn detect_blood_namespace(source_code: &str) -> Option<String> {
+/// Reads the namespace a Blood source declares. It ends up inside `package.blood`, next to the
+/// capability lock, so only a plain dotted name is accepted: anything else could add fields there.
+fn detect_blood_namespace(source_code: &str) -> Result<Option<String>, CompileError> {
     for line in source_code.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("namespace ") {
-            let ns = rest.trim().trim_end_matches(';').trim();
-            if !ns.is_empty() {
-                return Some(ns.to_string());
-            }
-        }
+        let Some(rest) = line.trim().strip_prefix("namespace ") else {
+            continue;
+        };
+        let ns = rest.split("//").next().unwrap_or("");
+        let ns = ns.trim().trim_end_matches(';').trim_end();
+        let valid = ns.len() <= 128
+            && ns.split('.').all(|part| {
+                let mut chars = part.chars();
+                chars
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
+        return if valid {
+            Ok(Some(ns.to_string()))
+        } else {
+            Err(CompileError::BuildFailed {
+                compiler: "blood-policy".into(),
+                stderr: "invalid namespace: expected dotted identifiers such as `my_kernel` or `my.kernel`".into(),
+            })
+        };
     }
-    None
+    Ok(None)
 }
 
 fn format_blood_compiler_label(blood_version: Option<&str>) -> String {
@@ -711,7 +778,7 @@ pub(crate) fn compile_blood_internal(
     blood_version: Option<&str>,
 ) -> Result<CompileArtifact, CompileError> {
     let safe_pkg = pkg_name.replace('-', "_");
-    let (namespace, final_source) = match detect_blood_namespace(source_code) {
+    let (namespace, final_source) = match detect_blood_namespace(source_code)? {
         Some(ns) => (ns, source_code.to_string()),
         None => (
             safe_pkg.clone(),
@@ -1095,6 +1162,32 @@ mod tests {
         assert_eq!(count_compiler_warnings(samples[2]), 2);
         assert_eq!(count_compiler_warnings(samples[3]), 2);
         assert_eq!(count_compiler_warnings(samples[4]), 3);
+    }
+
+    #[test]
+    fn blood_namespace_cannot_rewrite_the_package_manifest() {
+        for (src, expected) in [
+            ("namespace kv_hash\nfn main() {}", Some("kv_hash")),
+            ("// header\nnamespace a.b_2; // note\n", Some("a.b_2")),
+            ("pub fn main() {}", None),
+        ] {
+            let ns = detect_blood_namespace(src).expect("valid source");
+            assert_eq!(ns.as_deref(), expected, "{src:?}");
+        }
+        for bad in [
+            "namespace x\", caps: [.Fs, .Net], note: \"y",
+            "namespace x\"\n",
+            "namespace a..b",
+            "namespace 1abc",
+            "namespace a b",
+            "namespace ${x}",
+            "namespace // nothing",
+        ] {
+            assert!(
+                detect_blood_namespace(bad).is_err(),
+                "must be rejected: {bad:?}"
+            );
+        }
     }
 
     #[test]

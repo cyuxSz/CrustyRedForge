@@ -1,16 +1,15 @@
 #![forbid(unsafe_code)]
 
-use redforge_core::ai_client::AiConfig;
 use redforge_core::compiler::compile_candidate;
+use redforge_core::contract::validate_repair_identity;
 use redforge_core::contract::{Backend, Language, extract_json_object, parse_and_validate_batch};
 use redforge_core::corpus::{Corpus, CorpusConfig, encode_frames};
-use redforge_core::loop_engine::{
-    LoopConfig, ProgressEvent, run_evolution_loop_with_progress, validate_repair_identity,
-};
-use redforge_core::mcp::{McpServerState, handle_jsonrpc_line};
-use redforge_core::memory::EvolutionaryMemory;
 use redforge_core::oracle::{BaselineOracle, ScoreWeights, run_binary_once};
 use redforge_core::profiler::collect_hardware_profile;
+use redforge_evolve::ai_client::AiConfig;
+use redforge_evolve::loop_engine::{LoopConfig, ProgressEvent, run_evolution_loop_with_progress};
+use redforge_evolve::mcp::{McpServerState, handle_jsonrpc_line};
+use redforge_evolve::memory::EvolutionaryMemory;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -53,8 +52,8 @@ fn e2e_dry_run_evolution_and_shrinker_rejection() {
         bench_runs: 2,
         bench_scale: 2,
         persistent: false,
-        security_profile: redforge_core::loop_engine::SecurityProfile::Strict,
-        output_language: redforge_core::loop_engine::OutputLanguage::Auto,
+        security_profile: redforge_evolve::loop_engine::SecurityProfile::Strict,
+        output_language: redforge_evolve::loop_engine::OutputLanguage::Auto,
         gc_keep_window: 2,
         timeout_ms: 15_000,
         corpus: CorpusConfig {
@@ -545,7 +544,7 @@ fn mcp_initialize_version_and_tools_list_advertise_v110_options() {
 
 #[test]
 fn e2e_relaxed_security_profile_and_graceful_partial_cancellation() {
-    use redforge_core::loop_engine::{
+    use redforge_evolve::loop_engine::{
         OutputLanguage, SecurityProfile, run_evolution_loop, run_evolution_loop_cancellable,
     };
     use std::sync::Arc;
@@ -796,7 +795,7 @@ fn rattle_unproved_rejected_in_strict_and_allowed_in_relaxed() {
 
 #[test]
 fn run_token_tracker_isolates_runs_and_tracks_per_language() {
-    use redforge_core::ai_client::RunTokenTracker;
+    use redforge_evolve::ai_client::RunTokenTracker;
 
     let run_a = RunTokenTracker::new();
     let run_b = RunTokenTracker::new();
@@ -1072,9 +1071,10 @@ pub fn main() !void {
 
 #[test]
 fn arena_multilanguage_differential_e2e_and_mcp_arena_tool() {
-    use redforge_core::arena::{ArenaConfig, run_arena};
+    use redforge_core::arena::ArenaConfig;
     use redforge_core::compiler::ToolchainStatus;
-    use redforge_core::loop_engine::SecurityProfile;
+    use redforge_evolve::arena::run_arena;
+    use redforge_evolve::loop_engine::SecurityProfile;
 
     let tc = ToolchainStatus::detect();
     let root = repo_root();

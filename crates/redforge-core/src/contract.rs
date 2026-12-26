@@ -13,6 +13,7 @@ pub enum Language {
     #[serde(alias = "c++")]
     Cpp,
     Rattle,
+    Go,
 }
 
 impl Language {
@@ -24,6 +25,7 @@ impl Language {
             Language::C => "c",
             Language::Cpp => "cpp",
             Language::Rattle => "rattle",
+            Language::Go => "go",
         }
     }
 
@@ -35,6 +37,7 @@ impl Language {
             Language::C => "c",
             Language::Cpp => "cpp",
             Language::Rattle => "rt",
+            Language::Go => "go",
         }
     }
 
@@ -46,6 +49,7 @@ impl Language {
             "c" => Some(Language::C),
             "cpp" | "c++" | "cxx" | "cc" => Some(Language::Cpp),
             "rattle" | "rt" => Some(Language::Rattle),
+            "go" | "golang" => Some(Language::Go),
             _ => None,
         }
     }
@@ -57,6 +61,7 @@ impl Language {
             Some("c") => Language::C,
             Some("cpp" | "cc" | "cxx") => Language::Cpp,
             Some("rt" | "rattle") => Language::Rattle,
+            Some("go") => Language::Go,
             _ => Language::Rust,
         }
     }
@@ -69,6 +74,7 @@ impl Language {
             Language::C,
             Language::Cpp,
             Language::Rattle,
+            Language::Go,
         ]
     }
 }
@@ -87,6 +93,7 @@ pub enum Backend {
     #[serde(alias = "rattle")]
     RattleProved,
     RattleUnproved,
+    Go,
 }
 
 impl Backend {
@@ -101,6 +108,7 @@ impl Backend {
             Backend::Gcc => "gcc",
             Backend::RattleProved => "rattle-proved",
             Backend::RattleUnproved => "rattle-unproved",
+            Backend::Go => "go",
         }
     }
 
@@ -115,6 +123,7 @@ impl Backend {
             "gcc" | "g++" => Some(Backend::Gcc),
             "rattle" | "rattle-proved" | "rattle_proved" => Some(Backend::RattleProved),
             "rattle-unproved" | "rattle_unproved" => Some(Backend::RattleUnproved),
+            "go" | "golang" => Some(Backend::Go),
             _ => None,
         }
     }
@@ -126,6 +135,33 @@ impl Backend {
             Language::Zig => matches!(self, Backend::ZigSafe | Backend::ZigFast),
             Language::C | Language::Cpp => matches!(self, Backend::Clang | Backend::Gcc),
             Language::Rattle => matches!(self, Backend::RattleProved | Backend::RattleUnproved),
+            Language::Go => matches!(self, Backend::Go),
+        }
+    }
+}
+
+/// Controls security boundaries during evolutionary optimization.
+/// - `Strict` (default): enforces `#![forbid(unsafe_code)]`, `-F unsafe-code`, C/C++ ASan+UBSan,
+///   Zig ReleaseSafe, Rattle proved-only, and all security invariants.
+/// - `Relaxed`: permits `unsafe` Rust / SIMD intrinsics / direct `-O3` / `ReleaseFast` for maximum
+///   throughput while still requiring 100% bit-for-bit Gate 1 SHA-256 equivalence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecurityProfile {
+    #[default]
+    Strict,
+    Relaxed,
+}
+
+impl SecurityProfile {
+    pub fn allow_unsafe_rust(self) -> bool {
+        matches!(self, Self::Relaxed)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Relaxed => "relaxed",
         }
     }
 }
@@ -806,16 +842,49 @@ pub fn validate_candidate(
         ));
     }
 
-    let scan_res = match c.language {
+    validate_source(c.language, &c.source_code, allow_unsafe_rust)
+        .map_err(|reason| ContractError::Violation(c.id.clone(), reason))
+}
+
+/// Gate 0 on source alone: rejects ambient I/O, clocks, processes, network and FFI before
+/// anything reaches a compiler. Every path that compiles a candidate goes through it.
+pub fn validate_source(
+    language: Language,
+    source_code: &str,
+    allow_unsafe: bool,
+) -> Result<(), String> {
+    match language {
         Language::Rust | Language::Blood | Language::Rattle => {
-            scan_source_for_violations(&c.source_code, c.language, allow_unsafe_rust)
+            scan_source_for_violations(source_code, language, allow_unsafe)?;
         }
         Language::Zig | Language::C | Language::Cpp => {
-            scan_systems_lang_violations(&c.source_code, c.language, allow_unsafe_rust)
+            scan_systems_lang_violations(source_code, language, allow_unsafe)?;
         }
-    };
-    if let Err(reason) = scan_res {
-        return Err(ContractError::Violation(c.id.clone(), reason));
+        // Everything a Go program can reach comes from its imports, which are checked by token.
+        Language::Go => {}
+    }
+    crate::source_guard::check_source(source_code, language, allow_unsafe)
+}
+
+/// Validates that a repaired candidate preserves exact `(id, language, backend)` identity
+/// so the LLM cannot silently drift from Blood to Rust or switch backends mid-repair.
+pub fn validate_repair_identity(
+    original: &CandidateProposal,
+    repaired: &CandidateProposal,
+) -> Result<(), String> {
+    if repaired.id != original.id
+        || repaired.language != original.language
+        || repaired.backend != original.backend
+    {
+        return Err(format!(
+            "repair drifted identity: expected ({}, {:?}, {:?}), got ({}, {:?}, {:?})",
+            original.id,
+            original.language,
+            original.backend,
+            repaired.id,
+            repaired.language,
+            repaired.backend
+        ));
     }
     Ok(())
 }

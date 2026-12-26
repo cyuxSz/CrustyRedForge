@@ -1,0 +1,313 @@
+#![forbid(unsafe_code)]
+
+//! Isolation for candidate binaries: every run of untrusted code is built here, whether it is a
+//! verification, a benchmark, a hardware profile or a PGO training run.
+//!
+//! On Linux a candidate gets `bwrap` (read-only filesystem, no network, its own process tree,
+//! empty environment) and `prlimit` (CPU time and memory). When `bwrap` is missing or cannot
+//! start, [`sandbox_status`] says so instead of falling back silently.
+
+use crate::contract::Language;
+use crate::supervisor::DEFAULT_MAX_STDOUT_BYTES;
+use crate::supervisor::{Limits, StdinSource, run_supervised};
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+
+/// Memory a candidate may use, whichever mechanism enforces it.
+const MEMORY_LIMIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// ASan reserves terabytes of address space, so its memory is capped by the runtime itself.
+const ASAN_OPTIONS: &str = "detect_leaks=0:halt_on_error=1:abort_on_error=0:hard_rss_limit_mb=2048:max_allocation_size_mb=2048";
+const UBSAN_OPTIONS: &str = "halt_on_error=1:print_stacktrace=1";
+/// Largest file a run may write when it is given a writable directory.
+const WRITABLE_FILE_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
+
+const BWRAP_BASE_ARGS: [&str; 11] = [
+    "--ro-bind",
+    "/",
+    "/",
+    "--dev",
+    "/dev",
+    "--unshare-pid",
+    "--proc",
+    "/proc",
+    "--unshare-net",
+    "--clearenv",
+    "--die-with-parent",
+];
+
+/// Execution policy for untrusted candidate binaries.
+#[derive(Debug, Clone, Copy)]
+pub struct RunPolicy {
+    /// Do not cap address space (`RLIMIT_AS`): ASan, Zig and Rattle reserve far more than they
+    /// use. Memory stays capped another way: ASan by its own runtime limits, the others by
+    /// `RLIMIT_DATA`.
+    pub disable_as_limit: bool,
+    /// Set strict halt-on-error options for Clang/GCC ASan + UBSan binaries.
+    pub asan_mode: bool,
+    /// Bytes of stdout accepted before the run is killed.
+    pub max_stdout_bytes: usize,
+}
+
+impl Default for RunPolicy {
+    fn default() -> Self {
+        Self {
+            disable_as_limit: false,
+            asan_mode: false,
+            max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
+        }
+    }
+}
+
+impl RunPolicy {
+    pub fn for_gate1(language: Language, strict: bool) -> Self {
+        Self {
+            disable_as_limit: crate::adapters::adapter_for(language).needs_relaxed_as_limit(strict),
+            asan_mode: strict && matches!(language, Language::C | Language::Cpp),
+            ..Self::default()
+        }
+    }
+
+    pub fn for_gate2(language: Language) -> Self {
+        Self {
+            disable_as_limit: crate::adapters::adapter_for(language).needs_relaxed_as_limit(false),
+            ..Self::default()
+        }
+    }
+
+    /// Caps stdout just above what a correct answer needs, so a runaway candidate is stopped
+    /// early while a wrong but reasonable one can still be compared and shrunk.
+    pub(crate) fn expecting_stdout(mut self, expected_bytes: usize) -> Self {
+        self.max_stdout_bytes = expected_bytes
+            .saturating_mul(2)
+            .saturating_add(1024 * 1024)
+            .min(DEFAULT_MAX_STDOUT_BYTES);
+        self
+    }
+}
+
+/// How candidates are isolated on this host.
+#[derive(Debug, Clone)]
+pub struct SandboxStatus {
+    /// `bwrap+prlimit`, `prlimit`, `bwrap` or `none`.
+    pub label: &'static str,
+    /// What is missing and what that means, when isolation is not complete.
+    pub warning: Option<String>,
+}
+
+struct Sandbox {
+    bwrap: Option<PathBuf>,
+    prlimit: Option<PathBuf>,
+    status: SandboxStatus,
+}
+
+/// Absolute path of a program of this host.
+pub fn resolve_exe_path(name: &str) -> Option<PathBuf> {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(std::path::absolute(&cand).unwrap_or(cand));
+            }
+        }
+    }
+    let fallback = PathBuf::from(format!("/usr/bin/{name}"));
+    fallback.is_file().then_some(fallback)
+}
+
+/// Runs `/bin/true` under the wrapper: being installed does not mean it is allowed to work.
+fn probe(wrapper: &Path, args: &[&str]) -> Result<(), String> {
+    match Command::new(wrapper)
+        .args(args)
+        .args(["--", "/bin/true"])
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().next().unwrap_or("").trim().to_string();
+            Err(if line.is_empty() {
+                out.status.to_string()
+            } else {
+                line
+            })
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn detect() -> Sandbox {
+    if !cfg!(target_os = "linux") {
+        return Sandbox {
+            bwrap: None,
+            prlimit: None,
+            status: SandboxStatus {
+                label: "none",
+                warning: Some(
+                    "candidates run with a clean environment and a time limit only; network, filesystem and memory isolation need Linux with bubblewrap".into(),
+                ),
+            },
+        };
+    }
+    let prlimit = resolve_exe_path("prlimit").filter(|p| probe(p, &["--cpu=5"]).is_ok());
+    let (bwrap, problem) = match resolve_exe_path("bwrap") {
+        None => (None, Some("bubblewrap is not installed".to_string())),
+        Some(path) => match probe(&path, &BWRAP_BASE_ARGS) {
+            Ok(()) => (Some(path), None),
+            Err(why) => (
+                None,
+                Some(format!(
+                    "bubblewrap is installed but cannot start ({why}); on Ubuntu 24.04 this is usually AppArmor, see kernel.apparmor_restrict_unprivileged_userns"
+                )),
+            ),
+        },
+    };
+    let (label, warning) = match (&bwrap, &prlimit) {
+        (Some(_), Some(_)) => ("bwrap+prlimit", None),
+        (Some(_), None) => (
+            "bwrap",
+            Some("prlimit is not available: candidates run without CPU or memory limits".into()),
+        ),
+        (None, p) => (
+            if p.is_some() { "prlimit" } else { "none" },
+            problem.map(|why| {
+                format!("{why}: candidates can reach the network and your files; only run sources you trust")
+            }),
+        ),
+    };
+    Sandbox {
+        bwrap,
+        prlimit,
+        status: SandboxStatus { label, warning },
+    }
+}
+
+fn sandbox() -> &'static Sandbox {
+    static SANDBOX: OnceLock<Sandbox> = OnceLock::new();
+    SANDBOX.get_or_init(detect)
+}
+
+/// The isolation in force on this host, probed once per process.
+pub fn sandbox_status() -> &'static SandboxStatus {
+    &sandbox().status
+}
+
+/// Runs `program` with `args` under the same isolation and limits as every candidate. For modules
+/// whose language needs an interpreter; a program that exits with an error is an `Err`.
+pub fn run_isolated(
+    program: &Path,
+    args: &[OsString],
+    stdin: Vec<u8>,
+    timeout_ms: u64,
+    policy: RunPolicy,
+) -> Result<Vec<u8>, String> {
+    let mut run = SandboxedRun::new(program, timeout_ms, policy);
+    run.args = args.to_vec();
+    let limits = Limits {
+        max_stdout_bytes: policy.max_stdout_bytes,
+        ..Limits::with_timeout(timeout_ms)
+    };
+    let out = run_supervised(run.into_command(), StdinSource::Bytes(stdin), true, &limits)?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err(out.stderr.trim().to_string())
+    }
+}
+
+/// A command line to run isolated. `program` may be a tool that runs the candidate for us
+/// (`/usr/bin/time`, `perf`): the tool goes inside the sandbox together with the candidate.
+pub(crate) struct SandboxedRun<'a> {
+    program: &'a Path,
+    args: Vec<OsString>,
+    timeout_ms: u64,
+    policy: RunPolicy,
+    writable_dir: Option<&'a Path>,
+    extra_env: Vec<(&'static str, OsString)>,
+}
+
+impl<'a> SandboxedRun<'a> {
+    pub(crate) fn new(program: &'a Path, timeout_ms: u64, policy: RunPolicy) -> Self {
+        Self {
+            program,
+            args: Vec::new(),
+            timeout_ms,
+            policy,
+            writable_dir: None,
+            extra_env: Vec::new(),
+        }
+    }
+
+    pub(crate) fn arg(mut self, arg: impl AsRef<OsStr>) -> Self {
+        self.args.push(arg.as_ref().to_os_string());
+        self
+    }
+
+    /// Opens one directory for writing; the rest of the filesystem stays read-only.
+    pub(crate) fn writable_dir(mut self, dir: &'a Path) -> Self {
+        self.writable_dir = Some(dir);
+        self
+    }
+
+    pub(crate) fn env(mut self, key: &'static str, value: impl AsRef<OsStr>) -> Self {
+        self.extra_env.push((key, value.as_ref().to_os_string()));
+        self
+    }
+
+    pub(crate) fn into_command(self) -> Command {
+        let mut env: Vec<(&str, OsString)> = vec![
+            ("LC_ALL", "C".into()),
+            ("LANG", "C".into()),
+            ("TZ", "UTC".into()),
+        ];
+        if self.policy.asan_mode {
+            env.push(("ASAN_OPTIONS", ASAN_OPTIONS.into()));
+            env.push(("UBSAN_OPTIONS", UBSAN_OPTIONS.into()));
+        }
+        env.extend(self.extra_env);
+
+        let sandbox = sandbox();
+        let mut argv: Vec<OsString> = Vec::new();
+        if let Some(bwrap) = &sandbox.bwrap {
+            argv.push(bwrap.into());
+            argv.extend(BWRAP_BASE_ARGS.iter().map(OsString::from));
+            if let Some(dir) = self.writable_dir {
+                argv.extend(["--bind".into(), dir.into(), dir.into()]);
+            }
+            for (key, value) in &env {
+                argv.extend(["--setenv".into(), key.into(), value.clone()]);
+            }
+            argv.push("--".into());
+        }
+        if let Some(prlimit) = &sandbox.prlimit {
+            argv.push(prlimit.into());
+            let cpu_secs = self.timeout_ms.div_ceil(1000).max(2);
+            argv.push(format!("--cpu={cpu_secs}").into());
+            if !self.policy.disable_as_limit {
+                argv.push(format!("--as={MEMORY_LIMIT_BYTES}").into());
+            } else if !self.policy.asan_mode {
+                argv.push(format!("--data={MEMORY_LIMIT_BYTES}").into());
+            }
+            if self.writable_dir.is_some() {
+                argv.push(format!("--fsize={WRITABLE_FILE_LIMIT_BYTES}").into());
+            }
+            argv.push("--".into());
+        }
+        argv.push(self.program.into());
+        argv.extend(self.args);
+
+        let mut words = argv.into_iter();
+        let mut cmd = Command::new(words.next().unwrap_or_default());
+        cmd.args(words);
+        // The candidate must NEVER inherit host secrets (`REDFORGE_API_KEY`, `GH_TOKEN`, cloud
+        // credentials, `HOME`), also when there is no bwrap to clear the environment.
+        cmd.env_clear().envs(env);
+        #[cfg(windows)]
+        if let Some(sys_root) = std::env::var_os("SYSTEMROOT") {
+            cmd.env("SYSTEMROOT", sys_root);
+        }
+        cmd
+    }
+}

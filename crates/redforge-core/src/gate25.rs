@@ -15,10 +15,12 @@
 use crate::compiler::{
     ToolchainStatus, count_compiler_warnings, probe_forge, strip_secret_env_vars,
 };
-use crate::contract::{Backend, CandidateProposal, Language, validate_candidate};
+use crate::contract::{Backend, CandidateProposal, Language, SecurityProfile, validate_candidate};
 use crate::corpus::{Corpus, CorpusConfig};
-use crate::loop_engine::SecurityProfile;
-use crate::oracle::{BaselineOracle, ScoreWeights};
+use crate::duel::{Duel, DuelGround};
+use crate::oracle::{BaselineOracle, EvalReport, ScoreWeights};
+use crate::sandbox::{RunPolicy, SandboxedRun, sandbox_status};
+use crate::supervisor::{Limits, StdinSource, run_supervised};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -57,6 +59,9 @@ pub struct Gate25VariantResult {
     pub binary_bytes: Option<u64>,
     pub warning_count: u32,
     pub score_delta: f64,
+    /// Comparison in turns against the default build, on fresh inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duel: Option<Duel>,
     pub output_sha256: Option<String>,
     pub notes: Option<String>,
 }
@@ -70,12 +75,30 @@ pub struct Gate25SweepReport {
     pub bench_scale: usize,
     pub oracle_sha256: String,
     pub llvm_profdata_path: Option<String>,
+    #[serde(default)]
+    pub sandbox: String,
     pub variants: Vec<Gate25VariantResult>,
     pub winner_profile: Option<String>,
     pub recommended_rustflags: Option<String>,
 }
 
 impl Gate25SweepReport {
+    /// Variants that did not produce a verified result, with the reason. Empty when every
+    /// permutation compiled, ran and matched the oracle.
+    pub fn failures(&self) -> Vec<String> {
+        self.variants
+            .iter()
+            .filter(|v| v.skipped || !v.gate1_passed)
+            .map(|v| {
+                format!(
+                    "{}: {}",
+                    v.profile_id,
+                    v.notes.as_deref().unwrap_or("failed without a reason")
+                )
+            })
+            .collect()
+    }
+
     pub fn to_markdown(&self) -> String {
         let mut md = String::new();
         md.push_str(&format!(
@@ -87,18 +110,19 @@ impl Gate25SweepReport {
             self.bench_scale
         ));
         md.push_str(&format!(
-            "- **Oracle SHA-256:** `{}`\n- **llvm-profdata:** `{}`\n",
+            "- **Oracle SHA-256:** `{}`\n- **llvm-profdata:** `{}`\n- **Sandbox:** `{}`\n",
             &self.oracle_sha256[..16.min(self.oracle_sha256.len())],
             self.llvm_profdata_path
                 .as_deref()
-                .unwrap_or("not installed (PGO skipped)")
+                .unwrap_or("not installed (PGO skipped)"),
+            self.sandbox
         ));
         if let Some(w) = &self.winner_profile {
             md.push_str(&format!("- **Winner Profile:** `{w}`\n"));
         }
         md.push('\n');
         md.push_str(
-            "| Profile | LTO | Gate 1 | Median | Speedup | Peak RSS | Binary | Score | Notes |\n",
+            "| Profile | LTO | Gate 1 | Median | Speedup [95%] | Peak RSS | Binary | Score | Notes |\n",
         );
         md.push_str("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |\n");
         for v in &self.variants {
@@ -114,9 +138,9 @@ impl Gate25SweepReport {
                 .map(|m| format!("{m:.3} ms"))
                 .unwrap_or_else(|| "—".into());
             let spd = v
-                .speedup_vs_default
-                .map(|s| format!("**{s:.2}x**"))
-                .unwrap_or_else(|| "—".into());
+                .duel
+                .as_ref()
+                .map_or_else(|| "—".into(), |duel| format!("**{duel}**"));
             let rss = v
                 .peak_rss_kb
                 .map(|r| format!("{r} KB"))
@@ -135,26 +159,32 @@ impl Gate25SweepReport {
     }
 }
 
-/// Locates `llvm-profdata` in `PATH`, versioned system installs (`llvm-profdata-18`/`19`/`17`),
-/// or inside the active `rustc --print sysroot` `llvm-tools` component.
+fn command_stdout(program: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(program).args(args).output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The LLVM major version `rustc` was built with, from `rustc -vV`.
+fn parse_llvm_major(version_text: &str) -> Option<u32> {
+    let (_, rest) = version_text.split_once("LLVM version")?;
+    rest.trim_start_matches([':', ' '])
+        .split('.')
+        .next()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Locates an `llvm-profdata` that can read the profiles `rustc` writes. The raw profile format
+/// changes between LLVM releases, so a system tool of another version rejects them. In order:
+/// 1. the `llvm-tools` component of the active toolchain, which always matches;
+/// 2. a system tool with the same LLVM major version;
+/// 3. any other one, as a last resort: if it cannot read the profile the sweep reports it.
 pub fn find_llvm_profdata() -> Option<PathBuf> {
-    for candidate in [
-        "llvm-profdata",
-        "llvm-profdata-19",
-        "llvm-profdata-18",
-        "llvm-profdata-17",
-    ] {
-        if let Ok(out) = Command::new(candidate).arg("--version").output()
-            && out.status.success()
-        {
-            return Some(PathBuf::from(candidate));
-        }
-    }
-    if let Ok(out) = Command::new("rustc").args(["--print", "sysroot"]).output()
-        && out.status.success()
-    {
-        let sysroot = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-        let lib_dir = sysroot.join("lib").join("rustlib");
+    if let Some(sysroot) = command_stdout("rustc", &["--print", "sysroot"]) {
+        let lib_dir = PathBuf::from(sysroot.trim()).join("lib").join("rustlib");
         if let Ok(entries) = fs::read_dir(lib_dir) {
             for e in entries.flatten() {
                 let bin = e.path().join("bin").join(if cfg!(windows) {
@@ -168,7 +198,22 @@ pub fn find_llvm_profdata() -> Option<PathBuf> {
             }
         }
     }
-    None
+
+    let rustc_major = command_stdout("rustc", &["-vV"]).and_then(|v| parse_llvm_major(&v));
+    let mut names = vec!["llvm-profdata".to_string()];
+    if let Some(major) = rustc_major {
+        names.insert(0, format!("llvm-profdata-{major}"));
+    }
+    let mut fallback = None;
+    for name in names {
+        if let Some(text) = command_stdout(&name, &["--version"]) {
+            if rustc_major.is_some() && parse_llvm_major(&text) == rustc_major {
+                return Some(PathBuf::from(name));
+            }
+            fallback.get_or_insert(PathBuf::from(name));
+        }
+    }
+    fallback
 }
 
 struct FlagBuildSpec<'a> {
@@ -305,6 +350,25 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
         cfg.bench_scale.max(1),
     )?;
 
+    let duel_ground = DuelGround::prepare(
+        &ref_bin,
+        Language::Rust,
+        &cfg.corpus,
+        cfg.bench_runs,
+        cfg.timeout_ms,
+    )?;
+    let settle = |report: &mut EvalReport, bin: &Path| {
+        duel_ground.settle(
+            report,
+            bin,
+            bin,
+            Language::Rust,
+            !allow_unsafe,
+            &oracle.baseline_telemetry,
+            &cfg.weights,
+        )
+    };
+
     let mut variants = Vec::with_capacity(4);
     variants.push(Gate25VariantResult {
         profile_id: "default_release".into(),
@@ -325,6 +389,7 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
         binary_bytes: Some(ref_bytes),
         warning_count: ref_warns,
         score_delta: 0.0,
+        duel: None,
         output_sha256: Some(oracle.expected_sha256.clone()),
         notes: Some("baseline release reference".into()),
     });
@@ -371,7 +436,7 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
             Ok((bin, bytes, cms, warns)) => {
                 let g1 =
                     oracle.verify_gate1_with_policy(&bin, &corpus, Language::Rust, !allow_unsafe);
-                let rep = oracle.benchmark_gate2_with_quality(
+                let mut rep = oracle.benchmark_gate2_with_quality(
                     &bin,
                     Some(&dir),
                     Language::Rust,
@@ -384,13 +449,8 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
                     Vec::new(),
                     warns,
                 );
-                let spd = rep.telemetry.as_ref().and_then(|t| {
-                    if t.median_ms > 0.0 {
-                        Some(oracle.baseline_telemetry.median_ms / t.median_ms)
-                    } else {
-                        None
-                    }
-                });
+                let duel = settle(&mut rep, &bin);
+                let spd = duel.as_ref().map(|d| d.speedup.median);
                 variants.push(Gate25VariantResult {
                     profile_id: pid.into(),
                     rustflags: full_flags,
@@ -406,6 +466,7 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
                     binary_bytes: Some(bytes),
                     warning_count: warns,
                     score_delta: rep.score_delta,
+                    duel,
                     output_sha256: Some(rep.gate1.output_sha256),
                     notes: rep.gate1.failure_reason.or_else(|| Some(note.into())),
                 });
@@ -426,6 +487,7 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
                     binary_bytes: None,
                     warning_count: 0,
                     score_delta: -100.0,
+                    duel: None,
                     output_sha256: None,
                     notes: Some(err.lines().next().unwrap_or("compile failed").into()),
                 });
@@ -459,34 +521,24 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
                     allow_unsafe,
                 },
             )?;
-            // Train strictly on the deterministic corpus with env_clear() + LLVM_PROFILE_FILE
-            // (cannot reuse read-only bwrap root because LLVM runtime must emit .profraw files).
-            let train_wire = corpus.encode_wire();
-            let prof_pattern = prof_raw_abs.join("pgo_%p_%m.profraw");
-            let mut train_cmd = Command::new(&inst_bin);
-            train_cmd
-                .env_clear()
-                .env("LC_ALL", "C")
-                .env("LANG", "C")
-                .env("TZ", "UTC")
-                .env("LLVM_PROFILE_FILE", &prof_pattern)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            let mut child = train_cmd
-                .spawn()
-                .map_err(|e| format!("PGO training spawn failed: {e}"))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                std::thread::spawn(move || {
-                    use std::io::Write;
-                    let _ = stdin.write_all(&train_wire);
-                });
-            }
-            let st = child
-                .wait()
-                .map_err(|e| format!("PGO training wait failed: {e}"))?;
-            if !st.success() {
-                return Err(format!("PGO training binary exited with {st}"));
+            // Train strictly on the deterministic corpus, isolated like any other candidate run.
+            // The only thing opened for writing is the directory the profiles land in.
+            let train_cmd = SandboxedRun::new(&inst_bin, cfg.timeout_ms, RunPolicy::default())
+                .writable_dir(&prof_raw_abs)
+                .env("LLVM_PROFILE_FILE", prof_raw_abs.join("pgo_%p_%m.profraw"))
+                .into_command();
+            let trained = run_supervised(
+                train_cmd,
+                StdinSource::Bytes(corpus.encode_wire()),
+                false,
+                &Limits::with_timeout(cfg.timeout_ms),
+            )
+            .map_err(|e| format!("PGO training run failed: {e}"))?;
+            if !trained.status.success() {
+                return Err(format!(
+                    "PGO training binary exited with {}",
+                    trained.status
+                ));
             }
             // Merge `.profraw` -> `merged.profdata`
             let mut merge_cmd = Command::new(profdata);
@@ -523,7 +575,7 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
             )?;
             let g1 =
                 oracle.verify_gate1_with_policy(&pgo_bin, &corpus, Language::Rust, !allow_unsafe);
-            let rep = oracle.benchmark_gate2_with_quality(
+            let mut rep = oracle.benchmark_gate2_with_quality(
                 &pgo_bin,
                 Some(&pgo_dir.join("stage2_use")),
                 Language::Rust,
@@ -536,13 +588,8 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
                 Vec::new(),
                 warns,
             );
-            let spd = rep.telemetry.as_ref().and_then(|t| {
-                if t.median_ms > 0.0 {
-                    Some(oracle.baseline_telemetry.median_ms / t.median_ms)
-                } else {
-                    None
-                }
-            });
+            let duel = settle(&mut rep, &pgo_bin);
+            let spd = duel.as_ref().map(|d| d.speedup.median);
             Ok(Gate25VariantResult {
                 profile_id: "pgo_native".into(),
                 rustflags: if allow_unsafe {
@@ -562,6 +609,7 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
                 binary_bytes: Some(bytes),
                 warning_count: warns,
                 score_delta: rep.score_delta,
+                duel,
                 output_sha256: Some(rep.gate1.output_sha256),
                 notes: rep
                     .gate1
@@ -587,14 +635,15 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
                 binary_bytes: None,
                 warning_count: 0,
                 score_delta: 0.0,
+                duel: None,
                 output_sha256: None,
                 notes: Some(format!(
                     "PGO skipped: {}",
-                    err.lines().next().unwrap_or("runtime error")
+                    err.split_whitespace().collect::<Vec<_>>().join(" ")
                 )),
             }),
         }
-    } else {
+    } else if cfg.enable_pgo {
         variants.push(Gate25VariantResult {
             profile_id: "pgo_native".into(),
             rustflags: "-C target-cpu=native -C profile-use=...".into(),
@@ -610,6 +659,7 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
             binary_bytes: None,
             warning_count: 0,
             score_delta: 0.0,
+            duel: None,
             output_sha256: None,
             notes: Some("llvm-profdata not installed (rustup component add llvm-tools)".into()),
         });
@@ -617,8 +667,9 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
 
     let winner = variants
         .iter()
-        .filter(|v| v.gate1_passed && !v.skipped)
-        .max_by(|a, b| a.score_delta.total_cmp(&b.score_delta));
+        .filter(|v| v.gate1_passed && !v.skipped && v.score_delta > 0.0)
+        .max_by(|a, b| a.score_delta.total_cmp(&b.score_delta))
+        .or(variants.first());
 
     Ok(Gate25SweepReport {
         target_name: cfg.target_name.clone(),
@@ -627,6 +678,7 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
         corpus_frames: corpus.frames.len(),
         bench_scale: cfg.bench_scale.max(1),
         oracle_sha256: oracle.expected_sha256,
+        sandbox: sandbox_status().label.into(),
         llvm_profdata_path: profdata_bin.map(|p| p.display().to_string()),
         winner_profile: winner.map(|w| w.profile_id.clone()),
         recommended_rustflags: winner.map(|w| w.rustflags.clone()),
@@ -637,6 +689,15 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn llvm_major_is_read_from_rustc_and_from_profdata() {
+        let rustc = "rustc 1.101.0 (4fe83d837 2026-12-22)\nhost: x86_64-unknown-linux-gnu\nLLVM version: 23.1.8\n";
+        let ubuntu = "Ubuntu LLVM version 18.1.3\n  Optimized build.\n";
+        assert_eq!(parse_llvm_major(rustc), Some(23));
+        assert_eq!(parse_llvm_major(ubuntu), Some(18));
+        assert_eq!(parse_llvm_major("LLVM (http://llvm.org/)"), None);
+    }
 
     #[test]
     fn gate25_sweep_verifies_sha256_across_compiler_flag_permutations() {
@@ -699,6 +760,11 @@ mod tests {
             fat_v.output_sha256.as_deref(),
             Some(report.oracle_sha256.as_str())
         );
+        // With the toolchain's own `llvm-tools` there is no excuse for skipping PGO.
+        if find_llvm_profdata().is_some_and(|p| p.is_absolute()) {
+            assert_eq!(report.failures(), Vec::<String>::new());
+            assert_eq!(report.variants.len(), 4);
+        }
         assert!(
             report
                 .to_markdown()

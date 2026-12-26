@@ -1,0 +1,99 @@
+name: Modules
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  modules:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Isolation for candidates
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap time
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: The core brings no HTTP client and no database
+        run: |
+          cargo tree --locked -p redforge-core -e normal > core-tree.txt
+          cat core-tree.txt
+          ! grep -E 'ureq|rusqlite|redforge-evolve' core-tree.txt
+
+      - name: Zero warnings, core alone, without AI and complete
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          cargo clippy --locked -p redforge-core --all-targets
+          cargo clippy --locked -p redforge-cli --no-default-features --all-targets
+          cargo clippy --locked -p redforge-cli --no-default-features --features js --all-targets
+          cargo clippy --locked -p redforge-core -p redforge-evolve -p redforge-lang-js -p redforge-cli --all-targets
+
+      - name: Tests of the CLI without AI
+        run: cargo test --locked -p redforge-cli --no-default-features
+
+      - name: Only the language you choose, from its official source
+        run: |
+          redforge() { cargo run --locked -q -p redforge-cli --no-default-features -- "$@"; }
+          curl -fsSL https://ziglang.org/download/index.json | jq -c '."0.14.0"."x86_64-linux"'
+          curl -fsSL 'https://go.dev/dl/?mode=json' |
+            jq -c '.[0].files[] | select(.os == "linux" and .arch == "amd64")'
+          if redforge setup zig < /dev/null; then exit 1; fi
+          redforge setup zig --yes
+          export PATH="$HOME/.local/bin:$PATH"
+          redforge setup go --yes
+          redforge modules
+          redforge arena --target examples/kernels/zig_candidate/src/main.zig --name zig_only --langs zig \
+            --entry zig:examples/kernels/zig_candidate/src/main.zig --bench-runs 3 --require-all
+          redforge arena --target examples/kernels/zig_candidate/src/main.zig --name go_and_zig \
+            --entry zig:examples/kernels/zig_candidate/src/main.zig \
+            --entry go:examples/kernels/go_candidate/src/main.go --require-all
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: JavaScript alone (experimental)
+        run: |
+          cargo test --locked -p redforge-lang-js
+          for file in fold_accents/only_not_ascii search_documents/candidate; do
+            dir="examples/javascript/$(dirname "$file")"
+            cargo run --locked -q -p redforge-cli --no-default-features --features js -- js \
+              --original "$dir/original.mjs" --candidate "examples/javascript/$file.mjs" \
+              --cases "$dir/cases.json" --rounds 15 --require-all | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Size and cold build time
+        run: |
+          measure() {
+            local label="$1" dir="$2"; shift 2
+            local start end target line
+            target="$(mktemp -d)"
+            start=$(date +%s.%N)
+            (cd "$dir" && CARGO_TARGET_DIR="$target" cargo build --locked --release -q -p redforge-cli "$@")
+            end=$(date +%s.%N)
+            line="$(printf '| %s | %s | %.1f |' "$label" "$(stat -c %s "$target/release/redforge")" \
+              "$(echo "$end - $start" | bc)")"
+            echo "$line" | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+          printf '| Build | Bytes | Seconds |\n|---|---:|---:|\n' >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$GITHUB_BASE_REF" ]; then
+            git worktree add -q ../base "origin/$GITHUB_BASE_REF"
+            measure "base branch" ../base
+          fi
+          measure "complete" .
+          measure "without AI" . --no-default-features

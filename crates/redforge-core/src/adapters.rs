@@ -66,6 +66,7 @@ pub fn adapter_for(lang: Language) -> &'static dyn LanguageAdapter {
         Language::C => &C_ADAPTER,
         Language::Cpp => &CPP_ADAPTER,
         Language::Rattle => &RATTLE_ADAPTER,
+        Language::Go => &crate::go::GoAdapter,
     }
 }
 
