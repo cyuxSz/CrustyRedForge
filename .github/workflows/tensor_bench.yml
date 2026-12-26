@@ -129,7 +129,7 @@ jobs:
     # Phase 3 step 2a: parse a real GGUF header and stream its largest Q4_0 matrix row by row.
     # The model is cached between runs; the download happens only on a cache miss.
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -168,9 +168,19 @@ jobs:
           grep -q "real_gguf_header_and_q4_0_tensor_stream ... ok" gguf_stream_report.txt
           grep -q "tensor=" gguf_stream_report.txt
 
-      - name: Upload the streaming report (zero secrets)
+      - name: Qwen2 greedy parity, perplexity and tok/s (writes tensor_benchmark_report.md)
+        run: |
+          cargo test -p redforge-tensor --release -- --ignored real_qwen2 --nocapture | tee qwen2_parity.txt
+          grep -q "real_qwen2_greedy_parity_report ... ok" qwen2_parity.txt
+          test -s tensor_benchmark_report.md
+          cat tensor_benchmark_report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the streaming and parity reports (zero secrets)
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: gguf-stream-report
-          path: gguf_stream_report.txt
+          path: |
+            gguf_stream_report.txt
+            qwen2_parity.txt
+            tensor_benchmark_report.md

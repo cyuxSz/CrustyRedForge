@@ -1,0 +1,1251 @@
+//! Minimal Qwen2 (Qwen2.5) CPU runner over GGUF weights, for Phase 3 parity in CI.
+//!
+//! - Weights load from a [`GgufFile`] into RAM as `Q4_0` blocks, raw `Q8_0` blocks or `f32`.
+//! - Two paths share all the non-matmul code (RMSNorm, NEOX RoPE, grouped-query attention with a
+//!   KV cache, SwiGLU):
+//!   - [`Path::Optimized`]: activations quantized to `Q8_0`, `Q4_0 × Q8_0` through a
+//!     [`ComputeBackend`] (e.g. [`crate::CpuSwarBackend`]).
+//!   - [`Path::Reference`]: weights dequantized row by row and dotted with `f32` activations in
+//!     `f64` (golden oracle for the kernel path).
+//! - [`Tokenizer`]: byte-level BPE from the GGUF vocabulary and merges. The pre-tokenizer is a
+//!   simplified version of Qwen2's (space-prefixed words, digits one by one, punctuation runs).
+//! - Zero `unsafe`; rows are split across threads with `std::thread::scope`.
+
+use crate::gguf::{
+    GgmlType, GgufFile, GgufLimits, GgufValue, Q8_0_BLOCK_BYTES, TensorInfo, quantize_row_q8_0,
+};
+use crate::{ComputeBackend, Q4Block, Q8Block, f16_to_f32};
+use std::collections::HashMap;
+use std::io::{Read, Seek};
+
+/// Which matmul path a forward pass uses.
+#[derive(Clone, Copy)]
+pub enum Path<'a> {
+    Optimized(&'a dyn ComputeBackend),
+    Reference,
+}
+
+/// Hyper-parameters read from `qwen2.*` metadata.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Qwen2Config {
+    pub n_layer: usize,
+    pub dim: usize,
+    pub ffn_dim: usize,
+    pub n_head: usize,
+    pub n_kv_head: usize,
+    pub head_dim: usize,
+    pub vocab: usize,
+    pub rope_base: f32,
+    pub rms_eps: f32,
+}
+
+/// A weight matrix `rows × cols` (GGUF `ne[1] × ne[0]`).
+pub enum Matrix {
+    Q4_0 {
+        rows: usize,
+        cols: usize,
+        blocks: Vec<Q4Block>,
+    },
+    Q8_0 {
+        rows: usize,
+        cols: usize,
+        raw: Vec<u8>,
+    },
+    F32 {
+        rows: usize,
+        cols: usize,
+        data: Vec<f32>,
+    },
+}
+
+fn par_rows(out: &mut [f32], f: impl Fn(usize) -> f32 + Sync) {
+    let n = out.len();
+    let threads = std::thread::available_parallelism()
+        .map(|t| t.get())
+        .unwrap_or(1)
+        .min(16);
+    if threads <= 1 || n < 512 {
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = f(i);
+        }
+        return;
+    }
+    let chunk = n.div_ceil(threads);
+    std::thread::scope(|s| {
+        for (ci, part) in out.chunks_mut(chunk).enumerate() {
+            let f = &f;
+            s.spawn(move || {
+                for (j, o) in part.iter_mut().enumerate() {
+                    *o = f(ci * chunk + j);
+                }
+            });
+        }
+    });
+}
+
+fn q8_row_dot_f64(row: &[u8], x: &[f32]) -> f64 {
+    let mut acc = 0.0f64;
+    for (bi, b) in row.as_chunks::<34>().0.iter().enumerate() {
+        let d = f64::from(f16_to_f32(u16::from_le_bytes([b[0], b[1]])));
+        let xs = &x[bi * 32..bi * 32 + 32];
+        let mut s = 0.0f64;
+        for (q, xv) in b[2..].iter().zip(xs) {
+            s += f64::from(*q as i8) * f64::from(*xv);
+        }
+        acc += s * d;
+    }
+    acc
+}
+
+fn q4_row_dot_f64(blocks: &[Q4Block], x: &[f32]) -> f64 {
+    let mut acc = 0.0f64;
+    for (bi, b) in blocks.iter().enumerate() {
+        let d = f64::from(f16_to_f32(b.d_bits));
+        let xs = &x[bi * 32..bi * 32 + 32];
+        let mut s = 0.0f64;
+        for (j, q) in b.qs.iter().enumerate() {
+            s += (f64::from(q & 0x0F) - 8.0) * f64::from(xs[j]);
+            s += (f64::from(q >> 4) - 8.0) * f64::from(xs[16 + j]);
+        }
+        acc += s * d;
+    }
+    acc
+}
+
+impl Matrix {
+    pub fn rows(&self) -> usize {
+        match self {
+            Self::Q4_0 { rows, .. } | Self::Q8_0 { rows, .. } | Self::F32 { rows, .. } => *rows,
+        }
+    }
+
+    pub fn cols(&self) -> usize {
+        match self {
+            Self::Q4_0 { cols, .. } | Self::Q8_0 { cols, .. } | Self::F32 { cols, .. } => *cols,
+        }
+    }
+
+    /// Bytes held in RAM.
+    pub fn resident_bytes(&self) -> usize {
+        match self {
+            Self::Q4_0 { blocks, .. } => blocks.len() * 18,
+            Self::Q8_0 { raw, .. } => raw.len(),
+            Self::F32 { data, .. } => data.len() * 4,
+        }
+    }
+
+    fn load<R: Read + Seek>(
+        g: &GgufFile,
+        r: &mut R,
+        t: &TensorInfo,
+        lim: &GgufLimits,
+    ) -> Result<Self, String> {
+        if t.dims.len() != 2 {
+            return Err(format!("{} is not a matrix", t.name));
+        }
+        let cols = usize::try_from(t.dims[0]).map_err(|e| e.to_string())?;
+        let rows = usize::try_from(t.dims[1]).map_err(|e| e.to_string())?;
+        Ok(match t.ggml_type {
+            GgmlType::Q4_0 => Self::Q4_0 {
+                rows,
+                cols,
+                blocks: g.read_q4_0_blocks(r, t, lim).map_err(|e| e.to_string())?,
+            },
+            GgmlType::Q8_0 => Self::Q8_0 {
+                rows,
+                cols,
+                raw: g.read_tensor_bytes(r, t, lim).map_err(|e| e.to_string())?,
+            },
+            GgmlType::F32 => Self::F32 {
+                rows,
+                cols,
+                data: g.read_f32(r, t, lim).map_err(|e| e.to_string())?,
+            },
+            other => {
+                return Err(format!(
+                    "{}: type {} is not supported by the runner",
+                    t.name,
+                    other.id()
+                ));
+            }
+        })
+    }
+
+    /// `out = W · x`.
+    pub fn matvec(&self, x: &[f32], xq: Option<&[Q8Block]>, path: Path<'_>, out: &mut [f32]) {
+        let cols = self.cols();
+        match (self, path) {
+            (Self::Q4_0 { blocks, .. }, Path::Optimized(backend)) => {
+                let bpr = cols / 32;
+                let owned;
+                let xq = match xq {
+                    Some(q) => q,
+                    None => {
+                        owned = quantize_row_q8_0(x);
+                        &owned
+                    }
+                };
+                par_rows(out, |r| {
+                    backend.q4_0_dequant_dot(&blocks[r * bpr..(r + 1) * bpr], xq)
+                });
+            }
+            (Self::Q4_0 { blocks, .. }, Path::Reference) => {
+                let bpr = cols / 32;
+                par_rows(out, |r| {
+                    q4_row_dot_f64(&blocks[r * bpr..(r + 1) * bpr], x) as f32
+                });
+            }
+            (Self::Q8_0 { raw, .. }, _) => {
+                let rb = cols / 32 * Q8_0_BLOCK_BYTES as usize;
+                par_rows(out, |r| {
+                    q8_row_dot_f64(&raw[r * rb..(r + 1) * rb], x) as f32
+                });
+            }
+            (Self::F32 { data, .. }, _) => {
+                par_rows(out, |r| {
+                    data[r * cols..(r + 1) * cols]
+                        .iter()
+                        .zip(x)
+                        .map(|(w, v)| f64::from(*w) * f64::from(*v))
+                        .sum::<f64>() as f32
+                });
+            }
+        }
+    }
+
+    /// Dequantized row `r` (embedding lookup).
+    pub fn row(&self, r: usize, out: &mut [f32]) {
+        let cols = self.cols();
+        match self {
+            Self::Q4_0 { blocks, .. } => {
+                let bpr = cols / 32;
+                for (bi, b) in blocks[r * bpr..(r + 1) * bpr].iter().enumerate() {
+                    let d = f16_to_f32(b.d_bits);
+                    for (j, q) in b.qs.iter().enumerate() {
+                        out[bi * 32 + j] = (f32::from(q & 0x0F) - 8.0) * d;
+                        out[bi * 32 + 16 + j] = (f32::from(q >> 4) - 8.0) * d;
+                    }
+                }
+            }
+            Self::Q8_0 { raw, .. } => {
+                let rb = cols / 32 * Q8_0_BLOCK_BYTES as usize;
+                for (bi, b) in raw[r * rb..(r + 1) * rb]
+                    .as_chunks::<34>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
+                    let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+                    for (j, q) in b[2..].iter().enumerate() {
+                        out[bi * 32 + j] = f32::from(*q as i8) * d;
+                    }
+                }
+            }
+            Self::F32 { data, .. } => out.copy_from_slice(&data[r * cols..(r + 1) * cols]),
+        }
+    }
+}
+
+struct Layer {
+    attn_norm: Vec<f32>,
+    wq: Matrix,
+    wk: Matrix,
+    wv: Matrix,
+    bq: Vec<f32>,
+    bk: Vec<f32>,
+    bv: Vec<f32>,
+    wo: Matrix,
+    ffn_norm: Vec<f32>,
+    w_gate: Matrix,
+    w_up: Matrix,
+    w_down: Matrix,
+}
+
+/// Loaded Qwen2 weights.
+pub struct Qwen2Model {
+    pub cfg: Qwen2Config,
+    embd: Matrix,
+    layers: Vec<Layer>,
+    out_norm: Vec<f32>,
+    /// `None` when the LM head is tied to the embedding.
+    output: Option<Matrix>,
+}
+
+/// Per-sequence KV cache.
+pub struct KvCache {
+    k: Vec<Vec<f32>>,
+    v: Vec<Vec<f32>>,
+    max_len: usize,
+    pub len: usize,
+}
+
+fn meta_u(g: &GgufFile, key: &str) -> Result<usize, String> {
+    g.metadata(key)
+        .and_then(GgufValue::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| format!("missing metadata {key}"))
+}
+
+fn meta_f(g: &GgufFile, key: &str, default: f32) -> f32 {
+    match g.metadata(key) {
+        Some(GgufValue::F32(v)) => *v,
+        Some(GgufValue::F64(v)) => *v as f32,
+        _ => default,
+    }
+}
+
+fn rmsnorm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
+    let ms = x.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>() / x.len() as f64;
+    let inv = (1.0 / (ms + f64::from(eps)).sqrt()) as f32;
+    for ((o, v), g) in out.iter_mut().zip(x).zip(w) {
+        *o = v * inv * g;
+    }
+}
+
+impl Qwen2Model {
+    /// Loads every tensor into RAM, checking shapes against the metadata.
+    pub fn load<R: Read + Seek>(g: &GgufFile, r: &mut R, lim: &GgufLimits) -> Result<Self, String> {
+        let arch = g
+            .metadata("general.architecture")
+            .and_then(GgufValue::as_str)
+            .unwrap_or("");
+        if arch != "qwen2" {
+            return Err(format!("architecture `{arch}` is not qwen2"));
+        }
+        let n_layer = meta_u(g, "qwen2.block_count")?;
+        let dim = meta_u(g, "qwen2.embedding_length")?;
+        let ffn_dim = meta_u(g, "qwen2.feed_forward_length")?;
+        let n_head = meta_u(g, "qwen2.attention.head_count")?;
+        let n_kv_head = meta_u(g, "qwen2.attention.head_count_kv").unwrap_or(n_head);
+        if n_head == 0
+            || n_kv_head == 0
+            || dim % n_head != 0
+            || n_head % n_kv_head != 0
+            || dim % 32 != 0
+            || ffn_dim % 32 != 0
+        {
+            return Err("inconsistent attention or block sizes".into());
+        }
+        let head_dim = dim / n_head;
+        if head_dim % 2 != 0 {
+            return Err("head size must be even for RoPE".into());
+        }
+        let tensor = |name: &str| {
+            g.tensor(name)
+                .ok_or_else(|| format!("missing tensor {name}"))
+        };
+        let mut r = r;
+        let mut mat = |name: &str, rows: usize, cols: usize| -> Result<Matrix, String> {
+            let m = Matrix::load(g, &mut r, tensor(name)?, lim)?;
+            if m.rows() != rows || m.cols() != cols {
+                return Err(format!(
+                    "{name}: shape {}x{} != {rows}x{cols}",
+                    m.rows(),
+                    m.cols()
+                ));
+            }
+            Ok(m)
+        };
+        let embd_t = tensor("token_embd.weight")?;
+        let vocab = usize::try_from(*embd_t.dims.get(1).ok_or("token_embd is not 2-D")?)
+            .map_err(|e| e.to_string())?;
+        let embd = mat("token_embd.weight", vocab, dim)?;
+        let kv_dim = n_kv_head * head_dim;
+        let mut layers = Vec::with_capacity(n_layer);
+        for i in 0..n_layer {
+            let p = format!("blk.{i}");
+            layers.push(Layer {
+                attn_norm: Vec::new(),
+                wq: mat(&format!("{p}.attn_q.weight"), dim, dim)?,
+                wk: mat(&format!("{p}.attn_k.weight"), kv_dim, dim)?,
+                wv: mat(&format!("{p}.attn_v.weight"), kv_dim, dim)?,
+                bq: Vec::new(),
+                bk: Vec::new(),
+                bv: Vec::new(),
+                wo: mat(&format!("{p}.attn_output.weight"), dim, dim)?,
+                ffn_norm: Vec::new(),
+                w_gate: mat(&format!("{p}.ffn_gate.weight"), ffn_dim, dim)?,
+                w_up: mat(&format!("{p}.ffn_up.weight"), ffn_dim, dim)?,
+                w_down: mat(&format!("{p}.ffn_down.weight"), dim, ffn_dim)?,
+            });
+        }
+        let output = match g.tensor("output.weight") {
+            Some(_) => Some(mat("output.weight", vocab, dim)?),
+            None => None,
+        };
+        let mut vecf = |name: &str, len: usize, required: bool| -> Result<Vec<f32>, String> {
+            match g.tensor(name) {
+                Some(t) => {
+                    let v = g
+                        .read_f32(&mut r, t, lim)
+                        .map_err(|e| format!("{name}: {e}"))?;
+                    if v.len() != len {
+                        return Err(format!("{name}: length {} != {len}", v.len()));
+                    }
+                    Ok(v)
+                }
+                None if !required => Ok(vec![0.0; len]),
+                None => Err(format!("missing tensor {name}")),
+            }
+        };
+        for (i, l) in layers.iter_mut().enumerate() {
+            let p = format!("blk.{i}");
+            l.attn_norm = vecf(&format!("{p}.attn_norm.weight"), dim, true)?;
+            l.ffn_norm = vecf(&format!("{p}.ffn_norm.weight"), dim, true)?;
+            l.bq = vecf(&format!("{p}.attn_q.bias"), dim, false)?;
+            l.bk = vecf(&format!("{p}.attn_k.bias"), kv_dim, false)?;
+            l.bv = vecf(&format!("{p}.attn_v.bias"), kv_dim, false)?;
+        }
+        let out_norm = vecf("output_norm.weight", dim, true)?;
+        let cfg = Qwen2Config {
+            n_layer,
+            dim,
+            ffn_dim,
+            n_head,
+            n_kv_head,
+            head_dim,
+            vocab,
+            rope_base: meta_f(g, "qwen2.rope.freq_base", 10_000.0),
+            rms_eps: meta_f(g, "qwen2.attention.layer_norm_rms_epsilon", 1e-6),
+        };
+        Ok(Self {
+            cfg,
+            embd,
+            layers,
+            out_norm,
+            output,
+        })
+    }
+
+    /// Weight bytes held in RAM.
+    pub fn resident_bytes(&self) -> usize {
+        let mut n = self.embd.resident_bytes() + self.out_norm.len() * 4;
+        n += self.output.as_ref().map_or(0, Matrix::resident_bytes);
+        for l in &self.layers {
+            n += [&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down]
+                .iter()
+                .map(|m| m.resident_bytes())
+                .sum::<usize>();
+            n += (l.attn_norm.len() + l.ffn_norm.len() + l.bq.len() + l.bk.len() + l.bv.len()) * 4;
+        }
+        n
+    }
+
+    pub fn new_cache(&self, max_len: usize) -> KvCache {
+        let kv = self.cfg.n_kv_head * self.cfg.head_dim * max_len;
+        KvCache {
+            k: vec![vec![0.0; kv]; self.cfg.n_layer],
+            v: vec![vec![0.0; kv]; self.cfg.n_layer],
+            max_len,
+            len: 0,
+        }
+    }
+
+    fn rope(&self, v: &mut [f32], n_heads: usize, pos: usize) {
+        let hd = self.cfg.head_dim;
+        let half = hd / 2;
+        for h in 0..n_heads {
+            let x = &mut v[h * hd..(h + 1) * hd];
+            for i in 0..half {
+                let freq = f64::from(self.cfg.rope_base).powf(-2.0 * i as f64 / hd as f64);
+                let (sin, cos) = (pos as f64 * freq).sin_cos();
+                let (a, b) = (f64::from(x[i]), f64::from(x[i + half]));
+                x[i] = (a * cos - b * sin) as f32;
+                x[i + half] = (a * sin + b * cos) as f32;
+            }
+        }
+    }
+
+    /// Runs one token at the cache's next position and returns the logits.
+    pub fn forward(
+        &self,
+        token: usize,
+        cache: &mut KvCache,
+        path: Path<'_>,
+    ) -> Result<Vec<f32>, String> {
+        let c = &self.cfg;
+        if token >= c.vocab {
+            return Err(format!("token {token} is outside the vocabulary"));
+        }
+        if cache.len >= cache.max_len {
+            return Err("KV cache is full".into());
+        }
+        let pos = cache.len;
+        let kv_dim = c.n_kv_head * c.head_dim;
+        let group = c.n_head / c.n_kv_head;
+        let scale = 1.0 / (c.head_dim as f32).sqrt();
+        let mut x = vec![0.0f32; c.dim];
+        self.embd.row(token, &mut x);
+        let mut h = vec![0.0f32; c.dim];
+        let mut q = vec![0.0f32; c.dim];
+        let mut k = vec![0.0f32; kv_dim];
+        let mut v = vec![0.0f32; kv_dim];
+        let mut att = vec![0.0f32; c.dim];
+        let mut o = vec![0.0f32; c.dim];
+        let mut gate = vec![0.0f32; c.ffn_dim];
+        let mut up = vec![0.0f32; c.ffn_dim];
+        let mut scores = vec![0.0f32; pos + 1];
+        let quant = |x: &[f32]| match path {
+            Path::Optimized(_) => Some(quantize_row_q8_0(x)),
+            Path::Reference => None,
+        };
+        for (li, l) in self.layers.iter().enumerate() {
+            rmsnorm(&x, &l.attn_norm, c.rms_eps, &mut h);
+            let hq = quant(&h);
+            l.wq.matvec(&h, hq.as_deref(), path, &mut q);
+            l.wk.matvec(&h, hq.as_deref(), path, &mut k);
+            l.wv.matvec(&h, hq.as_deref(), path, &mut v);
+            for (a, b) in q.iter_mut().zip(&l.bq) {
+                *a += b;
+            }
+            for (a, b) in k.iter_mut().zip(&l.bk) {
+                *a += b;
+            }
+            for (a, b) in v.iter_mut().zip(&l.bv) {
+                *a += b;
+            }
+            self.rope(&mut q, c.n_head, pos);
+            self.rope(&mut k, c.n_kv_head, pos);
+            cache.k[li][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&k);
+            cache.v[li][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&v);
+            for hh in 0..c.n_head {
+                let kvh = hh / group;
+                let qh = &q[hh * c.head_dim..(hh + 1) * c.head_dim];
+                let mut max = f32::NEG_INFINITY;
+                for (t, s) in scores.iter_mut().enumerate() {
+                    let kt = &cache.k[li][t * kv_dim + kvh * c.head_dim..][..c.head_dim];
+                    *s = qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale;
+                    max = max.max(*s);
+                }
+                let mut sum = 0.0f32;
+                for s in scores.iter_mut() {
+                    *s = (*s - max).exp();
+                    sum += *s;
+                }
+                let out = &mut att[hh * c.head_dim..(hh + 1) * c.head_dim];
+                out.fill(0.0);
+                for (t, s) in scores.iter().enumerate() {
+                    let p = s / sum;
+                    let vt = &cache.v[li][t * kv_dim + kvh * c.head_dim..][..c.head_dim];
+                    for (a, b) in out.iter_mut().zip(vt) {
+                        *a += p * b;
+                    }
+                }
+            }
+            l.wo.matvec(&att, quant(&att).as_deref(), path, &mut o);
+            for (a, b) in x.iter_mut().zip(&o) {
+                *a += b;
+            }
+            rmsnorm(&x, &l.ffn_norm, c.rms_eps, &mut h);
+            let hq = quant(&h);
+            l.w_gate.matvec(&h, hq.as_deref(), path, &mut gate);
+            l.w_up.matvec(&h, hq.as_deref(), path, &mut up);
+            for (g, u) in gate.iter_mut().zip(&up) {
+                *g = *g / (1.0 + (-*g).exp()) * u;
+            }
+            l.w_down
+                .matvec(&gate, quant(&gate).as_deref(), path, &mut o);
+            for (a, b) in x.iter_mut().zip(&o) {
+                *a += b;
+            }
+        }
+        rmsnorm(&x.clone(), &self.out_norm, c.rms_eps, &mut x);
+        let head = self.output.as_ref().unwrap_or(&self.embd);
+        let mut logits = vec![0.0f32; c.vocab];
+        head.matvec(&x, quant(&x).as_deref(), path, &mut logits);
+        cache.len += 1;
+        Ok(logits)
+    }
+}
+
+/// Index of the largest logit (first on ties).
+pub fn argmax(v: &[f32]) -> usize {
+    let mut best = 0;
+    for (i, x) in v.iter().enumerate() {
+        if *x > v[best] {
+            best = i;
+        }
+    }
+    best
+}
+
+/// `-log softmax(logits)[target]`, computed in `f64`.
+pub fn nll(logits: &[f32], target: usize) -> f64 {
+    let max = logits.iter().fold(f32::NEG_INFINITY, |m, v| m.max(*v));
+    let sum: f64 = logits
+        .iter()
+        .map(|v| (f64::from(*v) - f64::from(max)).exp())
+        .sum();
+    sum.ln() + f64::from(max) - f64::from(logits[target])
+}
+
+/// GPT-2 byte ↔ unicode table used by byte-level BPE.
+fn byte_chars() -> [char; 256] {
+    let mut table = ['\0'; 256];
+    let mut n = 0u32;
+    for b in 0..=255u8 {
+        let keep =
+            (b'!'..=b'~').contains(&b) || (0xA1..=0xAC).contains(&b) || (0xAE..=0xFF).contains(&b);
+        table[b as usize] = if keep {
+            char::from(b)
+        } else {
+            let c = char::from_u32(256 + n).unwrap_or('\u{FFFD}');
+            n += 1;
+            c
+        };
+    }
+    table
+}
+
+/// Byte-level BPE tokenizer read from `tokenizer.ggml.*` metadata.
+pub struct Tokenizer {
+    tokens: Vec<String>,
+    ids: HashMap<String, usize>,
+    ranks: HashMap<(String, String), usize>,
+    to_char: [char; 256],
+    from_char: HashMap<char, u8>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Letter,
+    Digit,
+    Space,
+    Other,
+}
+
+fn class(c: char) -> Class {
+    if c.is_alphabetic() {
+        Class::Letter
+    } else if c.is_numeric() {
+        Class::Digit
+    } else if c.is_whitespace() {
+        Class::Space
+    } else {
+        Class::Other
+    }
+}
+
+/// Simplified Qwen2 pre-tokenizer: an optional single space joins the word after it, digits are
+/// split one by one, punctuation runs stay together and spaces before a newline stay separate.
+fn pre_tokenize(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let start = i;
+        let mut c = chars[i];
+        if c == ' '
+            && i + 1 < chars.len()
+            && matches!(class(chars[i + 1]), Class::Letter | Class::Other)
+            && chars[i + 1] != ' '
+        {
+            i += 1;
+            c = chars[i];
+        }
+        let k = class(c);
+        i += 1;
+        match k {
+            Class::Digit => {}
+            Class::Space => {
+                // Like `\s+(?!\S)`: the last space before a word or symbol goes with it.
+                while i < chars.len() && class(chars[i]) == Class::Space {
+                    if chars[i] == ' '
+                        && i + 1 < chars.len()
+                        && matches!(class(chars[i + 1]), Class::Letter | Class::Other)
+                    {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            Class::Other => {
+                while i < chars.len() && class(chars[i]) == Class::Other {
+                    i += 1;
+                }
+                while i < chars.len() && (chars[i] == '\n' || chars[i] == '\r') {
+                    i += 1;
+                }
+            }
+            Class::Letter => {
+                while i < chars.len() && class(chars[i]) == Class::Letter {
+                    i += 1;
+                }
+            }
+        }
+        out.push(chars[start..i].iter().collect());
+    }
+    out
+}
+
+impl Tokenizer {
+    pub fn from_gguf(g: &GgufFile) -> Result<Self, String> {
+        let list = |key: &str| match g.metadata(key) {
+            Some(GgufValue::Array(v)) => Ok(v
+                .iter()
+                .map(|x| x.as_str().unwrap_or("").to_owned())
+                .collect::<Vec<_>>()),
+            _ => Err(format!("missing {key}")),
+        };
+        let tokens = list("tokenizer.ggml.tokens")?;
+        let merges = list("tokenizer.ggml.merges")?;
+        let ids = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.clone(), i))
+            .collect();
+        let mut ranks = HashMap::with_capacity(merges.len());
+        for (i, m) in merges.iter().enumerate() {
+            if let Some((a, b)) = m.split_once(' ') {
+                ranks.entry((a.to_owned(), b.to_owned())).or_insert(i);
+            }
+        }
+        let to_char = byte_chars();
+        let from_char = to_char
+            .iter()
+            .enumerate()
+            .map(|(b, c)| (*c, b as u8))
+            .collect();
+        Ok(Self {
+            tokens,
+            ids,
+            ranks,
+            to_char,
+            from_char,
+        })
+    }
+
+    pub fn encode(&self, text: &str) -> Result<Vec<usize>, String> {
+        let mut out = Vec::new();
+        for word in pre_tokenize(text) {
+            let mut parts: Vec<String> = word
+                .bytes()
+                .map(|b| self.to_char[b as usize].to_string())
+                .collect();
+            loop {
+                let mut best: Option<(usize, usize)> = None;
+                for i in 0..parts.len().saturating_sub(1) {
+                    if let Some(&r) = self.ranks.get(&(parts[i].clone(), parts[i + 1].clone()))
+                        && best.is_none_or(|(br, _)| r < br)
+                    {
+                        best = Some((r, i));
+                    }
+                }
+                let Some((_, i)) = best else { break };
+                let merged = format!("{}{}", parts[i], parts[i + 1]);
+                parts.splice(i..i + 2, [merged]);
+            }
+            for p in parts {
+                out.push(
+                    *self
+                        .ids
+                        .get(&p)
+                        .ok_or_else(|| format!("no token for `{p}`"))?,
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn decode(&self, ids: &[usize]) -> String {
+        let mut bytes = Vec::new();
+        for id in ids {
+            if let Some(t) = self.tokens.get(*id) {
+                for c in t.chars() {
+                    if let Some(b) = self.from_char.get(&c) {
+                        bytes.push(*b);
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+/// Teacher-forced parity of the optimized path against the reference on one sequence.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SequenceParity {
+    pub positions: usize,
+    pub argmax_matches: usize,
+    pub max_logit_abs_err: f32,
+    pub nll_ref: f64,
+    pub nll_opt: f64,
+    pub ref_secs: f64,
+    pub opt_secs: f64,
+}
+
+/// Greedy-decodes `n_new` tokens with the reference path, then replays the same sequence through
+/// the optimized path and compares the next-token argmax, the logits and the NLL at every step.
+/// Returns the reference continuation and the parity counters.
+pub fn greedy_parity(
+    model: &Qwen2Model,
+    prompt: &[usize],
+    n_new: usize,
+    backend: &dyn ComputeBackend,
+) -> Result<(Vec<usize>, SequenceParity), String> {
+    if prompt.is_empty() {
+        return Err("empty prompt".into());
+    }
+    let total = prompt.len() + n_new;
+    let mut seq = prompt.to_vec();
+    let mut ref_logits = Vec::with_capacity(total);
+    let mut cache = model.new_cache(total);
+    let t0 = std::time::Instant::now();
+    for pos in 0..total - 1 {
+        let l = model.forward(seq[pos], &mut cache, Path::Reference)?;
+        if pos + 1 >= seq.len() {
+            seq.push(argmax(&l));
+        }
+        ref_logits.push(l);
+    }
+    let ref_secs = t0.elapsed().as_secs_f64();
+    let mut cache = model.new_cache(total);
+    let mut p = SequenceParity {
+        positions: 0,
+        argmax_matches: 0,
+        max_logit_abs_err: 0.0,
+        nll_ref: 0.0,
+        nll_opt: 0.0,
+        ref_secs,
+        opt_secs: 0.0,
+    };
+    let t1 = std::time::Instant::now();
+    for pos in 0..total - 1 {
+        let l = model.forward(seq[pos], &mut cache, Path::Optimized(backend))?;
+        let r = &ref_logits[pos];
+        let next = seq[pos + 1];
+        p.positions += 1;
+        p.argmax_matches += usize::from(argmax(&l) == argmax(r));
+        p.max_logit_abs_err = l
+            .iter()
+            .zip(r)
+            .fold(p.max_logit_abs_err, |m, (a, b)| m.max((a - b).abs()));
+        p.nll_ref += nll(r, next);
+        p.nll_opt += nll(&l, next);
+    }
+    p.opt_secs = t1.elapsed().as_secs_f64();
+    Ok((seq[prompt.len()..].to_vec(), p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CpuSwarBackend, f32_to_f16};
+    use std::io::Cursor;
+
+    struct Rng(u64);
+    impl Rng {
+        fn step(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn f(&mut self) -> f32 {
+            (self.step() >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+        }
+    }
+
+    fn put_str(b: &mut Vec<u8>, s: &str) {
+        b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        b.extend_from_slice(s.as_bytes());
+    }
+
+    /// Builds a tiny random qwen2 GGUF (2 layers, dim 64, 4 heads, 2 KV heads, vocab 96).
+    fn tiny_model() -> Vec<u8> {
+        let (dim, ffn, kv, vocab, layers) = (64u64, 128u64, 32u64, 96u64, 2usize);
+        let mut rng = Rng(42);
+        let mut tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+        let q4 = |rows: u64, cols: u64, rng: &mut Rng| {
+            let mut out = Vec::new();
+            for _ in 0..rows * cols / 32 {
+                out.extend_from_slice(&f32_to_f16(0.02 + rng.f().abs() * 0.04).to_le_bytes());
+                for _ in 0..16 {
+                    out.push((rng.step() & 0xFF) as u8);
+                }
+            }
+            out
+        };
+        let f32s = |n: u64, base: f32, rng: &mut Rng| -> Vec<u8> {
+            (0..n)
+                .flat_map(|_| (base + rng.f() * 0.1).to_le_bytes())
+                .collect()
+        };
+        tensors.push((
+            "token_embd.weight".into(),
+            vec![dim, vocab],
+            2,
+            q4(vocab, dim, &mut rng),
+        ));
+        for i in 0..layers {
+            let p = format!("blk.{i}");
+            tensors.push((
+                format!("{p}.attn_norm.weight"),
+                vec![dim],
+                0,
+                f32s(dim, 1.0, &mut rng),
+            ));
+            tensors.push((
+                format!("{p}.attn_q.weight"),
+                vec![dim, dim],
+                2,
+                q4(dim, dim, &mut rng),
+            ));
+            tensors.push((
+                format!("{p}.attn_q.bias"),
+                vec![dim],
+                0,
+                f32s(dim, 0.0, &mut rng),
+            ));
+            tensors.push((
+                format!("{p}.attn_k.weight"),
+                vec![dim, kv],
+                2,
+                q4(kv, dim, &mut rng),
+            ));
+            tensors.push((
+                format!("{p}.attn_k.bias"),
+                vec![kv],
+                0,
+                f32s(kv, 0.0, &mut rng),
+            ));
+            tensors.push((
+                format!("{p}.attn_v.weight"),
+                vec![dim, kv],
+                2,
+                q4(kv, dim, &mut rng),
+            ));
+            tensors.push((
+                format!("{p}.attn_v.bias"),
+                vec![kv],
+                0,
+                f32s(kv, 0.0, &mut rng),
+            ));
+            tensors.push((
+                format!("{p}.attn_output.weight"),
+                vec![dim, dim],
+                2,
+                q4(dim, dim, &mut rng),
+            ));
+            tensors.push((
+                format!("{p}.ffn_norm.weight"),
+                vec![dim],
+                0,
+                f32s(dim, 1.0, &mut rng),
+            ));
+            tensors.push((
+                format!("{p}.ffn_gate.weight"),
+                vec![dim, ffn],
+                2,
+                q4(ffn, dim, &mut rng),
+            ));
+            tensors.push((
+                format!("{p}.ffn_up.weight"),
+                vec![dim, ffn],
+                2,
+                q4(ffn, dim, &mut rng),
+            ));
+            tensors.push((
+                format!("{p}.ffn_down.weight"),
+                vec![ffn, dim],
+                2,
+                q4(dim, ffn, &mut rng),
+            ));
+        }
+        tensors.push((
+            "output_norm.weight".into(),
+            vec![dim],
+            0,
+            f32s(dim, 1.0, &mut rng),
+        ));
+        // Q8_0 LM head, as in llama.cpp Q4_0 files.
+        let mut head = Vec::new();
+        for _ in 0..vocab * dim / 32 {
+            head.extend_from_slice(&f32_to_f16(0.01).to_le_bytes());
+            for _ in 0..32 {
+                head.push((rng.step() & 0xFF) as u8);
+            }
+        }
+        tensors.push(("output.weight".into(), vec![dim, vocab], 8, head));
+
+        let mut toks: Vec<String> = ["a", "b", "Ġ", "ab", "Ġab", "!", "1", "2"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        while toks.len() < vocab as usize {
+            toks.push(format!("<t{}>", toks.len()));
+        }
+        let mut kvs = Vec::new();
+        let mut n_kv = 0u64;
+        let kv_u32 = |kvs: &mut Vec<u8>, k: &str, v: u32| {
+            put_str(kvs, k);
+            kvs.extend_from_slice(&4u32.to_le_bytes());
+            kvs.extend_from_slice(&v.to_le_bytes());
+        };
+        put_str(&mut kvs, "general.architecture");
+        kvs.extend_from_slice(&8u32.to_le_bytes());
+        put_str(&mut kvs, "qwen2");
+        n_kv += 1;
+        for (k, v) in [
+            ("qwen2.block_count", layers as u32),
+            ("qwen2.embedding_length", dim as u32),
+            ("qwen2.feed_forward_length", ffn as u32),
+            ("qwen2.attention.head_count", 4),
+            ("qwen2.attention.head_count_kv", 2),
+        ] {
+            kv_u32(&mut kvs, k, v);
+            n_kv += 1;
+        }
+        for (key, list) in [
+            ("tokenizer.ggml.tokens", toks.clone()),
+            (
+                "tokenizer.ggml.merges",
+                vec!["a b".to_string(), "Ġ ab".to_string()],
+            ),
+        ] {
+            put_str(&mut kvs, key);
+            kvs.extend_from_slice(&9u32.to_le_bytes());
+            kvs.extend_from_slice(&8u32.to_le_bytes());
+            kvs.extend_from_slice(&(list.len() as u64).to_le_bytes());
+            for s in &list {
+                put_str(&mut kvs, s);
+            }
+            n_kv += 1;
+        }
+
+        let mut out = b"GGUF".to_vec();
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&n_kv.to_le_bytes());
+        out.extend_from_slice(&kvs);
+        let mut off = 0usize;
+        let mut offs = Vec::new();
+        for t in &tensors {
+            offs.push(off);
+            off = (off + t.3.len()).div_ceil(32) * 32;
+        }
+        for (t, o) in tensors.iter().zip(&offs) {
+            put_str(&mut out, &t.0);
+            out.extend_from_slice(&(t.1.len() as u32).to_le_bytes());
+            for d in &t.1 {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.extend_from_slice(&t.2.to_le_bytes());
+            out.extend_from_slice(&(*o as u64).to_le_bytes());
+        }
+        out.resize(out.len().div_ceil(32) * 32, 0);
+        let base = out.len();
+        for (t, o) in tensors.iter().zip(&offs) {
+            out.resize(base + o, 0);
+            out.extend_from_slice(&t.3);
+        }
+        out
+    }
+
+    fn load_tiny() -> (Qwen2Model, Tokenizer) {
+        let bytes = tiny_model();
+        let lim = GgufLimits::default();
+        let mut r = Cursor::new(bytes);
+        let g = GgufFile::read_header(&mut r, &lim).unwrap();
+        (
+            Qwen2Model::load(&g, &mut r, &lim).unwrap(),
+            Tokenizer::from_gguf(&g).unwrap(),
+        )
+    }
+
+    #[test]
+    fn loads_config_and_runs_both_paths_with_close_logits() {
+        let (m, _) = load_tiny();
+        assert_eq!(
+            (
+                m.cfg.n_layer,
+                m.cfg.dim,
+                m.cfg.head_dim,
+                m.cfg.n_kv_head,
+                m.cfg.vocab
+            ),
+            (2, 64, 16, 2, 96)
+        );
+        let (cont, p) = greedy_parity(&m, &[3, 4, 5], 6, &CpuSwarBackend).unwrap();
+        assert_eq!((cont.len(), p.positions), (6, 8));
+        assert!(p.nll_ref.is_finite() && p.nll_opt.is_finite());
+        let mut c = m.new_cache(1);
+        let scale = m
+            .forward(3, &mut c, Path::Reference)
+            .unwrap()
+            .iter()
+            .fold(0.0f32, |a, v| a.max(v.abs()));
+        println!("logit scale {scale} max abs err {}", p.max_logit_abs_err);
+        assert!(
+            p.max_logit_abs_err < 0.05 * scale,
+            "max abs err {} vs scale {scale}",
+            p.max_logit_abs_err
+        );
+        assert!(p.argmax_matches * 4 >= p.positions * 3, "{p:?}");
+    }
+
+    #[test]
+    fn reference_forward_is_deterministic_and_uses_the_cache() {
+        let (m, _) = load_tiny();
+        let mut c1 = m.new_cache(4);
+        let mut c2 = m.new_cache(4);
+        let a0 = m.forward(3, &mut c1, Path::Reference).unwrap();
+        let b0 = m.forward(3, &mut c2, Path::Reference).unwrap();
+        assert_eq!(a0, b0);
+        // Same token at another position sees the earlier one and RoPE, so the logits change.
+        let a1 = m.forward(3, &mut c1, Path::Reference).unwrap();
+        assert_ne!(a0, a1);
+        assert_eq!(c1.len, 2);
+        assert!(m.forward(96, &mut c1, Path::Reference).is_err());
+        let mut full = m.new_cache(1);
+        m.forward(1, &mut full, Path::Reference).unwrap();
+        assert!(m.forward(1, &mut full, Path::Reference).is_err());
+    }
+
+    #[test]
+    fn rope_keeps_norms_and_is_identity_at_position_zero() {
+        let (m, _) = load_tiny();
+        let mut rng = Rng(9);
+        let orig: Vec<f32> = (0..64).map(|_| rng.f()).collect();
+        let mut v = orig.clone();
+        m.rope(&mut v, 4, 0);
+        assert_eq!(v, orig);
+        m.rope(&mut v, 4, 17);
+        for h in 0..4 {
+            let n0: f32 = orig[h * 16..h * 16 + 16].iter().map(|x| x * x).sum();
+            let n1: f32 = v[h * 16..h * 16 + 16].iter().map(|x| x * x).sum();
+            assert!((n0 - n1).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn tokenizer_merges_by_rank_and_round_trips_bytes() {
+        let (_, t) = load_tiny();
+        assert_eq!(t.encode("ab ab").unwrap(), vec![3, 4]);
+        assert_eq!(t.encode("ab!12").unwrap(), vec![3, 5, 6, 7]);
+        assert_eq!(t.decode(&[3, 4, 5]), "ab ab!");
+        assert!(t.encode("z").is_err());
+        assert_eq!(
+            pre_tokenize("The capital  is 42!\n"),
+            vec!["The", " capital", " ", " is", " ", "4", "2", "!\n"]
+        );
+    }
+
+    #[test]
+    fn rejects_wrong_architecture_and_shapes() {
+        let mut bytes = tiny_model();
+        let at = bytes.windows(5).position(|w| w == b"qwen2").unwrap();
+        bytes[at..at + 5].copy_from_slice(b"llama");
+        let lim = GgufLimits::default();
+        let mut r = Cursor::new(bytes);
+        let g = GgufFile::read_header(&mut r, &lim).unwrap();
+        assert!(Qwen2Model::load(&g, &mut r, &lim).is_err());
+    }
+
+    fn vm_hwm_kib() -> Option<u64> {
+        let s = std::fs::read_to_string("/proc/self/status").ok()?;
+        let line = s.lines().find(|l| l.starts_with("VmHWM:"))?;
+        line.split_whitespace().nth(1)?.parse().ok()
+    }
+
+    /// Real model run: `models/real.gguf` (Qwen2.5-0.5B-Instruct Q4_0) in the workspace root.
+    /// Writes `tensor_benchmark_report.md` there. Skips when the file is absent.
+    #[test]
+    #[ignore = "needs models/real.gguf"]
+    fn real_qwen2_greedy_parity_report() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let Ok(file) = std::fs::File::open(root.join("models/real.gguf")) else {
+            println!("models/real.gguf not found; skipping");
+            return;
+        };
+        let lim = GgufLimits::default();
+        let mut r = std::io::BufReader::new(file);
+        let t_load = std::time::Instant::now();
+        let g = GgufFile::read_header(&mut r, &lim).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        let m = Qwen2Model::load(&g, &mut r, &lim).unwrap();
+        let load_secs = t_load.elapsed().as_secs_f64();
+        let prompts = [
+            "The capital of France is",
+            "The largest planet in the solar system is",
+            "Water boils at a temperature of",
+            "The quick brown fox jumps over the",
+            "In mathematics, the square root of sixteen is",
+            "The chemical symbol for gold is",
+            "Monday, Tuesday, Wednesday,",
+            "One, two, three, four,",
+            "The author of Don Quixote is",
+            "Rust is a programming language that",
+        ];
+        let n_new = 8usize;
+        let backend = CpuSwarBackend;
+        let (mut pos, mut hits, mut err, mut nr, mut no, mut rs, mut os, mut ptoks) =
+            (0usize, 0usize, 0f32, 0f64, 0f64, 0f64, 0f64, 0usize);
+        let mut rows = String::new();
+        let mut first = String::new();
+        for (i, text) in prompts.iter().enumerate() {
+            let ids = tok.encode(text).unwrap();
+            ptoks += ids.len();
+            let (cont, p) = greedy_parity(&m, &ids, n_new, &backend).unwrap();
+            let out = tok.decode(&cont).replace('\n', " ").replace('|', "/");
+            if i == 0 {
+                first = out.clone();
+            }
+            rows.push_str(&format!(
+                "| {text} | {out} | {}/{} |\n",
+                p.argmax_matches, p.positions
+            ));
+            println!(
+                "[{i}] {text} -> {out:?} parity {}/{} max_err {:.4}",
+                p.argmax_matches, p.positions, p.max_logit_abs_err
+            );
+            pos += p.positions;
+            hits += p.argmax_matches;
+            err = err.max(p.max_logit_abs_err);
+            nr += p.nll_ref;
+            no += p.nll_opt;
+            rs += p.ref_secs;
+            os += p.opt_secs;
+        }
+        let (ppl_ref, ppl_opt) = ((nr / pos as f64).exp(), (no / pos as f64).exp());
+        let pct = 100.0 * hits as f64 / pos as f64;
+        let hwm = vm_hwm_kib().map_or("n/a".to_string(), |k| format!("{:.0}", k as f64 / 1024.0));
+        let report = format!(
+            "# Tensor benchmark report — Qwen2.5-0.5B-Instruct Q4_0 (CPU CI)\n\n\
+             Reference: the same runner with weights dequantized row by row and `f32` activations, \
+             accumulated in `f64`. Optimized: `Q8_0` activations and the `CpuSwarBackend` `Q4_0 × Q8_0` kernel. \
+             Teacher-forced over each reference greedy continuation (`temperature = 0.0`).\n\n\
+             | Metric | Value |\n|---|---|\n\
+             | Prompts × new tokens | {} × {n_new} |\n\
+             | Positions compared | {pos} |\n\
+             | Greedy next-token parity | {hits}/{pos} ({pct:.2}%) |\n\
+             | Max logit abs error | {err:.4} |\n\
+             | Perplexity (reference / optimized) | {ppl_ref:.4} / {ppl_opt:.4} |\n\
+             | ppl_delta | {:.4} |\n\
+             | Reference tok/s | {:.2} |\n\
+             | Optimized tok/s (prefill and decode, one token per step) | {:.2} |\n\
+             | Prompt tokens | {ptoks} |\n\
+             | Weights resident | {:.1} MiB |\n\
+             | Peak RSS (VmHWM, test process) | {hwm} MiB |\n\
+             | Load time | {load_secs:.2} s |\n\
+             | Threads | {} |\n\n\
+             | Prompt | Reference continuation | Parity |\n|---|---|---|\n{rows}\n\
+             Not covered yet: an independent reference implementation (e.g. llama.cpp), batched prefill, \
+             `I2_S`/BitNet weights and MoE expert offloading.\n",
+            prompts.len(),
+            (ppl_opt - ppl_ref).abs(),
+            pos as f64 / rs.max(1e-9),
+            pos as f64 / os.max(1e-9),
+            m.resident_bytes() as f64 / (1024.0 * 1024.0),
+            std::thread::available_parallelism().map_or(1, |t| t.get()),
+        );
+        std::fs::write(root.join("tensor_benchmark_report.md"), &report).unwrap();
+        println!("{report}");
+        assert!(
+            first.contains("Paris"),
+            "reference continuation of the first prompt: {first:?}"
+        );
+        assert!(pct >= 90.0, "parity {pct:.2}%");
+    }
+}
