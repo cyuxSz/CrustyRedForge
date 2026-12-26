@@ -120,17 +120,17 @@ for f in "$tmp"/ram-* "$tmp"/lean-*; do same ram-1 "$(basename "$f")"; done
 # Opt-in, because it drops the machine's page cache and needs sudo.
 if [ "${LEAN_HEAD_CEILING:-0}" = 1 ] && command -v systemd-run > /dev/null && sudo -n true 2> /dev/null; then
   { echo; echo "## Under a memory ceiling (cgroup MemoryMax, page cache included, no swap)"; echo; echo "$head_row"; echo "$rule"; } | tee -a "$report"
-  for mb in 460 380 260 160 80; do
+  for mb in 460 380 350 230 100; do
     for h in "ram --embd disk" "lean" "lean --layers disk" "stream --embd disk --layers disk"; do
       echo "Ceiling $mb MiB, head $h:" | tee -a "$report"
       echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
       sudo systemd-run --quiet --pipe --wait --collect --uid="$(id -u)" --working-directory="$PWD" \
         -p MemoryMax="${mb}M" -p MemorySwapMax=0 \
-        "$PWD/$bin" "$PWD/$model" "$PWD/$prompts" --head $h --every 5 --kernel rows8 --k 8 --dirs "$tmp/dirs" \
+        "$PWD/$bin" "$PWD/$model" "$PWD/$prompts" --head $h --every 1000000 --kernel rows8 --k 8 --dirs "$tmp/dirs" \
         --tokens "$tmp/cap-${h// /_}-$mb" 2> "$tmp/err" | tee -a "$report" \
         || echo "  killed or failed" | tee -a "$report"
       if [ -s "$tmp/cap-${h// /_}-$mb" ]; then
-        cmp -s "$tmp/ram-1" "$tmp/cap-${h// /_}-$mb" || { echo "tokens differ under $mb MiB"; fail=1; }
+        cmp -s "$tmp/one-ram-1" "$tmp/cap-${h// /_}-$mb" || { echo "tokens differ under $mb MiB"; fail=1; }
       fi
     done
   done
