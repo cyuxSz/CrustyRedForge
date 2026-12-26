@@ -17,9 +17,11 @@ use crate::gguf::{
 use crate::{ComputeBackend, Q4Block, Q8Block, f16_to_f32};
 use std::collections::HashMap;
 use std::io::{Read, Seek};
+use std::sync::{Arc, mpsc};
 
 #[cfg(test)]
 mod exact_study;
+pub mod lean_head;
 
 /// Which matmul path a forward pass uses.
 #[derive(Clone, Copy)]
@@ -64,27 +66,22 @@ pub enum Matrix {
     },
 }
 
-fn par_rows(out: &mut [f32], f: impl Fn(usize) -> f32 + Sync) {
+/// Splits `out` into one run of rows per core and calls `f(first_row, run)` on each.
+fn par_rows(out: &mut [f32], f: impl Fn(usize, &mut [f32]) + Sync) {
     let n = out.len();
     let threads = std::thread::available_parallelism()
         .map(|t| t.get())
         .unwrap_or(1)
         .min(16);
     if threads <= 1 || n < 512 {
-        for (i, o) in out.iter_mut().enumerate() {
-            *o = f(i);
-        }
+        f(0, out);
         return;
     }
     let chunk = n.div_ceil(threads);
     std::thread::scope(|s| {
         for (ci, part) in out.chunks_mut(chunk).enumerate() {
             let f = &f;
-            s.spawn(move || {
-                for (j, o) in part.iter_mut().enumerate() {
-                    *o = f(ci * chunk + j);
-                }
-            });
+            s.spawn(move || f(ci * chunk, part));
         }
     });
 }
@@ -190,59 +187,71 @@ impl Matrix {
         })
     }
 
-    /// `out = W · x`.
-    pub fn matvec(&self, x: &[f32], xq: Option<&[Q8Block]>, path: Path<'_>, out: &mut [f32]) {
+    /// Whether `path` needs this matrix's input quantized to `Q8_0`.
+    fn wants_q8(&self, path: Path<'_>) -> bool {
+        matches!(
+            (self, path),
+            (
+                Self::Q4_0 { .. } | Self::Q8_0 { .. },
+                Path::Optimized(_) | Path::Mixed(_)
+            )
+        )
+    }
+
+    /// One output element: row `r` dotted with the input. `xq` must be the `Q8_0` form of `x`
+    /// whenever [`Self::wants_q8`] is true.
+    fn row_dot(&self, r: usize, x: &[f32], xq: &[Q8Block], path: Path<'_>) -> f32 {
         let cols = self.cols();
         match (self, path) {
             (Self::Q4_0 { blocks, .. }, Path::Optimized(backend) | Path::Mixed(backend)) => {
                 let bpr = cols / 32;
-                let owned;
-                let xq = match xq {
-                    Some(q) => q,
-                    None => {
-                        owned = quantize_row_q8_0(x);
-                        &owned
-                    }
-                };
-                par_rows(out, |r| {
-                    backend.q4_0_dequant_dot(&blocks[r * bpr..(r + 1) * bpr], xq)
-                });
+                backend.q4_0_dequant_dot(&blocks[r * bpr..(r + 1) * bpr], xq)
             }
             (Self::Q4_0 { blocks, .. }, Path::Reference) => {
                 let bpr = cols / 32;
-                par_rows(out, |r| {
-                    q4_row_dot_f64(&blocks[r * bpr..(r + 1) * bpr], x) as f32
-                });
+                q4_row_dot_f64(&blocks[r * bpr..(r + 1) * bpr], x) as f32
             }
+            // Integer Q8_0 x Q8_0, as ggml does on CPU: one i32 sum per block, one scale multiply.
             (Self::Q8_0 { raw, .. }, Path::Optimized(_) | Path::Mixed(_)) => {
-                // Integer Q8_0 x Q8_0, as ggml does on CPU: one i32 sum per block, one scale multiply.
                 let rb = cols / 32 * Q8_0_BLOCK_BYTES as usize;
-                let owned;
-                let xq = match xq {
-                    Some(q) => q,
-                    None => {
-                        owned = quantize_row_q8_0(x);
-                        &owned
-                    }
-                };
-                par_rows(out, |r| q8_q8_row_dot(&raw[r * rb..(r + 1) * rb], xq));
+                q8_q8_row_dot(&raw[r * rb..(r + 1) * rb], xq)
             }
             (Self::Q8_0 { raw, .. }, Path::Reference) => {
                 let rb = cols / 32 * Q8_0_BLOCK_BYTES as usize;
-                par_rows(out, |r| {
-                    q8_row_dot_f64(&raw[r * rb..(r + 1) * rb], x) as f32
-                });
+                q8_row_dot_f64(&raw[r * rb..(r + 1) * rb], x) as f32
             }
-            (Self::F32 { data, .. }, _) => {
-                par_rows(out, |r| {
-                    data[r * cols..(r + 1) * cols]
-                        .iter()
-                        .zip(x)
-                        .map(|(w, v)| f64::from(*w) * f64::from(*v))
-                        .sum::<f64>() as f32
-                });
-            }
+            (Self::F32 { data, .. }, _) => data[r * cols..(r + 1) * cols]
+                .iter()
+                .zip(x)
+                .map(|(w, v)| f64::from(*w) * f64::from(*v))
+                .sum::<f64>() as f32,
         }
+    }
+
+    /// `out[i] = row (start + i) · x` with the same contract as [`Self::row_dot`].
+    fn rows_dot(&self, start: usize, out: &mut [f32], x: &[f32], xq: &[Q8Block], path: Path<'_>) {
+        if let (Self::Q4_0 { blocks, .. }, Path::Optimized(b) | Path::Mixed(b)) = (self, path) {
+            let bpr = self.cols() / 32;
+            b.q4_0_rows(&blocks[start * bpr..(start + out.len()) * bpr], xq, out);
+            return;
+        }
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = self.row_dot(start + i, x, xq, path);
+        }
+    }
+
+    /// `out = W · x`, rows split over freshly spawned scoped threads.
+    pub fn matvec(&self, x: &[f32], xq: Option<&[Q8Block]>, path: Path<'_>, out: &mut [f32]) {
+        let owned;
+        let xq: &[Q8Block] = match xq {
+            Some(q) => q,
+            None if self.wants_q8(path) => {
+                owned = quantize_row_q8_0(x);
+                &owned
+            }
+            None => &[],
+        };
+        par_rows(out, |start, part| self.rows_dot(start, part, x, xq, path));
     }
 
     /// Dequantized row `r` (embedding lookup).
@@ -278,6 +287,125 @@ impl Matrix {
     }
 }
 
+/// One slice of rows for a pool worker.
+struct Job<'s> {
+    m: &'s Matrix,
+    x: Arc<[f32]>,
+    xq: Arc<[Q8Block]>,
+    path: Path<'s>,
+    start: usize,
+    end: usize,
+}
+
+/// Worker threads that live for a whole decode, so a matmul costs two channel hops per worker
+/// instead of spawning threads (measured on a 4-core box: ~80 µs per 4-thread spawn, and a
+/// Qwen2.5-0.5B token runs 169 matmuls). Safe Rust: workers borrow the weights for the scope of
+/// [`with_pool`] and get the input as a shared copy.
+pub struct Pool<'s> {
+    jobs: Vec<mpsc::Sender<Job<'s>>>,
+    done: mpsc::Receiver<(usize, Vec<f32>)>,
+}
+
+impl<'s> Pool<'s> {
+    pub fn threads(&self) -> usize {
+        self.jobs.len()
+    }
+
+    /// `out = W · x`, rows split across the workers (serial below 512 rows).
+    pub fn matvec(
+        &self,
+        m: &'s Matrix,
+        x: &[f32],
+        xq: Option<&[Q8Block]>,
+        path: Path<'s>,
+        out: &mut [f32],
+    ) {
+        let owned;
+        let xq: &[Q8Block] = match xq {
+            Some(q) => q,
+            None if m.wants_q8(path) => {
+                owned = quantize_row_q8_0(x);
+                &owned
+            }
+            None => &[],
+        };
+        let n = out.len();
+        if n < 512 || self.jobs.len() <= 1 {
+            m.rows_dot(0, out, x, xq, path);
+            return;
+        }
+        let x: Arc<[f32]> = Arc::from(x);
+        let xq: Arc<[Q8Block]> = Arc::from(xq);
+        let chunk = n.div_ceil(self.jobs.len());
+        let mut sent = 0;
+        for (i, tx) in self.jobs.iter().enumerate() {
+            let start = i * chunk;
+            if start >= n {
+                break;
+            }
+            let job = Job {
+                m,
+                x: Arc::clone(&x),
+                xq: Arc::clone(&xq),
+                path,
+                start,
+                end: (start + chunk).min(n),
+            };
+            if tx.send(job).is_ok() {
+                sent += 1;
+            }
+        }
+        let mut filled = 0;
+        for _ in 0..sent {
+            if let Ok((start, vals)) = self.done.recv() {
+                filled += vals.len();
+                out[start..start + vals.len()].copy_from_slice(&vals);
+            }
+        }
+        // A worker can only be gone if it panicked; finish its rows here rather than return holes.
+        if filled != n {
+            m.rows_dot(0, out, &x, &xq, path);
+        }
+    }
+}
+
+/// Runs `f` with `threads` persistent workers (0 = one per available core, at most 16).
+pub fn with_pool<'s, R>(threads: usize, f: impl FnOnce(&Pool<'s>) -> R) -> R {
+    let threads = if threads == 0 {
+        std::thread::available_parallelism()
+            .map(|t| t.get())
+            .unwrap_or(1)
+            .min(16)
+    } else {
+        threads.min(64)
+    };
+    std::thread::scope(|s| {
+        let (done_tx, done_rx) = mpsc::channel();
+        let mut jobs = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let (tx, rx) = mpsc::channel::<Job<'s>>();
+            let done_tx = done_tx.clone();
+            s.spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let mut vals = vec![0f32; job.end - job.start];
+                    job.m
+                        .rows_dot(job.start, &mut vals, &job.x, &job.xq, job.path);
+                    if done_tx.send((job.start, vals)).is_err() {
+                        break;
+                    }
+                }
+            });
+            jobs.push(tx);
+        }
+        drop(done_tx);
+        let pool = Pool {
+            jobs,
+            done: done_rx,
+        };
+        f(&pool)
+    })
+}
+
 struct Layer {
     attn_norm: Vec<f32>,
     wq: Matrix,
@@ -299,8 +427,10 @@ pub struct Qwen2Model {
     embd: Matrix,
     layers: Vec<Layer>,
     out_norm: Vec<f32>,
-    /// `None` when the LM head is tied to the embedding.
+    /// `None` when the LM head is tied to the embedding, or evicted.
     output: Option<Matrix>,
+    /// The file has its own head, and it was left on disk ([`Self::load_without_head`]).
+    head_evicted: bool,
 }
 
 /// Per-sequence KV cache.
@@ -337,6 +467,25 @@ fn rmsnorm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
 impl Qwen2Model {
     /// Loads every tensor into RAM, checking shapes against the metadata.
     pub fn load<R: Read + Seek>(g: &GgufFile, r: &mut R, lim: &GgufLimits) -> Result<Self, String> {
+        Self::load_impl(g, r, lim, true)
+    }
+
+    /// Like [`Self::load`], but a separate `output.weight` stays in the file. Only
+    /// [`Self::forward_hidden`] works on the result; [`lean_head::LeanHead`] picks the token.
+    pub fn load_without_head<R: Read + Seek>(
+        g: &GgufFile,
+        r: &mut R,
+        lim: &GgufLimits,
+    ) -> Result<Self, String> {
+        Self::load_impl(g, r, lim, false)
+    }
+
+    fn load_impl<R: Read + Seek>(
+        g: &GgufFile,
+        r: &mut R,
+        lim: &GgufLimits,
+        keep_head: bool,
+    ) -> Result<Self, String> {
         let arch = g
             .metadata("general.architecture")
             .and_then(GgufValue::as_str)
@@ -401,9 +550,10 @@ impl Qwen2Model {
                 w_down: mat(&format!("{p}.ffn_down.weight"), dim, ffn_dim)?,
             });
         }
+        let has_head = g.tensor("output.weight").is_some();
         let output = match g.tensor("output.weight") {
-            Some(_) => Some(mat("output.weight", vocab, dim)?),
-            None => None,
+            Some(_) if keep_head => Some(mat("output.weight", vocab, dim)?),
+            _ => None,
         };
         let mut vecf = |name: &str, len: usize, required: bool| -> Result<Vec<f32>, String> {
             match g.tensor(name) {
@@ -446,6 +596,7 @@ impl Qwen2Model {
             layers,
             out_norm,
             output,
+            head_evicted: has_head && !keep_head,
         })
     }
 
@@ -495,20 +646,34 @@ impl Qwen2Model {
         cache: &mut KvCache,
         path: Path<'_>,
     ) -> Result<Vec<f32>, String> {
-        self.forward_impl(token, cache, path, None)
+        self.forward_impl(token, cache, path, None, None)
     }
 
     /// Runs one token and returns the normalized hidden state that feeds the LM head, without
-    /// computing any logit. `observe(layer, site, x)` sees the input of the four activation sites
-    /// (0 attention q/k/v, 1 attn_output, 2 ffn_gate/ffn_up, 3 ffn_down).
-    pub fn forward_hidden(
-        &self,
+    /// computing any logit. `observe(layer, site, x)` sees, and may change, the input of the four
+    /// activation sites (0 attention q/k/v, 1 attn_output, 2 ffn_gate/ffn_up, 3 ffn_down), the
+    /// residual stream after each layer (4) and the attention weights of each head (5).
+    pub fn forward_hidden<'s>(
+        &'s self,
         token: usize,
         cache: &mut KvCache,
-        path: Path<'_>,
+        path: Path<'s>,
+        pool: Option<&Pool<'s>>,
         observe: Option<&mut Observer<'_>>,
     ) -> Result<Vec<f32>, String> {
-        self.hidden_impl(token, cache, path, &mut None, observe)
+        self.hidden_impl(token, cache, path, &mut None, pool, observe)
+    }
+
+    /// [`Self::forward`] with matmul rows split over a persistent [`Pool`] instead of threads
+    /// spawned per matmul.
+    pub fn forward_pooled<'s>(
+        &'s self,
+        token: usize,
+        cache: &mut KvCache,
+        path: Path<'s>,
+        pool: &Pool<'s>,
+    ) -> Result<Vec<f32>, String> {
+        self.forward_impl(token, cache, path, None, Some(pool))
     }
 
     /// Like [`Self::forward`], and also records the residual stream after every attention and
@@ -521,7 +686,7 @@ impl Qwen2Model {
         path: Path<'_>,
         probe: &mut Probe<'_>,
     ) -> Result<Vec<f32>, String> {
-        self.forward_impl(token, cache, path, Some(probe))
+        self.forward_impl(token, cache, path, Some(probe), None)
     }
 
     fn probe_site(m: &Matrix, x: &[f32], site: usize, probe: &mut Probe<'_>) {
@@ -535,35 +700,68 @@ impl Qwen2Model {
         }
     }
 
-    fn forward_impl(
-        &self,
+    fn forward_impl<'s>(
+        &'s self,
         token: usize,
         cache: &mut KvCache,
-        path: Path<'_>,
+        path: Path<'s>,
         mut probe: Option<&mut Probe<'_>>,
+        pool: Option<&Pool<'s>>,
     ) -> Result<Vec<f32>, String> {
-        let x = self.hidden_impl(token, cache, path, &mut probe, None)?;
-        let head = self.output.as_ref().unwrap_or(&self.embd);
-        let xq = match path {
-            Path::Optimized(_) | Path::Mixed(_) => Some(quantize_row_q8_0(&x)),
-            Path::Reference => None,
-        };
-        let mut logits = vec![0.0f32; self.cfg.vocab];
-        head.matvec(&x, xq.as_deref(), path, &mut logits);
+        if self.head_evicted {
+            return Err("the LM head is not in RAM; use lean_head".into());
+        }
+        let x = self.hidden_impl(token, cache, path, &mut probe, pool, None)?;
+        let logits = self.head_logits(&x, path, pool)?;
         if let Some(p) = probe {
-            Self::probe_site(head, &x, 7, p);
+            Self::probe_site(self.output.as_ref().unwrap_or(&self.embd), &x, 7, p);
         }
         Ok(logits)
     }
 
-    fn hidden_impl(
-        &self,
+    /// The token embedding table.
+    pub fn embedding(&self) -> &Matrix {
+        &self.embd
+    }
+
+    /// Every logit for a hidden state of [`Self::forward_hidden`].
+    pub fn head_logits<'s>(
+        &'s self,
+        x: &[f32],
+        path: Path<'s>,
+        pool: Option<&Pool<'s>>,
+    ) -> Result<Vec<f32>, String> {
+        if self.head_evicted {
+            return Err("the LM head is not in RAM; use lean_head".into());
+        }
+        if x.len() != self.cfg.dim {
+            return Err("wrong hidden size".into());
+        }
+        let head = self.output.as_ref().unwrap_or(&self.embd);
+        let mut logits = vec![0.0f32; self.cfg.vocab];
+        match pool {
+            Some(pl) => pl.matvec(head, x, None, path, &mut logits),
+            None => head.matvec(x, None, path, &mut logits),
+        }
+        Ok(logits)
+    }
+
+    fn hidden_impl<'s>(
+        &'s self,
         token: usize,
         cache: &mut KvCache,
-        path: Path<'_>,
+        path: Path<'s>,
         probe: &mut Option<&mut Probe<'_>>,
+        pool: Option<&Pool<'s>>,
         mut observe: Option<&mut Observer<'_>>,
     ) -> Result<Vec<f32>, String> {
+        let mv =
+            |m: &'s Matrix, x: &[f32], xq: Option<&[Q8Block]>, p: Path<'s>, out: &mut [f32]| {
+                match pool {
+                    Some(pl) => pl.matvec(m, x, xq, p, out),
+                    None => m.matvec(x, xq, p, out),
+                }
+            };
         let c = &self.cfg;
         if token >= c.vocab {
             return Err(format!("token {token} is outside the vocabulary"));
@@ -592,13 +790,13 @@ impl Qwen2Model {
         };
         for (li, l) in self.layers.iter().enumerate() {
             rmsnorm(&x, &l.attn_norm, c.rms_eps, &mut h);
-            let hq = quant(&h);
             if let Some(f) = observe.as_deref_mut() {
-                f(li, 0, &h);
+                f(li, 0, &mut h);
             }
-            l.wq.matvec(&h, hq.as_deref(), path, &mut q);
-            l.wk.matvec(&h, hq.as_deref(), path, &mut k);
-            l.wv.matvec(&h, hq.as_deref(), path, &mut v);
+            let hq = quant(&h);
+            mv(&l.wq, &h, hq.as_deref(), path, &mut q);
+            mv(&l.wk, &h, hq.as_deref(), path, &mut k);
+            mv(&l.wv, &h, hq.as_deref(), path, &mut v);
             if let Some(p) = probe.as_deref_mut() {
                 Self::probe_site(&l.wq, &h, 0, p);
                 Self::probe_site(&l.wk, &h, 1, p);
@@ -631,10 +829,16 @@ impl Qwen2Model {
                     *s = (*s - max).exp();
                     sum += *s;
                 }
+                for s in scores.iter_mut() {
+                    *s /= sum;
+                }
+                if let Some(f) = observe.as_deref_mut() {
+                    f(li, 5, &mut scores);
+                }
                 let out = &mut att[hh * c.head_dim..(hh + 1) * c.head_dim];
                 out.fill(0.0);
                 for (t, s) in scores.iter().enumerate() {
-                    let p = s / sum;
+                    let p = *s;
                     let vt = &cache.v[li][t * kv_dim + kvh * c.head_dim..][..c.head_dim];
                     for (a, b) in out.iter_mut().zip(vt) {
                         *a += p * b;
@@ -642,11 +846,11 @@ impl Qwen2Model {
                 }
             }
             if let Some(f) = observe.as_deref_mut() {
-                f(li, 1, &att);
+                f(li, 1, &mut att);
             }
             match path {
-                Path::Mixed(_) => l.wo.matvec(&att, None, Path::Reference, &mut o),
-                _ => l.wo.matvec(&att, quant(&att).as_deref(), path, &mut o),
+                Path::Mixed(_) => mv(&l.wo, &att, None, Path::Reference, &mut o),
+                _ => mv(&l.wo, &att, quant(&att).as_deref(), path, &mut o),
             }
             for (a, b) in x.iter_mut().zip(&o) {
                 *a += b;
@@ -656,12 +860,12 @@ impl Qwen2Model {
                 p.residuals.push(x.clone());
             }
             rmsnorm(&x, &l.ffn_norm, c.rms_eps, &mut h);
-            let hq = quant(&h);
             if let Some(f) = observe.as_deref_mut() {
-                f(li, 2, &h);
+                f(li, 2, &mut h);
             }
-            l.w_gate.matvec(&h, hq.as_deref(), path, &mut gate);
-            l.w_up.matvec(&h, hq.as_deref(), path, &mut up);
+            let hq = quant(&h);
+            mv(&l.w_gate, &h, hq.as_deref(), path, &mut gate);
+            mv(&l.w_up, &h, hq.as_deref(), path, &mut up);
             if let Some(p) = probe.as_deref_mut() {
                 Self::probe_site(&l.w_gate, &h, 4, p);
                 Self::probe_site(&l.w_up, &h, 5, p);
@@ -670,16 +874,18 @@ impl Qwen2Model {
                 *g = *g / (1.0 + (-*g).exp()) * u;
             }
             if let Some(f) = observe.as_deref_mut() {
-                f(li, 3, &gate);
+                f(li, 3, &mut gate);
             }
-            l.w_down
-                .matvec(&gate, quant(&gate).as_deref(), path, &mut o);
+            mv(&l.w_down, &gate, quant(&gate).as_deref(), path, &mut o);
             for (a, b) in x.iter_mut().zip(&o) {
                 *a += b;
             }
             if let Some(p) = probe.as_deref_mut() {
                 Self::probe_site(&l.w_down, &gate, 6, p);
                 p.residuals.push(x.clone());
+            }
+            if let Some(f) = observe.as_deref_mut() {
+                f(li, 4, &mut x);
             }
         }
         rmsnorm(&x.clone(), &self.out_norm, c.rms_eps, &mut x);
@@ -688,8 +894,8 @@ impl Qwen2Model {
     }
 }
 
-/// Callback of [`Qwen2Model::forward_hidden`]: `(layer, site, input)`.
-pub type Observer<'a> = dyn FnMut(usize, usize, &[f32]) + 'a;
+/// Callback of [`Qwen2Model::forward_hidden`]: `(layer, site, values)`.
+pub type Observer<'a> = dyn FnMut(usize, usize, &mut [f32]) + 'a;
 
 /// Matmul sites recorded by [`Probe`], in order.
 pub const PROBE_SITES: [&str; 8] = [
@@ -978,22 +1184,34 @@ pub fn greedy_parity(
 pub type PathRun = (SequenceParity, Vec<StepRecord>);
 
 /// [`greedy_parity`] for several candidate paths against one reference decode.
-pub fn greedy_parity_paths(
-    model: &Qwen2Model,
+pub fn greedy_parity_paths<'s>(
+    model: &'s Qwen2Model,
     prompt: &[usize],
     n_new: usize,
-    paths: &[Path<'_>],
+    paths: &[Path<'s>],
 ) -> Result<(Vec<usize>, Vec<PathRun>), String> {
     if prompt.is_empty() {
         return Err("empty prompt".into());
     }
+    with_pool(0, |pool| {
+        greedy_parity_pooled(model, prompt, n_new, paths, pool)
+    })
+}
+
+fn greedy_parity_pooled<'s>(
+    model: &'s Qwen2Model,
+    prompt: &[usize],
+    n_new: usize,
+    paths: &[Path<'s>],
+    pool: &Pool<'s>,
+) -> Result<(Vec<usize>, Vec<PathRun>), String> {
     let total = prompt.len() + n_new;
     let mut seq = prompt.to_vec();
     let mut ref_logits = Vec::with_capacity(total);
     let mut cache = model.new_cache(total);
     let t0 = std::time::Instant::now();
     for pos in 0..total - 1 {
-        let l = model.forward(seq[pos], &mut cache, Path::Reference)?;
+        let l = model.forward_pooled(seq[pos], &mut cache, Path::Reference, pool)?;
         if pos + 1 >= seq.len() {
             seq.push(argmax(&l));
         }
@@ -1015,7 +1233,7 @@ pub fn greedy_parity_paths(
         let mut steps = Vec::with_capacity(total - 1);
         let t1 = std::time::Instant::now();
         for pos in 0..total - 1 {
-            let l = model.forward(seq[pos], &mut cache, *path)?;
+            let l = model.forward_pooled(seq[pos], &mut cache, *path, pool)?;
             let r = &ref_logits[pos];
             let next = seq[pos + 1];
             p.positions += 1;
@@ -1339,6 +1557,45 @@ mod tests {
     }
 
     #[test]
+    fn pooled_forward_is_bit_exact_with_spawned_threads() {
+        let (m, _) = load_tiny();
+        let b = CpuSwarBackend;
+        for threads in [1usize, 3, 4] {
+            with_pool(threads, |pool| {
+                assert_eq!(pool.threads(), threads);
+                for path in [Path::Reference, Path::Optimized(&b), Path::Mixed(&b)] {
+                    let (mut c1, mut c2) = (m.new_cache(4), m.new_cache(4));
+                    for t in [3usize, 4, 5, 6] {
+                        let a = m.forward(t, &mut c1, path).unwrap();
+                        let p = m.forward_pooled(t, &mut c2, path, pool).unwrap();
+                        assert_eq!(
+                            a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            p.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn pool_matvec_splits_large_matrices_exactly() {
+        // 1300 rows > the 512-row serial cutoff, with a row count that does not divide evenly.
+        let mut rng = Rng(4);
+        let (rows, cols) = (1300usize, 64usize);
+        let data: Vec<f32> = (0..rows * cols).map(|_| rng.f()).collect();
+        let m = Matrix::F32 { rows, cols, data };
+        let x: Vec<f32> = (0..cols).map(|_| rng.f()).collect();
+        let mut a = vec![0.0f32; rows];
+        m.matvec(&x, None, Path::Reference, &mut a);
+        with_pool(3, |pool| {
+            let mut b = vec![0.0f32; rows];
+            pool.matvec(&m, &x, None, Path::Reference, &mut b);
+            assert_eq!(a, b);
+        });
+    }
+
+    #[test]
     fn top2_margin_handles_ties_and_order() {
         assert_eq!(top2_margin(&[1.0, 3.0, 2.5]), 0.5);
         assert_eq!(top2_margin(&[3.0, 3.0, 1.0]), 0.0);
@@ -1534,6 +1791,10 @@ mod tests {
         let mut first = String::new();
         let (mut mix_hits, mut mix_nll, mut mix_secs) = (0usize, 0f64, 0f64);
         let mut miss_margins: Vec<f32> = Vec::new();
+        // Information only, not the goal: the 0.25-logit threshold was chosen on 26 Dec 2026,
+        // after seeing that all 16 mismatches of a 1068-position run had margins below 0.184.
+        const TIE_MARGIN: f32 = 0.25;
+        let (mut clear_pos, mut clear_hits) = (0usize, 0usize);
         let (mut seq_tsv, mut steps_tsv) = (String::new(), String::new());
         for (i, text) in prompts.iter().enumerate() {
             let ids = tok.encode(text).unwrap();
@@ -1549,6 +1810,10 @@ mod tests {
             let (p, steps) = runs.pop().unwrap();
             for st in steps.iter().filter(|st| st.ref_argmax != st.opt_argmax) {
                 miss_margins.push(st.ref_margin);
+            }
+            for st in steps.iter().filter(|st| st.ref_margin >= TIE_MARGIN) {
+                clear_pos += 1;
+                clear_hits += usize::from(st.ref_argmax == st.opt_argmax);
             }
             mix_hits += mp.argmax_matches;
             mix_nll += mp.nll_opt;
@@ -1624,6 +1889,48 @@ mod tests {
                 }
             }
         }
+        // A/B in the same run: the first 5 sequences on the optimized path, threads spawned per
+        // matmul vs the persistent pool.
+        let ab_seqs: Vec<Vec<usize>> = seq_tsv
+            .lines()
+            .take(5)
+            .map(|line| {
+                line.split('\t')
+                    .nth(2)
+                    .unwrap()
+                    .split(' ')
+                    .map(|t| t.parse().unwrap())
+                    .collect()
+            })
+            .collect();
+        let ab_tokens: usize = ab_seqs.iter().map(Vec::len).sum();
+        let t_spawn = std::time::Instant::now();
+        for ids in &ab_seqs {
+            let mut c = m.new_cache(ids.len());
+            for t in ids {
+                m.forward(*t, &mut c, Path::Optimized(&backend)).unwrap();
+            }
+        }
+        let spawn_tps = ab_tokens as f64 / t_spawn.elapsed().as_secs_f64();
+        let pool_tps = with_pool(0, |pool| {
+            let t_pool = std::time::Instant::now();
+            for ids in &ab_seqs {
+                let mut c = m.new_cache(ids.len());
+                for t in ids {
+                    m.forward_pooled(*t, &mut c, Path::Optimized(&backend), pool)
+                        .unwrap();
+                }
+            }
+            ab_tokens as f64 / t_pool.elapsed().as_secs_f64()
+        });
+        let ab = format!(
+            "\n## Threads: spawned per matmul vs persistent pool (same run, {ab_tokens} tokens)\n\n\
+             | Optimized path | tok/s |\n|---|---|\n\
+             | Threads spawned per matmul | {spawn_tps:.2} |\n\
+             | Persistent pool | {pool_tps:.2} ({:+.1}%) |\n",
+            100.0 * (pool_tps / spawn_tps - 1.0)
+        );
+        println!("{ab}");
         let mut sites = String::new();
         for (i, name) in PROBE_SITES.iter().enumerate() {
             let rel = (probe_ref.site_err2[i] / probe_ref.site_ref2[i].max(1e-30)).sqrt();
@@ -1662,6 +1969,7 @@ mod tests {
              | Positions compared | {pos} |\n\
              | Greedy next-token parity | {hits}/{pos} ({pct:.2}%) |\n\
              | Mismatches where the reference top-1/top-2 margin was < 0.25 / < 1.0 logit | {} / {} of {} (largest margin {:.3}) |\n\
+             | Info only (not the goal): parity where the reference margin is ≥ 0.25 logit, a threshold chosen after seeing the mismatches | {clear_hits}/{clear_pos} ({:.2}%) |\n\
              | Max logit abs error | {err:.4} |\n\
              | Perplexity (reference / optimized) | {ppl_ref:.4} / {ppl_opt:.4} |\n\
              | ppl_delta | {:.4} |\n\
@@ -1680,6 +1988,7 @@ mod tests {
             miss_margins.iter().filter(|m| **m < 1.0).count(),
             miss_margins.len(),
             miss_margins.iter().fold(0f32, |a, m| a.max(*m)),
+            100.0 * clear_hits as f64 / clear_pos.max(1) as f64,
             (ppl_opt - ppl_ref).abs(),
             pos as f64 / rs.max(1e-9),
             pos as f64 / os.max(1e-9),
@@ -1699,7 +2008,7 @@ mod tests {
             pos as f64 / mix_secs.max(1e-9),
         );
         println!("{mixed}");
-        let report = format!("{report}{mixed}{diagnostics}");
+        let report = format!("{report}{mixed}{ab}{diagnostics}");
         std::fs::write(root.join("tensor_benchmark_report.md"), &report).unwrap();
         println!("{report}");
         assert!(

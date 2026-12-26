@@ -13,9 +13,23 @@ permissions:
   contents: read
 
 jobs:
-  study:
+  unit:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo clippy -p redforge-tensor --all-targets -- -D warnings
+      - run: cargo test -p redforge-tensor --release
+
+  study:
+    # Cheap measurements of every idea, before and besides the kernels.
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [real_exact_study, real_exact_extras]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -32,8 +46,40 @@ jobs:
               https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf
           fi
           echo "7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed  models/real.gguf" | sha256sum -c -
-      - name: Measure the ideas before writing kernels
+      - name: Measure
         run: |
           grep -m1 "model name" /proc/cpuinfo
-          cargo test -p redforge-tensor --release -- --ignored real_exact_study --nocapture
-          cat exact_study.md >> "$GITHUB_STEP_SUMMARY"
+          cargo test -p redforge-tensor --release -- --ignored ${{ matrix.test }} --nocapture
+          cat exact_study.md exact_extras.md 2>/dev/null >> "$GITHUB_STEP_SUMMARY" || true
+
+  bench:
+    # Same tokens, before and after, on one runner; one process per configuration.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Qwen2.5-0.5B-Instruct Q4_0 GGUF
+        uses: actions/cache@v4
+        with:
+          path: models/real.gguf
+          key: gguf-qwen2.5-0.5b-instruct-q4_0-v1
+      - name: Download the model on a cache miss
+        run: |
+          mkdir -p models
+          if [ ! -s models/real.gguf ]; then
+            curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o models/real.gguf \
+              https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf
+          fi
+          echo "7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed  models/real.gguf" | sha256sum -c -
+      - name: Build
+        run: cargo build -p redforge-tensor --release --example lean_head
+      - name: Before and after (three interleaved rounds)
+        env:
+          LEAN_HEAD_CEILING: 1
+        run: bash tools/lean_head/bench.sh models/real.gguf
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: lean-head-report
+          path: lean_head_report.md

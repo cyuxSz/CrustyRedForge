@@ -13,6 +13,7 @@
 
 pub mod gguf;
 pub mod qwen2;
+pub mod wide;
 
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
@@ -80,6 +81,15 @@ pub trait ComputeBackend: Send + Sync {
 
     /// 4-bit block quantized dot product (`Q4_0 × Q8_0`, 32 elements per block).
     fn q4_0_dequant_dot(&self, q4_blocks: &[Q4Block], q8_blocks: &[Q8Block]) -> f32;
+
+    /// Consecutive `Q4_0` rows against one `Q8_0` input. Backends that reshape the input once
+    /// per call override it; the result must equal [`Self::q4_0_dequant_dot`] row by row.
+    fn q4_0_rows(&self, q4_blocks: &[Q4Block], q8_blocks: &[Q8Block], out: &mut [f32]) {
+        let bpr = q8_blocks.len();
+        for (r, o) in out.iter_mut().enumerate() {
+            *o = self.q4_0_dequant_dot(&q4_blocks[r * bpr..(r + 1) * bpr], q8_blocks);
+        }
+    }
 
     /// MoE Top-K expert router: selects top `k` `(expert_index, softmax_weight)` pairs with
     /// deterministic lower-index tie-breaking and non-finite logit guards.

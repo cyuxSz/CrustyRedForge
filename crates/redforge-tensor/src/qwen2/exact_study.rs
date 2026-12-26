@@ -174,7 +174,13 @@ fn run(
     let mut p = 0;
     while p < ids.len() && p < np + n_new - 1 {
         let h = m
-            .forward_hidden(ids[p], &mut cache, Path::Optimized(&b), Some(&mut *obs))
+            .forward_hidden(
+                ids[p],
+                &mut cache,
+                Path::Optimized(&b),
+                None,
+                Some(&mut *obs),
+            )
             .unwrap();
         p += 1;
         if p == ids.len() {
@@ -336,7 +342,7 @@ fn real_exact_study() {
     let mut n_fw = 0usize;
     for (pi, text) in CALIB.iter().chain(&HELD).enumerate() {
         prev.iter_mut().for_each(|p| *p = None);
-        let mut obs = |l: usize, s: usize, x: &[f32]| {
+        let mut obs = |l: usize, s: usize, x: &mut [f32]| {
             let q = quantize_row_q8_0(x);
             let e = &mut st[l * 4 + s];
             for b in &q {
@@ -515,7 +521,7 @@ fn real_exact_study() {
         &mut out,
         "\nRows left after the sketch pass (mean / median / p95 / max). `plain` = one norm per row; `K0+Kw` = K0 projections stored per row, Kw directions whitened into one norm.\n\n| sketch | RMS error vs row | bound | greedy | top-40 | min-p 0.05 |\n|---|---|---|---|---|---|".into(),
     );
-    for sk in 0..6usize {
+    for sk in [2usize, 3, 5] {
         // 0..=4: top 1..5 bits of the Q8 integer with the best centre per block; 5: Q4_0 twin.
         let mut s_row = vec![0f32; rows * cols];
         par_chunks(&mut s_row, cols, |i, o| {
@@ -571,14 +577,7 @@ fn real_exact_study() {
             .sum::<f64>()
             * 16.0;
         let rel = (res / all).sqrt();
-        for (k0, kw) in [
-            (0usize, 0usize),
-            (0, 32),
-            (0, 128),
-            (8, 0),
-            (8, 120),
-            (32, 96),
-        ] {
+        for (k0, kw) in [(0usize, 0usize), (4, 0), (8, 0), (16, 0), (32, 0), (64, 0)] {
             let sig2 =
                 ((e_tot - lam[..k0 + kw].iter().sum::<f64>()) / (cols - k0 - kw) as f64).max(1e-9);
             let mut counts: [Vec<usize>; 3] = Default::default();
@@ -654,4 +653,273 @@ fn real_exact_study() {
         }
         std::fs::write(root.join("exact_study.md"), &out).unwrap();
     }
+}
+
+fn load_real() -> Option<(Qwen2Model, Tokenizer, std::path::PathBuf)> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let Ok(file) = std::fs::File::open(root.join("models/real.gguf")) else {
+        println!("models/real.gguf not found; skipping");
+        return None;
+    };
+    let lim = GgufLimits::default();
+    let mut r = std::io::BufReader::new(file);
+    let g = GgufFile::read_header(&mut r, &lim).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    Some((Qwen2Model::load(&g, &mut r, &lim).unwrap(), tok, root))
+}
+
+/// Ideas that need whole forwards: drafting from an early layer, dead attention weights, and the
+/// lossy options with their quality cost (teacher-forced on the current path's own greedy text).
+#[test]
+#[ignore = "needs models/real.gguf"]
+fn real_exact_extras() {
+    let Some((m, tok, root)) = load_real() else {
+        return;
+    };
+    let b = crate::wide::CpuWideBackend;
+    let path = Path::Optimized(&b);
+    let nl = m.cfg.n_layer;
+    let texts = std::fs::read_to_string(root.join("tools/lean_head/prompts.tsv")).unwrap();
+    let mut out = String::from("# Extras\n\n");
+    // Base run: greedy text, NLL, early-layer agreement and attention weights.
+    const EARLY: [usize; 7] = [8, 12, 16, 18, 20, 22, 23];
+    let mut seqs: Vec<(Vec<usize>, usize)> = Vec::new();
+    let mut agree = [0usize; EARLY.len()];
+    let mut dec = 0usize;
+    let (mut base_nll, mut base_top, mut n_pos) = (0f64, Vec::new(), 0usize);
+    let (mut att, mut att_n) = ([0u64; 4], 0u64);
+    for (i, line) in texts.lines().enumerate() {
+        // Every fifth fact plus all the structured prompts.
+        if i < 50 && i % 5 != 0 {
+            continue;
+        }
+        let mut f = line.splitn(3, '\t');
+        let (_, n) = (
+            f.next(),
+            f.next().unwrap().parse::<usize>().unwrap().min(40),
+        );
+        let text = f.next().unwrap().replace("\\n", "\n");
+        let mut ids = tok.encode(&text).unwrap();
+        let np = ids.len();
+        let mut cache = m.new_cache(np + n);
+        for p in 0..np + n - 1 {
+            let mut mid: Vec<Vec<f32>> = Vec::new();
+            let h = m
+                .forward_hidden(
+                    ids[p],
+                    &mut cache,
+                    path,
+                    None,
+                    Some(&mut |l, s, x: &mut [f32]| {
+                        if s == 4 && EARLY.contains(&l) {
+                            mid.push(x.to_vec());
+                        }
+                        if s == 5 && x.len() > 32 {
+                            att_n += x.len() as u64;
+                            for v in x.iter() {
+                                att[0] += u64::from(*v == 0.0);
+                                att[1] += u64::from(*v < 1e-8);
+                                att[2] += u64::from(*v < 1e-4);
+                                att[3] += u64::from(*v < 1e-3);
+                            }
+                        }
+                    }),
+                )
+                .unwrap();
+            let l = m.head_logits(&h, path, None).unwrap();
+            let top = argmax(&l);
+            if p + 1 >= np {
+                ids.push(top);
+                dec += 1;
+                // Decode positions only, every other one, to keep the run short.
+                if p % 2 == 0 {
+                    for (a, x) in agree.iter_mut().zip(&mid) {
+                        let mut y = vec![0f32; m.cfg.dim];
+                        rmsnorm(x, &m.out_norm, m.cfg.rms_eps, &mut y);
+                        *a += usize::from(argmax(&m.head_logits(&y, path, None).unwrap()) == top);
+                    }
+                }
+            }
+            base_nll += nll(&l, ids[p + 1]);
+            base_top.push(top);
+            n_pos += 1;
+        }
+        seqs.push((ids, np));
+    }
+    let probes = seqs
+        .iter()
+        .map(|(s, np)| (np - 1..s.len() - 1).filter(|p| p % 2 == 0).count())
+        .sum::<usize>();
+    out.push_str(&format!(
+        "Sequences {}, positions {n_pos}, decode positions {dec}.\n\n## Same token already at layer L (draft from the model's own early layers)\n\n",
+        seqs.len()
+    ));
+    for (l, a) in EARLY.iter().zip(&agree) {
+        out.push_str(&format!(
+            "- after layer {} of {nl}: {:.1}%\n",
+            l + 1,
+            100.0 * *a as f64 / probes as f64
+        ));
+    }
+    out.push_str(&format!(
+        "\n## Attention weights (contexts over 32 tokens)\n\n- exactly 0: {:.4}%; < 1e-8: {:.3}%; < 1e-4: {:.2}%; < 1e-3: {:.2}%\n",
+        100.0 * att[0] as f64 / att_n as f64,
+        100.0 * att[1] as f64 / att_n as f64,
+        100.0 * att[2] as f64 / att_n as f64,
+        100.0 * att[3] as f64 / att_n as f64
+    ));
+    println!("{out}");
+
+    // Lossy options. Site 3 is the ffn_down input: zeroing it saves that column of ffn_down.
+    out.push_str("\n## Lossy options, off by default (perplexity over the same tokens)\n\n| option | work skipped | perplexity | same argmax |\n|---|---|---|---|\n");
+    out.push_str(&format!(
+        "| none | 0 | {:.4} | 100% |\n",
+        (base_nll / n_pos as f64).exp()
+    ));
+    #[derive(Clone, Copy)]
+    enum Lossy {
+        Ffn(f32),
+        SkipLayer(usize),
+    }
+    for o in [
+        Lossy::Ffn(1.5),
+        Lossy::Ffn(4.0),
+        Lossy::Ffn(8.0),
+        Lossy::Ffn(16.0),
+        Lossy::SkipLayer(6),
+        Lossy::SkipLayer(12),
+        Lossy::SkipLayer(18),
+    ] {
+        let (mut nl_sum, mut same, mut at) = (0f64, 0usize, 0usize);
+        let (mut zero, mut cells) = (0u64, 0u64);
+        for (ids, _) in &seqs {
+            let mut cache = m.new_cache(ids.len());
+            let mut before = vec![0f32; m.cfg.dim];
+            for p in 0..ids.len() - 1 {
+                let h = m
+                    .forward_hidden(
+                        ids[p],
+                        &mut cache,
+                        path,
+                        None,
+                        Some(&mut |l, s, x: &mut [f32]| match o {
+                            Lossy::Ffn(t) if s == 3 => {
+                                for b in x.chunks_mut(32) {
+                                    let top = b.iter().fold(0f32, |a, v| a.max(v.abs()));
+                                    let cut = top / 127.0 * t;
+                                    for v in b.iter_mut() {
+                                        if v.abs() < cut {
+                                            *v = 0.0;
+                                            zero += 1;
+                                        }
+                                    }
+                                }
+                                cells += x.len() as u64;
+                            }
+                            Lossy::SkipLayer(k) if s == 4 && l + 1 == k => {
+                                before.copy_from_slice(x)
+                            }
+                            Lossy::SkipLayer(k) if s == 4 && l == k => x.copy_from_slice(&before),
+                            _ => {}
+                        }),
+                    )
+                    .unwrap();
+                let l = m.head_logits(&h, path, None).unwrap();
+                nl_sum += nll(&l, ids[p + 1]);
+                same += usize::from(argmax(&l) == base_top[at]);
+                at += 1;
+            }
+        }
+        let (name, saved) = match o {
+            Lossy::Ffn(t) => (
+                format!("ffn_down input below {t}/127 of its block maximum set to 0"),
+                format!(
+                    "{:.1}% of ffn_down columns",
+                    100.0 * zero as f64 / cells as f64
+                ),
+            ),
+            Lossy::SkipLayer(k) => (format!("skip layer {k}"), "4.2% of the layers".into()),
+        };
+        let row = format!(
+            "| {name} | {saved} | {:.4} | {:.2}% |\n",
+            (nl_sum / n_pos as f64).exp(),
+            100.0 * same as f64 / n_pos as f64
+        );
+        print!("{row}");
+        out.push_str(&row);
+    }
+    // The sketch alone, without checking any row.
+    let (mut hit, mut n) = (0usize, 0usize);
+    for (ids, _) in seqs.iter().step_by(2) {
+        let mut cache = m.new_cache(ids.len());
+        for id in &ids[..ids.len() - 1] {
+            let h = m.forward_hidden(*id, &mut cache, path, None, None).unwrap();
+            let mut l = vec![0f32; m.cfg.vocab];
+            m.embd.matvec(&h, None, path, &mut l);
+            let full = m.head_logits(&h, path, None).unwrap();
+            hit += usize::from(argmax(&l) == argmax(&full));
+            n += 1;
+        }
+    }
+    let row = format!(
+        "| head replaced by the Q4_0 embedding table, no check | the whole Q8_0 head | n/a | {:.2}% |\n",
+        100.0 * hit as f64 / n as f64
+    );
+    print!("{row}");
+    out.push_str(&row);
+    std::fs::write(root.join("exact_extras.md"), &out).unwrap();
+}
+
+/// Which experts to keep in RAM: LRU hit rate on the synthetic MoE model. Its weights are random,
+/// so routing has no topic structure; a real MoE file is needed for a figure that transfers.
+#[test]
+fn tiny_moe_expert_cache_hit_rate() {
+    use crate::{ComputeBackend, TinyHybridMoeModel};
+    let b = CpuSwarBackend;
+    let m = TinyHybridMoeModel::deterministic(7);
+    let mut trace: Vec<Vec<u32>> = Vec::new();
+    let mut seed = 99u64;
+    for _ in 0..4000 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let t = (seed >> 33) as usize % m.vocab;
+        let h = &m.embed_i8[t * m.dim..(t + 1) * m.dim];
+        let q: Vec<Q8Block> = h
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .map(|c| Q8Block {
+                d_bits: crate::f32_to_f16(1.0 / 64.0),
+                qs: *c,
+            })
+            .collect();
+        let mut l = vec![0f32; m.num_experts];
+        b.matvec_q4_0(m.num_experts, m.dim / 32, &m.router_w_q4, &q, &mut l);
+        trace.push(b.moe_topk_router(&l, m.top_k).iter().map(|e| e.0).collect());
+    }
+    let mut last = 0.0;
+    for cap in m.top_k..=m.num_experts {
+        let (mut lru, mut hit, mut n): (Vec<u32>, usize, usize) = (Vec::new(), 0, 0);
+        for step in &trace {
+            for e in step {
+                n += 1;
+                if let Some(i) = lru.iter().position(|x| x == e) {
+                    lru.remove(i);
+                    hit += 1;
+                }
+                lru.push(*e);
+                if lru.len() > cap {
+                    lru.remove(0);
+                }
+            }
+        }
+        let r = hit as f64 / n as f64;
+        println!(
+            "{cap}/{} experts in RAM: {:.1}% hits",
+            m.num_experts,
+            100.0 * r
+        );
+        assert!(r >= last, "LRU hit rate must grow with its capacity");
+        last = r;
+    }
+    assert!(last > 0.99);
 }

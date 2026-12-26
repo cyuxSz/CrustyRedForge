@@ -1,0 +1,60 @@
+facts	16	The capital of France is
+facts	16	The largest planet in the solar system is
+facts	16	Water boils at a temperature of
+facts	16	The quick brown fox jumps over the
+facts	16	In mathematics, the square root of sixteen is
+facts	16	The chemical symbol for gold is
+facts	16	Monday, Tuesday, Wednesday,
+facts	16	One, two, three, four,
+facts	16	The author of Don Quixote is
+facts	16	Rust is a programming language that
+facts	16	The capital of Japan is
+facts	16	The speed of light in a vacuum is about
+facts	16	Photosynthesis is the process by which
+facts	16	The Great Wall of China was built to
+facts	16	A triangle has three sides, and a square has
+facts	16	The opposite of hot is
+facts	16	January, February, March,
+facts	16	The first president of the United States was
+facts	16	The human heart has four
+facts	16	An apple a day keeps the
+facts	16	Python is a programming language created by
+facts	16	The tallest mountain in the world is
+facts	16	The currency of the United Kingdom is the
+facts	16	Ice melts when the temperature rises above
+facts	16	The Pacific Ocean is the
+facts	16	Shakespeare wrote the play
+facts	16	The boiling point of water in Fahrenheit is
+facts	16	A computer program is a set of
+facts	16	The moon orbits the
+facts	16	Two plus two equals
+facts	16	The main ingredient in guacamole is
+facts	16	The longest river in Africa is the
+facts	16	Gravity is the force that
+facts	16	The red planet is
+facts	16	In the morning, many people drink
+facts	16	The Mona Lisa was painted by
+facts	16	A year has twelve
+facts	16	The smallest prime number is
+facts	16	Electric cars are powered by
+facts	16	The Amazon rainforest is located in
+facts	16	Bees make honey from
+facts	16	The freezing point of water is
+facts	16	The internet allows people to
+facts	16	Mount Everest is located in the
+facts	16	A dictionary is a book that
+facts	16	The sun rises in the
+facts	16	Dogs are known as man's best
+facts	16	The periodic table organizes
+facts	16	Soccer is played with a
+facts	16	The Eiffel Tower is in
+code	64	def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n\ndef mul(a, b):\n
+code	64	fn main() {\n    let a = 1;\n    let b = 2;\n    println!("{}", a + b);\n    println!("{}", a - b);\n
+code	64	for (int i = 0; i < n; i++) {\n    for (int j = 0; j < n; j++) {\n        a[i][j] = 0;\n    }\n}\nfor (int i = 0;
+json	64	[{"id": 1, "name": "Ana", "age": 31}, {"id": 2, "name": "Luis", "age": 25}, {"id": 3,
+json	64	{"users": [{"email": "a@example.com", "active": true}, {"email": "b@example.com", "active": false}, {
+list	64	Countries and capitals:\n1. France - Paris\n2. Spain - Madrid\n3. Italy - Rome\n4.
+list	64	| Planet | Moons |\n|---|---|\n| Mercury | 0 |\n| Venus | 0 |\n| Earth | 1 |\n| Mars |
+copy	64	Text: The committee will meet on Tuesday at nine in the main hall to review the budget for the new library.\nRepeat the text exactly.\nText: The committee
+prose	64	La inteligencia artificial en computadoras personales permite
+prose	64	Once upon a time, in a small village by the sea,
