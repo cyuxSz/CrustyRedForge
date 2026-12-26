@@ -1647,11 +1647,17 @@ impl Qwen2Model {
     fn rope(&self, v: &mut [f32], n_heads: usize, pos: usize) {
         let hd = self.cfg.head_dim;
         let half = hd / 2;
+        // The angles depend only on the position and the pair, so they are computed once per
+        // call instead of once per head (same formula, so the same values bit for bit).
+        let angles: Vec<(f64, f64)> = (0..half)
+            .map(|i| {
+                let freq = f64::from(self.cfg.rope_base).powf(-2.0 * i as f64 / hd as f64);
+                (pos as f64 * freq).sin_cos()
+            })
+            .collect();
         for h in 0..n_heads {
             let x = &mut v[h * hd..(h + 1) * hd];
-            for i in 0..half {
-                let freq = f64::from(self.cfg.rope_base).powf(-2.0 * i as f64 / hd as f64);
-                let (sin, cos) = (pos as f64 * freq).sin_cos();
+            for (i, &(sin, cos)) in angles.iter().enumerate() {
                 let (a, b) = (f64::from(x[i]), f64::from(x[i + half]));
                 x[i] = (a * cos - b * sin) as f32;
                 x[i + half] = (a * sin + b * cos) as f32;
