@@ -1,6 +1,6 @@
 //! Greedy decoding of `tools/lean_head/prompts.tsv` with the LM head in RAM or left on disk.
 //!
-//! `lean_head MODEL PROMPTS [--head ram|lean] [--kernel swar|wide] [--dirs FILE] [--k N]
+//! `lean_head MODEL PROMPTS [--head ram|lean] [--kernel swar|rows8] [--dirs FILE] [--k N]
 //!  [--embd ram|disk] [--draft N] [--min-ngram N] [--kind NAME] [--threads N] [--save-dirs FILE] [--tokens OUT] [--every N]`
 //!
 //! One process per configuration, so the RSS figures belong to it alone. `--save-dirs` computes
@@ -9,7 +9,7 @@
 use redforge_tensor::gguf::{GgufFile, GgufLimits};
 use redforge_tensor::qwen2::lean_head::{FileRows, LeanHead, directions, states};
 use redforge_tensor::qwen2::{Path, Qwen2Model, Tokenizer, argmax, with_pool};
-use redforge_tensor::wide::CpuWideBackend;
+use redforge_tensor::rows8::CpuRows8Backend;
 use redforge_tensor::{ComputeBackend, CpuSwarBackend};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -74,10 +74,10 @@ fn main() -> Res<()> {
     let min_n: usize = get("--min-ngram", "2").parse()?;
     let only = get("--kind", "");
     let every: usize = get("--every", "1").parse::<usize>()?.max(1);
-    let wide = CpuWideBackend;
+    let rows8 = CpuRows8Backend;
     let swar = CpuSwarBackend;
     let backend: &dyn ComputeBackend = match get("--kernel", "swar").as_str() {
-        "wide" => &wide,
+        "rows8" => &rows8,
         _ => &swar,
     };
     let path = Path::Optimized(backend);
