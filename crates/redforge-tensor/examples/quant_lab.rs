@@ -811,14 +811,15 @@ impl Ctx {
             }
             drop((h, hs));
             let (p, q8, _) = grams(&a, &[], dim);
-            let mut own: Vec<Option<Gram>> = a_s
-                .iter()
-                .map(|a| a.as_ref().map(|_| Gram::new(dim, true)))
-                .collect();
+            let own_gram = |r: &Recipe, cols: usize| {
+                (r.sequential || r.even).then(|| Gram::new(cols, r.sequential))
+            };
+            let mut own: Vec<Option<Gram>> = recipes.iter().map(|r| own_gram(r, dim)).collect();
             let mut after = x.clone();
             add(&mut after, &apply(&ow[3], &a, &a));
             for (i, r) in recipes.iter().enumerate() {
-                if let (Some(g), Some(a8), Some(xq)) = (&mut own[i], &a_s[i], &xs[i]) {
+                if let Some(g) = &mut own[i] {
+                    let (a8, xq) = (a_s[i].as_ref().unwrap_or(&a), xs[i].as_ref().unwrap_or(&x));
                     r.target(g, a8, &a, (&x, xq, &after), dim);
                     mirror(&mut g.h, dim);
                 }
@@ -859,10 +860,8 @@ impl Ctx {
                 .collect();
             let mut plain = Gram::new(c.ffn_dim, false);
             let mut q8 = fixed_q8.then(|| Gram::new(c.ffn_dim, true));
-            let mut own: Vec<Option<Gram>> = recipes
-                .iter()
-                .map(|r| r.sequential.then(|| Gram::new(c.ffn_dim, true)))
-                .collect();
+            let mut own: Vec<Option<Gram>> =
+                recipes.iter().map(|r| own_gram(r, c.ffn_dim)).collect();
             for (bi, hb) in h.chunks(batch * dim).enumerate() {
                 let g = glu(&ow[4], &ow[5], hb);
                 let at = bi * batch * dim;
@@ -874,12 +873,16 @@ impl Ctx {
                     q.add(&fake_q8(&g, c.ffn_dim), &g);
                 }
                 for i in 0..recipes.len() {
-                    if let (Some(o), Some(h), Some([wg, wu]), Some(xq)) =
-                        (&mut own[i], &hs[i], &qw[i], &xs[i])
-                    {
-                        let seen = fake_q8(&glu(wg, wu, &h[at..to]), c.ffn_dim);
-                        let own_x = &xq[at..to];
-                        recipes[i].target(o, &seen, &g, (&x[at..to], own_x, &after), dim);
+                    let stream = (&x[at..to], &after);
+                    match (&mut own[i], &hs[i], &qw[i], &xs[i]) {
+                        (Some(o), Some(h), Some([wg, wu]), Some(xq)) => {
+                            let seen = fake_q8(&glu(wg, wu, &h[at..to]), c.ffn_dim);
+                            recipes[i].target(o, &seen, &g, (stream.0, &xq[at..to], stream.1), dim);
+                        }
+                        (Some(o), ..) => {
+                            recipes[i].target(o, &g, &g, (stream.0, stream.0, stream.1), dim);
+                        }
+                        _ => {}
                     }
                 }
                 x[at..to].copy_from_slice(&after);
