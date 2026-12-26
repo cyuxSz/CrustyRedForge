@@ -1830,10 +1830,14 @@ fn byte_chars() -> [char; 256] {
 
 /// Byte-level BPE tokenizer read from `tokenizer.ggml.*` metadata.
 pub struct Tokenizer {
-    tokens: Vec<String>,
-    ids: HashMap<String, usize>,
-    ranks: HashMap<(String, String), usize>,
-    to_char: [char; 256],
+    /// Every token's text back to back; token `i` is `text[offs[i]..offs[i + 1]]`.
+    text: String,
+    offs: Vec<u32>,
+    /// The id of each byte's one-character token (`u32::MAX` if the vocabulary lacks it).
+    byte_id: [u32; 256],
+    /// `(left id, right id) -> (merge rank, merged id)`, for merges whose pieces and result are
+    /// all tokens. BPE then runs on ids, with no string per pair (a few MiB instead of tens).
+    merges: HashMap<(u32, u32), (u32, u32)>,
     from_char: HashMap<char, u8>,
 }
 
@@ -1905,68 +1909,102 @@ fn pre_tokenize(text: &str) -> Vec<String> {
 impl Tokenizer {
     pub fn from_gguf(g: &GgufFile) -> Result<Self, String> {
         let list = |key: &str| match g.metadata(key) {
-            Some(GgufValue::Array(v)) => Ok(v
-                .iter()
-                .map(|x| x.as_str().unwrap_or("").to_owned())
-                .collect::<Vec<_>>()),
+            Some(GgufValue::Array(v)) => Ok(v),
             _ => Err(format!("missing {key}")),
         };
         let tokens = list("tokenizer.ggml.tokens")?;
         let merges = list("tokenizer.ggml.merges")?;
-        let ids = tokens
-            .iter()
-            .enumerate()
-            .map(|(i, t)| (t.clone(), i))
-            .collect();
-        let mut ranks = HashMap::with_capacity(merges.len());
-        for (i, m) in merges.iter().enumerate() {
-            if let Some((a, b)) = m.split_once(' ') {
-                ranks.entry((a.to_owned(), b.to_owned())).or_insert(i);
-            }
+        if tokens.len() >= u32::MAX as usize {
+            return Err("vocabulary too large".into());
+        }
+        let mut text = String::new();
+        let mut offs = Vec::with_capacity(tokens.len() + 1);
+        offs.push(0u32);
+        for t in tokens {
+            text.push_str(t.as_str().unwrap_or(""));
+            offs.push(u32::try_from(text.len()).map_err(|_| "vocabulary text too large")?);
+        }
+        let tok = |i: usize| &text[offs[i] as usize..offs[i + 1] as usize];
+        // Lowest id wins for duplicate strings, as a first-insert map would give.
+        let mut ids: HashMap<&str, u32> = HashMap::with_capacity(tokens.len());
+        for i in 0..tokens.len() {
+            ids.entry(tok(i)).or_insert(i as u32);
         }
         let to_char = byte_chars();
+        let mut byte_id = [u32::MAX; 256];
+        let mut buf = [0u8; 4];
+        for (b, c) in to_char.iter().enumerate() {
+            if let Some(&id) = ids.get(&*c.encode_utf8(&mut buf)) {
+                byte_id[b] = id;
+            }
+        }
+        let mut table = HashMap::with_capacity(merges.len());
+        let mut joined = String::new();
+        for (rank, m) in merges.iter().enumerate() {
+            let Some((a, b)) = m.as_str().unwrap_or("").split_once(' ') else {
+                continue;
+            };
+            joined.clear();
+            joined.push_str(a);
+            joined.push_str(b);
+            if let (Some(&ia), Some(&ib), Some(&im)) =
+                (ids.get(a), ids.get(b), ids.get(joined.as_str()))
+            {
+                table.entry((ia, ib)).or_insert((rank as u32, im));
+            }
+        }
+        drop(ids);
         let from_char = to_char
             .iter()
             .enumerate()
             .map(|(b, c)| (*c, b as u8))
             .collect();
         Ok(Self {
-            tokens,
-            ids,
-            ranks,
-            to_char,
+            text,
+            offs,
+            byte_id,
+            merges: table,
             from_char,
         })
     }
 
+    fn token(&self, id: usize) -> Option<&str> {
+        let (a, b) = (*self.offs.get(id)?, *self.offs.get(id + 1)?);
+        Some(&self.text[a as usize..b as usize])
+    }
+
+    /// Bytes of the tables the tokenizer keeps (text, offsets and the merge table's entries).
+    pub fn resident_bytes(&self) -> usize {
+        self.text.len() + self.offs.len() * 4 + self.merges.capacity() * 20
+    }
+
     pub fn encode(&self, text: &str) -> Result<Vec<usize>, String> {
         let mut out = Vec::new();
+        let mut parts: Vec<u32> = Vec::new();
         for word in pre_tokenize(text) {
-            let mut parts: Vec<String> = word
-                .bytes()
-                .map(|b| self.to_char[b as usize].to_string())
-                .collect();
+            parts.clear();
+            for b in word.bytes() {
+                let id = self.byte_id[b as usize];
+                if id == u32::MAX {
+                    return Err(format!("no token for byte {b:#04x}"));
+                }
+                parts.push(id);
+            }
             loop {
-                let mut best: Option<(usize, usize)> = None;
+                // Lowest rank wins; among equal ranks, the leftmost pair.
+                let mut best: Option<(u32, usize, u32)> = None;
                 for i in 0..parts.len().saturating_sub(1) {
-                    if let Some(&r) = self.ranks.get(&(parts[i].clone(), parts[i + 1].clone()))
-                        && best.is_none_or(|(br, _)| r < br)
+                    if let Some(&(r, merged)) = self.merges.get(&(parts[i], parts[i + 1]))
+                        && best.is_none_or(|(br, _, _)| r < br)
                     {
-                        best = Some((r, i));
+                        best = Some((r, i, merged));
                     }
                 }
-                let Some((_, i)) = best else { break };
-                let merged = format!("{}{}", parts[i], parts[i + 1]);
-                parts.splice(i..i + 2, [merged]);
+                let Some((_, i, merged)) = best else { break };
+                parts[i] = merged;
+                parts.remove(i + 1);
             }
-            for p in parts {
-                out.push(
-                    *self
-                        .ids
-                        .get(&p)
-                        .ok_or_else(|| format!("no token for `{p}`"))?,
-                );
-            }
+            out.extend(parts.iter().map(|p| *p as usize));
         }
         Ok(out)
     }
@@ -1974,7 +2012,7 @@ impl Tokenizer {
     pub fn decode(&self, ids: &[usize]) -> String {
         let mut bytes = Vec::new();
         for id in ids {
-            if let Some(t) = self.tokens.get(*id) {
+            if let Some(t) = self.token(*id) {
                 for c in t.chars() {
                     if let Some(b) = self.from_char.get(&c) {
                         bytes.push(*b);
@@ -2987,7 +3025,10 @@ mod tests {
         } else {
             Qwen2Model::load(&g, &mut r, &lim).unwrap()
         };
+        // Neither the model nor the tokenizer borrows the header: free its metadata arrays
+        // (the vocabulary and merges as GGUF values) before measuring.
         drop(r);
+        drop(g);
         let backend = CpuSwarBackend;
         let ids = tok.encode("The capital of France is").unwrap();
         let n_new = 16;
