@@ -59,7 +59,7 @@ fn moe_topk_stack(frame: &[u8]) -> [f32; K * 2] {
     out
 }
 
-fn main() {
+fn main() -> io::Result<()> {
     let mut reader = BufReader::with_capacity(65536, io::stdin().lock());
     let mut writer = BufWriter::with_capacity(65536, io::stdout().lock());
     let mut len_buf = [0u8; 4];
@@ -70,18 +70,16 @@ fn main() {
         match reader.read_exact(&mut len_buf) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(_) => return,
+            Err(e) => return Err(e),
         }
         let len = u32::from_le_bytes(len_buf) as usize;
         payload.resize(len, 0);
-        if reader.read_exact(&mut payload).is_err() {
-            return;
-        }
+        reader.read_exact(&mut payload)?;
         let res = moe_topk_stack(&payload);
         for (i, v) in res.iter().enumerate() {
             out_bytes[4 + i * 4..8 + i * 4].copy_from_slice(&v.to_le_bytes());
         }
-        let _ = writer.write_all(&out_bytes);
+        writer.write_all(&out_bytes)?;
     }
-    let _ = writer.flush();
+    writer.flush()
 }

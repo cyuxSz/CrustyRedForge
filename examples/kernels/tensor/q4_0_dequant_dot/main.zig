@@ -7,7 +7,7 @@ inline fn f16ToF32(bits: u16) f32 {
 
 fn q4Dot(frame: []const u8) f32 {
     const n_blocks = frame.len / 52;
-    var total: f32 = 0.0;
+    var total: f64 = 0.0;
     for (0..n_blocks) |b| {
         const blk = frame[b * 52 .. b * 52 + 52];
         const d_w = f16ToF32(std.mem.readInt(u16, blk[0..2], .little));
@@ -22,9 +22,19 @@ fn q4Dot(frame: []const u8) f32 {
             const x_hi: i32 = @as(i8, @bitCast(blk[36 + j]));
             isum +%= w_lo *% x_lo +% w_hi *% x_hi;
         }
-        total += (d_w * d_x) * @as(f32, @floatFromInt(isum));
+        total += @as(f64, d_w * d_x) * @as(f64, @floatFromInt(isum));
     }
-    return total;
+    return @floatCast(total);
+}
+
+fn readFrame(reader: anytype, payload: *std.ArrayList(u8)) !bool {
+    var hdr: [4]u8 = undefined;
+    const n = try reader.readAll(&hdr);
+    if (n == 0) return false;
+    if (n < hdr.len) return error.EndOfStream;
+    try payload.resize(std.mem.readInt(u32, &hdr, .little));
+    try reader.readNoEof(payload.items);
+    return true;
 }
 
 pub fn main() !void {
@@ -41,17 +51,12 @@ pub fn main() !void {
     var payload = std.ArrayList(u8).init(alloc);
     defer payload.deinit();
 
-    var hdr: [4]u8 = undefined;
     while (true) {
-        const n = try reader.readAll(&hdr);
-        if (n == 0) break;
-        if (n < 4) return;
-        const len = std.mem.readInt(u32, &hdr, .little);
-        try payload.resize(len);
-        if (len > 0) {
-            const got = try reader.readAll(payload.items);
-            if (got < len) return;
-        }
+        const more = readFrame(reader, &payload) catch |err| {
+            try bw.flush();
+            return err;
+        };
+        if (!more) break;
         const val = q4Dot(payload.items);
         var out: [8]u8 = undefined;
         std.mem.writeInt(u32, out[0..4], 4, .little);

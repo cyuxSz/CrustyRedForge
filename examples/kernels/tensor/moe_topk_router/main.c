@@ -97,9 +97,11 @@ int main(void) {
             out_bytes[6 + i * 4] = (uint8_t)((bits >> 16) & 0xFFu);
             out_bytes[7 + i * 4] = (uint8_t)((bits >> 24) & 0xFFu);
         }
-        fwrite(out_bytes, 1, sizeof(out_bytes), stdout);
+        if (fwrite(out_bytes, 1, sizeof(out_bytes), stdout) != sizeof(out_bytes)) {
+            free(payload);
+            return 1;
+        }
     }
-    fflush(stdout);
     free(payload);
-    return 0;
+    return fflush(stdout) == 0 && !ferror(stdout) ? 0 : 1;
 }

@@ -49,6 +49,16 @@ fn moeTopK(frame: []const u8) [K * 2]f32 {
     return out;
 }
 
+fn readFrame(reader: anytype, payload: *std.ArrayList(u8)) !bool {
+    var hdr: [4]u8 = undefined;
+    const n = try reader.readAll(&hdr);
+    if (n == 0) return false;
+    if (n < hdr.len) return error.EndOfStream;
+    try payload.resize(std.mem.readInt(u32, &hdr, .little));
+    try reader.readNoEof(payload.items);
+    return true;
+}
+
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     defer _ = gpa.deinit();
@@ -63,19 +73,14 @@ pub fn main() !void {
     var payload = std.ArrayList(u8).init(alloc);
     defer payload.deinit();
 
-    var hdr: [4]u8 = undefined;
     var out_buf: [4 + K * 8]u8 = undefined;
     std.mem.writeInt(u32, out_buf[0..4], K * 8, .little);
     while (true) {
-        const n = try reader.readAll(&hdr);
-        if (n == 0) break;
-        if (n < 4) return;
-        const len = std.mem.readInt(u32, &hdr, .little);
-        try payload.resize(len);
-        if (len > 0) {
-            const got = try reader.readAll(payload.items);
-            if (got < len) return;
-        }
+        const more = readFrame(reader, &payload) catch |err| {
+            try bw.flush();
+            return err;
+        };
+        if (!more) break;
         const res = moeTopK(payload.items);
         for (0..K * 2) |i| {
             std.mem.writeInt(u32, out_buf[4 + i * 4 ..][0..4], @bitCast(res[i]), .little);

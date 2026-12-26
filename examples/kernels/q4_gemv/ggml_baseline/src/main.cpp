@@ -3,7 +3,7 @@
 // The kernel and its helper are from llama.cpp b13717 (commit
 // e7f360d90a42e0fc26b1e0b539f67c044a0a7a71), ggml/src/ggml-cpu/arch/x86/repack.cpp, functions
 // gemv_q4_b32_8x8_q8_0_lut_avx and mul_sum_i8_pairs_acc_int32x8, reduced to the Q4_0 case and to
-// the AVX2 path. Only the framed reading and writing around them is new.
+// the AVX2 path. The pair multiply also handles Q8 values of -128.
 //
 // MIT License
 //
@@ -38,9 +38,10 @@ struct block_q4_0x8 { uint16_t d[8]; int8_t qs[128]; };
 #define TARGET __attribute__((target("avx2,fma,f16c")))
 
 TARGET static inline __m256i mul_sum_i8_pairs_acc_int32x8(const __m256i acc, const __m256i x, const __m256i y) {
-    const __m256i ax = _mm256_sign_epi8(x, x);
-    const __m256i sy = _mm256_sign_epi8(y, x);
-    const __m256i dot = _mm256_maddubs_epi16(ax, sy);
+    // |Q8| fits in u8, and negating Q4 always fits in i8.
+    const __m256i ay = _mm256_abs_epi8(y);
+    const __m256i sx = _mm256_sign_epi8(x, y);
+    const __m256i dot = _mm256_maddubs_epi16(ay, sx);
     return _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_set1_epi16(1), dot));
 }
 

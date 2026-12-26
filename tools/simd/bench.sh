@@ -12,7 +12,7 @@ fail=0
 run() { # name, args...
   local name=$1
   shift
-  "$bin" "$model" "$prompts" --tokens "$tmp/$name" "$@" 2> "$tmp/err" | tee -a "$report"
+  "$bin" "$model" "$prompts" --tokens "$tmp/$name" "$@" | tee -a "$report"
 }
 same() { # reference, candidate
   cmp -s "$tmp/$1" "$tmp/$2" || { echo "tokens differ: $2" | tee -a "$report"; fail=1; }

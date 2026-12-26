@@ -26,27 +26,28 @@ fn f16_to_f32(bits: u16) -> f32 {
 fn q4_0_dot_baseline(frame: &[u8]) -> f32 {
     // Each 52-byte block: [d_w: f16][16B q4 nibbles = 32 weights][d_x: f16][32B q8 activations]
     let (blocks, _) = frame.as_chunks::<52>();
-    let mut total: f32 = 0.0;
+    // Every block sum is exact in f64, so the order of the terms cannot change the answer.
+    let mut total: f64 = 0.0;
     for blk in blocks {
         let d_w = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
         let d_x = f16_to_f32(u16::from_le_bytes([blk[18], blk[19]]));
         if !d_w.is_finite() || !d_x.is_finite() {
             continue;
         }
-        // Naive element-wise dequantization in FP32
+        // Naive element-wise dequantization
         for j in 0..16 {
             let byte = blk[2 + j];
             let w_lo = (i32::from(byte & 0x0F) - 8) as f32 * d_w;
             let w_hi = (i32::from(byte >> 4) - 8) as f32 * d_w;
             let x_lo = i32::from(blk[20 + j] as i8) as f32 * d_x;
             let x_hi = i32::from(blk[36 + j] as i8) as f32 * d_x;
-            total += w_lo * x_lo + w_hi * x_hi;
+            total += f64::from(w_lo) * f64::from(x_lo) + f64::from(w_hi) * f64::from(x_hi);
         }
     }
-    total
+    total as f32
 }
 
-fn main() {
+fn main() -> io::Result<()> {
     let mut reader = BufReader::with_capacity(65536, io::stdin().lock());
     let mut writer = BufWriter::with_capacity(65536, io::stdout().lock());
     let mut len_buf = [0u8; 4];
@@ -55,16 +56,14 @@ fn main() {
         match reader.read_exact(&mut len_buf) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(_) => return,
+            Err(e) => return Err(e),
         }
         let len = u32::from_le_bytes(len_buf) as usize;
         payload.resize(len, 0);
-        if reader.read_exact(&mut payload).is_err() {
-            return;
-        }
+        reader.read_exact(&mut payload)?;
         let val = q4_0_dot_baseline(&payload);
-        let _ = writer.write_all(&4u32.to_le_bytes());
-        let _ = writer.write_all(&val.to_le_bytes());
+        writer.write_all(&4u32.to_le_bytes())?;
+        writer.write_all(&val.to_le_bytes())?;
     }
-    let _ = writer.flush();
+    writer.flush()
 }
