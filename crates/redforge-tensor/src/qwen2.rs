@@ -361,7 +361,7 @@ impl Matrix {
 
 /// One slice of rows for a pool worker, for `n` inputs stored back to back.
 struct Job<'s> {
-    m: &'s Matrix,
+    m: MatRef<'s>,
     x: Arc<[f32]>,
     xq: Arc<[Q8Block]>,
     n: usize,
@@ -406,6 +406,20 @@ impl<'s> Pool<'s> {
         path: Path<'s>,
         out: &mut [f32],
     ) {
+        self.matmul_ref(MatRef::Borrowed(m), xs, xqs, n, path, out);
+    }
+
+    /// [`Self::matmul`] on a borrowed or a just-read matrix.
+    pub fn matmul_ref(
+        &self,
+        mr: MatRef<'s>,
+        xs: &[f32],
+        xqs: Option<&[Q8Block]>,
+        n: usize,
+        path: Path<'s>,
+        out: &mut [f32],
+    ) {
+        let m = mr.get();
         let owned;
         let xqs: &[Q8Block] = match xqs {
             Some(q) => q,
@@ -432,7 +446,7 @@ impl<'s> Pool<'s> {
                     break;
                 }
                 let job = Job {
-                    m,
+                    m: mr.clone(),
                     x: Arc::clone(&x),
                     xq: Arc::clone(&xq),
                     n,
@@ -487,6 +501,7 @@ pub fn with_pool<'s, R>(threads: usize, f: impl FnOnce(&Pool<'s>) -> R) -> R {
                     let mut vals = vec![0.0f32; (job.end - job.start) * job.n];
                     for (k, dst) in vals.chunks_mut(job.n).enumerate() {
                         job.m
+                            .get()
                             .row_dots(job.start + k, &job.x, &job.xq, job.n, job.path, dst);
                     }
                     if done_tx.send((job.start, vals)).is_err() {
@@ -505,19 +520,119 @@ pub fn with_pool<'s, R>(threads: usize, f: impl FnOnce(&Pool<'s>) -> R) -> R {
     })
 }
 
+/// The matrix a matmul runs on: borrowed from the model, or a copy just read from the file.
+#[derive(Clone)]
+pub enum MatRef<'s> {
+    Borrowed(&'s Matrix),
+    Shared(Arc<Matrix>),
+}
+
+impl MatRef<'_> {
+    pub fn get(&self) -> &Matrix {
+        match self {
+            Self::Borrowed(m) => m,
+            Self::Shared(m) => m,
+        }
+    }
+}
+
+/// A matrix that stays in the GGUF file and is read whole each time it is used.
+struct DiskMatrix {
+    src: Arc<Mutex<Box<dyn ReadSeek>>>,
+    /// Absolute file offset of the tensor data.
+    start: u64,
+    ty: GgmlType,
+    rows: usize,
+    cols: usize,
+    bytes: usize,
+}
+
+impl DiskMatrix {
+    fn read(&self) -> Result<Matrix, String> {
+        let mut raw = vec![0u8; self.bytes];
+        {
+            let mut f = self
+                .src
+                .lock()
+                .map_err(|_| "weight reader poisoned".to_string())?;
+            f.seek(SeekFrom::Start(self.start))
+                .map_err(|e| e.to_string())?;
+            f.read_exact(&mut raw).map_err(|e| e.to_string())?;
+        }
+        let (rows, cols) = (self.rows, self.cols);
+        Ok(match self.ty {
+            GgmlType::Q4_0 => {
+                let mut blocks = Vec::with_capacity(rows * cols / 32);
+                decode_q4_0(&raw, &mut blocks);
+                Matrix::Q4_0 { rows, cols, blocks }
+            }
+            GgmlType::Q8_0 => Matrix::Q8_0 { rows, cols, raw },
+            GgmlType::F32 => Matrix::F32 {
+                rows,
+                cols,
+                data: raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect(),
+            },
+            _ => return Err("unsupported weight type".into()),
+        })
+    }
+}
+
+/// A layer weight: in RAM, or in the file ([`Qwen2Model::stream_weights`]).
+enum Weight {
+    Resident(Matrix),
+    OnDisk(DiskMatrix),
+}
+
+impl Weight {
+    /// The matrix to run on. On disk, this reads it (one tensor, never the whole model) and the
+    /// copy is freed when the last matmul using it ends. The decode is the same code as the
+    /// loader's, so results are bit-identical.
+    fn get(&self) -> Result<MatRef<'_>, String> {
+        match self {
+            Self::Resident(m) => Ok(MatRef::Borrowed(m)),
+            Self::OnDisk(d) => Ok(MatRef::Shared(Arc::new(d.read()?))),
+        }
+    }
+
+    fn resident_bytes(&self) -> usize {
+        match self {
+            Self::Resident(m) => m.resident_bytes(),
+            Self::OnDisk(_) => 0,
+        }
+    }
+}
+
+/// Bytes of one tensor of `ty` with `rows × cols` values, for the types the runner reads.
+fn tensor_bytes(ty: GgmlType, rows: usize, cols: usize) -> Result<usize, String> {
+    let per_row = match ty {
+        GgmlType::Q4_0 => cols / 32 * Q4_0_BLOCK_BYTES as usize,
+        GgmlType::Q8_0 => cols / 32 * Q8_0_BLOCK_BYTES as usize,
+        GgmlType::F32 => cols * 4,
+        _ => return Err("unsupported weight type".into()),
+    };
+    per_row
+        .checked_mul(rows)
+        .ok_or_else(|| "tensor size overflow".into())
+}
+
 struct Layer {
     attn_norm: Vec<f32>,
-    wq: Matrix,
-    wk: Matrix,
-    wv: Matrix,
+    wq: Weight,
+    wk: Weight,
+    wv: Weight,
     bq: Vec<f32>,
     bk: Vec<f32>,
     bv: Vec<f32>,
-    wo: Matrix,
+    wo: Weight,
     ffn_norm: Vec<f32>,
-    w_gate: Matrix,
-    w_up: Matrix,
-    w_down: Matrix,
+    w_gate: Weight,
+    w_up: Weight,
+    w_down: Weight,
 }
 
 /// A seekable byte source that can move between threads (a `File`, or a `Cursor` in tests).
@@ -770,17 +885,17 @@ impl Qwen2Model {
             let p = format!("blk.{i}");
             layers.push(Layer {
                 attn_norm: Vec::new(),
-                wq: mat(&format!("{p}.attn_q.weight"), dim, dim)?,
-                wk: mat(&format!("{p}.attn_k.weight"), kv_dim, dim)?,
-                wv: mat(&format!("{p}.attn_v.weight"), kv_dim, dim)?,
+                wq: Weight::Resident(mat(&format!("{p}.attn_q.weight"), dim, dim)?),
+                wk: Weight::Resident(mat(&format!("{p}.attn_k.weight"), kv_dim, dim)?),
+                wv: Weight::Resident(mat(&format!("{p}.attn_v.weight"), kv_dim, dim)?),
                 bq: Vec::new(),
                 bk: Vec::new(),
                 bv: Vec::new(),
-                wo: mat(&format!("{p}.attn_output.weight"), dim, dim)?,
+                wo: Weight::Resident(mat(&format!("{p}.attn_output.weight"), dim, dim)?),
                 ffn_norm: Vec::new(),
-                w_gate: mat(&format!("{p}.ffn_gate.weight"), ffn_dim, dim)?,
-                w_up: mat(&format!("{p}.ffn_up.weight"), ffn_dim, dim)?,
-                w_down: mat(&format!("{p}.ffn_down.weight"), dim, ffn_dim)?,
+                w_gate: Weight::Resident(mat(&format!("{p}.ffn_gate.weight"), ffn_dim, dim)?),
+                w_up: Weight::Resident(mat(&format!("{p}.ffn_up.weight"), ffn_dim, dim)?),
+                w_down: Weight::Resident(mat(&format!("{p}.ffn_down.weight"), dim, ffn_dim)?),
             });
         }
         let output = match g.tensor("output.weight") {
@@ -933,15 +1048,15 @@ impl Qwen2Model {
         if cache.len + n > cache.max_len {
             return Err("KV cache is full".into());
         }
-        let mm = |m: &'s Matrix,
+        let mm = |m: MatRef<'s>,
                   xs: &[f32],
                   xq: Option<&[Q8Block]>,
                   rows_in: usize,
                   p: Path<'s>,
                   out: &mut [f32]| {
             match pool {
-                Some(pl) => pl.matmul(m, xs, xq, rows_in, p, out),
-                None => m.matmul(xs, xq, rows_in, p, out),
+                Some(pl) => pl.matmul_ref(m, xs, xq, rows_in, p, out),
+                None => m.get().matmul(xs, xq, rows_in, p, out),
             }
         };
         let quant = |x: &[f32]| match path {
@@ -973,9 +1088,9 @@ impl Qwen2Model {
                 );
             }
             let hq = quant(&h);
-            mm(&l.wq, &h, hq.as_deref(), n, path, &mut q);
-            mm(&l.wk, &h, hq.as_deref(), n, path, &mut k);
-            mm(&l.wv, &h, hq.as_deref(), n, path, &mut v);
+            mm(l.wq.get()?, &h, hq.as_deref(), n, path, &mut q);
+            mm(l.wk.get()?, &h, hq.as_deref(), n, path, &mut k);
+            mm(l.wv.get()?, &h, hq.as_deref(), n, path, &mut v);
             for p in 0..n {
                 self.qkv_post(
                     li,
@@ -997,8 +1112,8 @@ impl Qwen2Model {
                 );
             }
             match path {
-                Path::Mixed(_) => mm(&l.wo, &att, None, n, Path::Reference, &mut o),
-                _ => mm(&l.wo, &att, quant(&att).as_deref(), n, path, &mut o),
+                Path::Mixed(_) => mm(l.wo.get()?, &att, None, n, Path::Reference, &mut o),
+                _ => mm(l.wo.get()?, &att, quant(&att).as_deref(), n, path, &mut o),
             }
             for (a, b) in x.iter_mut().zip(&o) {
                 *a += b;
@@ -1012,12 +1127,19 @@ impl Qwen2Model {
                 );
             }
             let hq = quant(&h);
-            mm(&l.w_gate, &h, hq.as_deref(), n, path, &mut gate);
-            mm(&l.w_up, &h, hq.as_deref(), n, path, &mut up);
+            mm(l.w_gate.get()?, &h, hq.as_deref(), n, path, &mut gate);
+            mm(l.w_up.get()?, &h, hq.as_deref(), n, path, &mut up);
             for (g, u) in gate.iter_mut().zip(&up) {
                 *g = *g / (1.0 + (-*g).exp()) * u;
             }
-            mm(&l.w_down, &gate, quant(&gate).as_deref(), n, path, &mut o);
+            mm(
+                l.w_down.get()?,
+                &gate,
+                quant(&gate).as_deref(),
+                n,
+                path,
+                &mut o,
+            );
             for (a, b) in x.iter_mut().zip(&o) {
                 *a += b;
             }
@@ -1027,7 +1149,14 @@ impl Qwen2Model {
         rmsnorm(&last, &self.out_norm, c.rms_eps, &mut xl);
         let head = self.head();
         let mut logits = vec![0.0f32; c.vocab];
-        mm(head, &xl, quant(&xl).as_deref(), 1, path, &mut logits);
+        mm(
+            MatRef::Borrowed(head),
+            &xl,
+            quant(&xl).as_deref(),
+            1,
+            path,
+            &mut logits,
+        );
         cache.len += n;
         Ok(logits)
     }
@@ -1039,7 +1168,7 @@ impl Qwen2Model {
         for l in &self.layers {
             n += [&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down]
                 .iter()
-                .map(|m| m.resident_bytes())
+                .map(|w| w.resident_bytes())
                 .sum::<usize>();
             n += (l.attn_norm.len() + l.ffn_norm.len() + l.bq.len() + l.bk.len() + l.bv.len()) * 4;
         }
@@ -1082,12 +1211,10 @@ impl Qwen2Model {
             .tensor("token_embd.weight")
             .ok_or("missing tensor token_embd.weight")?;
         let (rows, cols) = (m.rows(), m.cols());
-        let row_bytes = match t.ggml_type {
-            GgmlType::Q4_0 => cols / 32 * Q4_0_BLOCK_BYTES as usize,
-            GgmlType::Q8_0 => cols / 32 * Q8_0_BLOCK_BYTES as usize,
-            GgmlType::F32 => cols * 4,
-            _ => return Err("unsupported embedding type".into()),
-        };
+        if t.dims != [cols as u64, rows as u64] {
+            return Err("token_embd.weight: the file does not match the loaded model".into());
+        }
+        let row_bytes = tensor_bytes(t.ggml_type, 1, cols)?;
         let start = g
             .data_offset
             .checked_add(t.offset)
@@ -1101,6 +1228,60 @@ impl Qwen2Model {
             cols,
             row_bytes,
         };
+        Ok(freed)
+    }
+
+    /// Moves every layer matrix (q, k, v, output, gate, up, down) out of RAM: each matmul reads
+    /// its one tensor from `src` (the same GGUF file `g` was parsed from) and frees it after.
+    /// Peak weight RAM becomes the norms, the head and the largest single matrix (with a batched
+    /// prefill, the read is shared by the whole batch). For models that don't fit in RAM; much
+    /// slower when the file isn't in the page cache. Lossless: logits are bit-identical.
+    /// Returns the bytes freed.
+    pub fn stream_weights<R: Read + Seek + Send + 'static>(
+        &mut self,
+        g: &GgufFile,
+        src: R,
+    ) -> Result<usize, String> {
+        let src: Arc<Mutex<Box<dyn ReadSeek>>> = Arc::new(Mutex::new(Box::new(src)));
+        let mut freed = 0usize;
+        for (li, l) in self.layers.iter_mut().enumerate() {
+            let slots: [(&str, &mut Weight); 7] = [
+                ("attn_q", &mut l.wq),
+                ("attn_k", &mut l.wk),
+                ("attn_v", &mut l.wv),
+                ("attn_output", &mut l.wo),
+                ("ffn_gate", &mut l.w_gate),
+                ("ffn_up", &mut l.w_up),
+                ("ffn_down", &mut l.w_down),
+            ];
+            for (site, w) in slots {
+                let Weight::Resident(m) = w else {
+                    continue;
+                };
+                let name = format!("blk.{li}.{site}.weight");
+                let t = g
+                    .tensor(&name)
+                    .ok_or_else(|| format!("missing tensor {name}"))?;
+                let (rows, cols) = (m.rows(), m.cols());
+                if t.dims != [cols as u64, rows as u64] {
+                    return Err(format!("{name}: the file does not match the loaded model"));
+                }
+                let bytes = tensor_bytes(t.ggml_type, rows, cols)?;
+                let start = g
+                    .data_offset
+                    .checked_add(t.offset)
+                    .ok_or("weight offset overflow")?;
+                freed += m.resident_bytes();
+                *w = Weight::OnDisk(DiskMatrix {
+                    src: Arc::clone(&src),
+                    start,
+                    ty: t.ggml_type,
+                    rows,
+                    cols,
+                    bytes,
+                });
+            }
+        }
         Ok(freed)
     }
 
@@ -1187,10 +1368,10 @@ impl Qwen2Model {
         pool: Option<&Pool<'s>>,
     ) -> Result<Vec<f32>, String> {
         let mv =
-            |m: &'s Matrix, x: &[f32], xq: Option<&[Q8Block]>, p: Path<'s>, out: &mut [f32]| {
+            |m: MatRef<'s>, x: &[f32], xq: Option<&[Q8Block]>, p: Path<'s>, out: &mut [f32]| {
                 match pool {
-                    Some(pl) => pl.matvec(m, x, xq, p, out),
-                    None => m.matvec(x, xq, p, out),
+                    Some(pl) => pl.matmul_ref(m, x, xq, 1, p, out),
+                    None => m.get().matvec(x, xq, p, out),
                 }
             };
         let c = &self.cfg;
@@ -1220,51 +1401,63 @@ impl Qwen2Model {
         for (li, l) in self.layers.iter().enumerate() {
             rmsnorm(&x, &l.attn_norm, c.rms_eps, &mut h);
             let hq = quant(&h);
-            mv(&l.wq, &h, hq.as_deref(), path, &mut q);
-            mv(&l.wk, &h, hq.as_deref(), path, &mut k);
-            mv(&l.wv, &h, hq.as_deref(), path, &mut v);
+            mv(l.wq.get()?, &h, hq.as_deref(), path, &mut q);
+            mv(l.wk.get()?, &h, hq.as_deref(), path, &mut k);
+            mv(l.wv.get()?, &h, hq.as_deref(), path, &mut v);
             if let Some(p) = probe.as_deref_mut() {
-                Self::probe_site(&l.wq, &h, 0, p);
-                Self::probe_site(&l.wk, &h, 1, p);
-                Self::probe_site(&l.wv, &h, 2, p);
+                Self::probe_site(l.wq.get()?.get(), &h, 0, p);
+                Self::probe_site(l.wk.get()?.get(), &h, 1, p);
+                Self::probe_site(l.wv.get()?.get(), &h, 2, p);
             }
             self.qkv_post(li, pos, &mut q, &mut k, &mut v, cache);
             self.attend(li, pos, &q, cache, &mut scores, &mut att);
             match path {
-                Path::Mixed(_) => mv(&l.wo, &att, None, Path::Reference, &mut o),
-                _ => mv(&l.wo, &att, quant(&att).as_deref(), path, &mut o),
+                Path::Mixed(_) => mv(l.wo.get()?, &att, None, Path::Reference, &mut o),
+                _ => mv(l.wo.get()?, &att, quant(&att).as_deref(), path, &mut o),
             }
             for (a, b) in x.iter_mut().zip(&o) {
                 *a += b;
             }
             if let Some(p) = probe.as_deref_mut() {
-                Self::probe_site(&l.wo, &att, 3, p);
+                Self::probe_site(l.wo.get()?.get(), &att, 3, p);
                 p.residuals.push(x.clone());
             }
             rmsnorm(&x, &l.ffn_norm, c.rms_eps, &mut h);
             let hq = quant(&h);
-            mv(&l.w_gate, &h, hq.as_deref(), path, &mut gate);
-            mv(&l.w_up, &h, hq.as_deref(), path, &mut up);
+            mv(l.w_gate.get()?, &h, hq.as_deref(), path, &mut gate);
+            mv(l.w_up.get()?, &h, hq.as_deref(), path, &mut up);
             if let Some(p) = probe.as_deref_mut() {
-                Self::probe_site(&l.w_gate, &h, 4, p);
-                Self::probe_site(&l.w_up, &h, 5, p);
+                Self::probe_site(l.w_gate.get()?.get(), &h, 4, p);
+                Self::probe_site(l.w_up.get()?.get(), &h, 5, p);
             }
             for (g, u) in gate.iter_mut().zip(&up) {
                 *g = *g / (1.0 + (-*g).exp()) * u;
             }
-            mv(&l.w_down, &gate, quant(&gate).as_deref(), path, &mut o);
+            mv(
+                l.w_down.get()?,
+                &gate,
+                quant(&gate).as_deref(),
+                path,
+                &mut o,
+            );
             for (a, b) in x.iter_mut().zip(&o) {
                 *a += b;
             }
             if let Some(p) = probe.as_deref_mut() {
-                Self::probe_site(&l.w_down, &gate, 6, p);
+                Self::probe_site(l.w_down.get()?.get(), &gate, 6, p);
                 p.residuals.push(x.clone());
             }
         }
         rmsnorm(&x.clone(), &self.out_norm, c.rms_eps, &mut x);
         let head = self.head();
         let mut logits = vec![0.0f32; c.vocab];
-        mv(head, &x, quant(&x).as_deref(), path, &mut logits);
+        mv(
+            MatRef::Borrowed(head),
+            &x,
+            quant(&x).as_deref(),
+            path,
+            &mut logits,
+        );
         if let Some(p) = probe {
             Self::probe_site(head, &x, 7, p);
         }
@@ -2006,7 +2199,8 @@ mod tests {
         let b = CpuSwarBackend;
         let mut rng = Rng(8);
         let xs: Vec<f32> = (0..3 * 64).map(|_| rng.f()).collect();
-        let w = &m.layers[0].w_gate; // 128 x 64
+        let w = m.layers[0].w_gate.get().unwrap(); // 128 x 64
+        let w = w.get();
         for path in [Path::Reference, Path::Optimized(&b)] {
             let mut batched = vec![0.0f32; 3 * 128];
             w.matmul(&xs, None, 3, path, &mut batched);
@@ -2041,6 +2235,18 @@ mod tests {
             for p in 0..3 {
                 assert_eq!(one, many[p * rows..(p + 1) * rows]);
             }
+            // The same split on a matrix owned by the call (as read from the file).
+            let shared = MatRef::Shared(Arc::new(Matrix::F32 {
+                rows,
+                cols,
+                data: match &m {
+                    Matrix::F32 { data, .. } => data.clone(),
+                    _ => unreachable!(),
+                },
+            }));
+            let mut c = vec![0.0f32; 3 * rows];
+            pool.matmul_ref(shared, &xs, None, 3, Path::Reference, &mut c);
+            assert_eq!(many, c);
         });
     }
 
@@ -2273,6 +2479,77 @@ mod tests {
         assert!(m.forward(3, &mut z, Path::Reference).is_err());
         assert!(KvCache::fork(&empty, usize::MAX).is_err());
         assert!(KvCache::fork(&empty, KvCache::MAX_POSITIONS + 1).is_err());
+    }
+
+    #[test]
+    fn weights_on_disk_are_bit_exact_and_free_their_bytes() {
+        let bytes = tiny_model();
+        let lim = GgufLimits::default();
+        let mut r = Cursor::new(bytes.clone());
+        let g = GgufFile::read_header(&mut r, &lim).unwrap();
+        let resident = Qwen2Model::load(&g, &mut r, &lim).unwrap();
+        let mut disk = Qwen2Model::load(&g, &mut Cursor::new(bytes.clone()), &lim).unwrap();
+        let before = disk.resident_bytes();
+        let freed = disk.stream_weights(&g, Cursor::new(bytes.clone())).unwrap();
+        // 2 layers of q (64x64), k and v (32x64), output (64x64), gate and up (128x64), down (64x128), Q4_0.
+        assert_eq!(
+            freed,
+            2 * (64 * 64 * 2 + 32 * 64 * 2 + 128 * 64 * 3) / 32 * 18
+        );
+        assert_eq!(disk.resident_bytes(), before - freed);
+        assert_eq!(disk.stream_weights(&g, Cursor::new(Vec::new())).unwrap(), 0);
+        disk.stream_embedding(&g, Cursor::new(bytes)).unwrap();
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let be = CpuSwarBackend;
+        for path in [Path::Reference, Path::Optimized(&be), Path::Mixed(&be)] {
+            let (mut c1, mut c2) = (resident.new_cache(9), disk.new_cache(9));
+            for t in [3usize, 95, 0] {
+                let a = resident.forward(t, &mut c1, path).unwrap();
+                let b = disk.forward(t, &mut c2, path).unwrap();
+                assert_eq!(bits(&a), bits(&b));
+            }
+            let a = resident.prefill(&[7, 8, 9], &mut c1, path, None).unwrap();
+            let b = disk.prefill(&[7, 8, 9], &mut c2, path, None).unwrap();
+            assert_eq!(bits(&a), bits(&b));
+            with_pool(3, |pool| {
+                let a = resident.forward_pooled(4, &mut c1, path, pool).unwrap();
+                let b = disk.forward_pooled(4, &mut c2, path, pool).unwrap();
+                assert_eq!(bits(&a), bits(&b));
+                let a = resident
+                    .prefill(&[1, 2], &mut c1, path, Some(pool))
+                    .unwrap();
+                let b = disk.prefill(&[1, 2], &mut c2, path, Some(pool)).unwrap();
+                assert_eq!(bits(&a), bits(&b));
+            });
+        }
+    }
+
+    #[test]
+    fn weights_on_disk_report_read_errors_and_refuse_another_file() {
+        let bytes = tiny_model();
+        let lim = GgufLimits::default();
+        let mut r = Cursor::new(bytes.clone());
+        let g = GgufFile::read_header(&mut r, &lim).unwrap();
+        let mut m = Qwen2Model::load(&g, &mut r, &lim).unwrap();
+        m.stream_weights(&g, Cursor::new(vec![0u8; 64])).unwrap();
+        let mut c = m.new_cache(2);
+        assert!(m.forward(1, &mut c, Path::Reference).is_err());
+        assert!(m.prefill(&[1], &mut c, Path::Reference, None).is_err());
+        // A header whose shapes differ from the loaded model is refused before anything moves.
+        let mut fresh = Qwen2Model::load(&g, &mut Cursor::new(bytes.clone()), &lim).unwrap();
+        if let Weight::Resident(Matrix::Q4_0 { cols, .. }) = &mut fresh.layers[0].wq {
+            *cols = 32;
+        }
+        assert!(
+            fresh
+                .stream_weights(&g, Cursor::new(bytes.clone()))
+                .is_err()
+        );
+        let mut fresh = Qwen2Model::load(&g, &mut Cursor::new(bytes.clone()), &lim).unwrap();
+        if let Embedding::Resident(Matrix::Q4_0 { rows, .. }) = &mut fresh.embd {
+            *rows = 10;
+        }
+        assert!(fresh.stream_embedding(&g, Cursor::new(bytes)).is_err());
     }
 
     /// Real model run: `models/real.gguf` (Qwen2.5-0.5B-Instruct Q4_0) in the workspace root.
@@ -2735,8 +3012,58 @@ mod tests {
             m.cfg.n_kv_head * m.cfg.head_dim,
         );
         println!("{prefix_section}");
-        let report =
-            format!("{report}{mixed}{ab}{prefill}{embd_section}{prefix_section}{diagnostics}");
+        // Layer matrices read from the file per matmul, same run (the embedding is already in the
+        // file). Lossless: the decode logits must equal the all-in-RAM run bit for bit. The file
+        // is in the page cache here, so this measures the read and decode, not a disk.
+        let largest = m
+            .layers
+            .iter()
+            .flat_map(|l| [&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down])
+            .map(Weight::resident_bytes)
+            .max()
+            .unwrap_or(0);
+        let freed_w = m
+            .stream_weights(
+                &g,
+                std::fs::File::open(root.join("models/real.gguf")).unwrap(),
+            )
+            .unwrap();
+        let rss_w = vm_rss_kib();
+        let (hash_w, tps_w) = run_ab(&m);
+        assert_eq!(
+            hash_res, hash_w,
+            "weights on disk must give bit-identical logits"
+        );
+        let batch_w_tps = with_pool(0, |pool| {
+            let mut c = m.new_cache(long_ids.len());
+            let t0 = std::time::Instant::now();
+            for chunk in long_ids.chunks(64) {
+                m.prefill(chunk, &mut c, Path::Optimized(&backend), Some(pool))
+                    .unwrap();
+            }
+            long_ids.len() as f64 / t0.elapsed().as_secs_f64()
+        });
+        let weights_section = format!(
+            "\n## Layer matrices read from the file per matmul (same run, page cache warm)\n\n\
+             | Metric | All in RAM | Embedding and layer matrices in the file |\n|---|---|---|\n\
+             | Weights resident | {:.1} MiB | {:.1} MiB (layer matrices −{:.1} MiB; the largest one held during its matmul: {:.2} MiB) |\n\
+             | VmRSS of the test process | {} MiB | {} MiB |\n\
+             | Decode tok/s ({ab_tokens} tokens) | {tps_res:.2} | {tps_w:.2} |\n\
+             | Prefill tok/s, batches of 64 ({} tokens) | {batch_tps:.2} | {batch_w_tps:.2} |\n\
+             | Logits bit-identical | | {} |\n",
+            mib(w_before),
+            mib(m.resident_bytes()),
+            mib(freed_w),
+            mib(largest),
+            kmib(rss_before),
+            kmib(rss_w),
+            long_ids.len(),
+            hash_res == hash_w,
+        );
+        println!("{weights_section}");
+        let report = format!(
+            "{report}{mixed}{ab}{prefill}{embd_section}{prefix_section}{weights_section}{diagnostics}"
+        );
         std::fs::write(root.join("tensor_benchmark_report.md"), &report).unwrap();
         println!("{report}");
         assert!(
