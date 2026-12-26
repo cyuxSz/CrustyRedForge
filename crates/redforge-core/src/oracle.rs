@@ -407,6 +407,40 @@ impl BaselineOracle {
         })
     }
 
+    /// One run on the exact corpus or on the scaled one: the original without `language`, else a
+    /// candidate under the policy of its language.
+    pub(crate) fn run_paired(
+        &self,
+        binary: &Path,
+        language: Option<Language>,
+        scaled: bool,
+    ) -> Result<RunCapture, String> {
+        let (wire, file, expected_len) = if scaled && self.bench_scale > 1 {
+            (
+                &self.bench_wire,
+                self.shared_bench_in.as_ref(),
+                self.expected_bench_len,
+            )
+        } else {
+            (
+                &self.gate1_wire,
+                self.shared_gate1_in.as_ref(),
+                self.expected_raw.len(),
+            )
+        };
+        let policy = language
+            .map_or(self.baseline_policy, RunPolicy::for_gate2)
+            .expecting_stdout(expected_len);
+        match file {
+            Some(tf) => run_binary_once_from_file_with_policy(binary, tf, self.timeout_ms, policy),
+            None => run_binary_once_with_policy(binary, wire, self.timeout_ms, policy),
+        }
+    }
+
+    pub(crate) fn expected_bench_digest(&self) -> &str {
+        &self.expected_bench_sha256
+    }
+
     /// Gate 1 only (can run concurrently across candidates, reusing cached wire & temp file).
     pub fn verify_gate1(&self, candidate_bin: &Path, corpus: &Corpus) -> Gate1Result {
         self.verify_gate1_with_policy(candidate_bin, corpus, Language::Rust, true)

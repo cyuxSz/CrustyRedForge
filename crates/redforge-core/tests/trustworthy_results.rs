@@ -3,7 +3,7 @@
 //! Checks that a result can be believed: every installed language really competes, and a
 //! candidate cannot flood, exhaust or touch the host in any of the ways it gets executed.
 
-use redforge_core::arena::{ArenaConfig, run_arena};
+use redforge_core::arena::{ArenaConfig, ArenaReport, run_arena};
 use redforge_core::compiler::{CompileArtifact, ToolchainStatus, compile_candidate_with_toolchain};
 use redforge_core::contract::{Backend, Language, SecurityProfile};
 use redforge_core::corpus::{Corpus, CorpusConfig, encode_frames};
@@ -244,6 +244,81 @@ fn arena_report_says_why_an_entry_was_not_verified() {
     let md = report.to_markdown();
     assert!(md.contains("Not verified:"), "{md}");
     assert!(md.contains("this_does_not_exist_anywhere"), "{md}");
+}
+
+/// Copies its input to its output. `extra` runs in between and can touch `data`.
+fn echo_program(extra: &str) -> String {
+    format!(
+        "use std::io::{{Read, Write}};\nfn main() {{\n    let mut data = Vec::new();\n    \
+         std::io::stdin().lock().read_to_end(&mut data).unwrap();\n    {extra}\n    \
+         std::io::stdout().lock().write_all(&data).unwrap();\n}}\n"
+    )
+}
+
+fn arena_between(dir: &TempDir, baseline: &str, candidate: &str) -> ArenaReport {
+    let (base, cand) = (dir.0.join("base.rs"), dir.0.join("cand.rs"));
+    std::fs::write(&base, baseline).expect("write baseline");
+    std::fs::write(&cand, candidate).expect("write candidate");
+    run_arena(
+        &ArenaConfig {
+            target_name: "duel".into(),
+            baseline_source: base,
+            baseline_language: Language::Rust,
+            languages: Vec::new(),
+            workspace_dir: dir.0.join("ws"),
+            security_profile: SecurityProfile::Strict,
+            max_repair_attempts: 0,
+            warmup_runs: 1,
+            bench_runs: 15,
+            bench_scale: 1,
+            timeout_ms: 60_000,
+            corpus: CorpusConfig::default(),
+            weights: ScoreWeights::default(),
+        },
+        &[(Language::Rust, Some(Backend::Llvm), cand)],
+        None,
+        None,
+    )
+    .expect("arena")
+}
+
+#[test]
+fn a_program_does_not_win_against_itself() {
+    let dir = TempDir::new("duel_self");
+    let source = echo_program("");
+    let report = arena_between(&dir, &source, &source);
+    assert_eq!(report.failures(), Vec::<String>::new());
+    assert_eq!(report.winner_id, None, "{}", report.to_markdown());
+    assert!(report.best_by_goal.time.is_none());
+}
+
+#[test]
+fn a_steady_gain_wins_and_says_by_how_much() {
+    let dir = TempDir::new("duel_gain");
+    let slow = echo_program(
+        "for _ in 0..40 { for b in data.iter_mut() { *b = std::hint::black_box(*b).reverse_bits(); } }",
+    );
+    let report = arena_between(&dir, &slow, &echo_program(""));
+    let duel = report.entries[0].duel.as_ref().expect("the entry duelled");
+    assert!(duel.speedup.low > 1.5, "{duel:?}");
+    assert_eq!(report.winner_id.as_deref(), Some("P1"));
+    assert_eq!(report.best_by_goal.time.as_deref(), Some("P1"));
+}
+
+#[test]
+fn a_candidate_that_only_knows_the_search_inputs_is_caught() {
+    let dir = TempDir::new("duel_memorized");
+    let seen = Corpus::generate(&CorpusConfig::default())
+        .encode_wire()
+        .len();
+    let cheat = echo_program(&format!(
+        "if data.len() != {seen} {{ let last = data.len() - 1; data[last] ^= 1; }}"
+    ));
+    let report = arena_between(&dir, &echo_program(""), &cheat);
+    let failures = report.failures();
+    assert_eq!(failures.len(), 1, "{}", report.to_markdown());
+    assert!(failures[0].contains("had not seen"), "{failures:?}");
+    assert_eq!(report.winner_id, None);
 }
 
 #[test]
