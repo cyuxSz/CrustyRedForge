@@ -83,6 +83,9 @@ struct Cand {
     layers: Vec<Vec<Data>>,
     embd: Data,
     head: Option<Data>,
+    /// Norms, biases and final norm when they are not the original model's (the official file was
+    /// rescaled before quantizing).
+    vecs: Option<(Vec<LayerVecs>, Vec<f32>)>,
 }
 
 impl Cand {
@@ -906,6 +909,7 @@ impl Ctx {
                 layers,
                 embd,
                 head: Some(head.clone()),
+                vecs: None,
             })
             .collect())
     }
@@ -915,12 +919,16 @@ impl Ctx {
         &self,
         seqs: &[Vec<usize>],
         embd: &[f32],
+        vecs: Option<&(Vec<LayerVecs>, Vec<f32>)>,
         pick: impl Fn(usize, usize) -> Option<&'a Data>,
     ) -> Res<Vec<f32>> {
         let c = self.orig.cfg;
         let mut x = embed(embd, c.dim, seqs);
         for l in 0..c.n_layer {
-            let lv = self.orig.vecs(l)?;
+            let lv = match vecs {
+                Some(v) => v.0[l].clone(),
+                None => self.orig.vecs(l)?,
+            };
             let w: Vec<Weight> = (0..7)
                 .map(|s| {
                     Ok(match pick(l, s) {
@@ -933,7 +941,11 @@ impl Ctx {
             let seq = seqs[0].len();
             run_layer(&c, &lv, &w, &mut x, seq, (2048 / seq).max(1) * seq);
         }
-        Ok(rmsnorm_rows(&x, &self.orig.out_norm()?, c.rms_eps))
+        let norm = match vecs {
+            Some(v) => v.1.clone(),
+            None => self.orig.out_norm()?,
+        };
+        Ok(rmsnorm_rows(&x, &norm, c.rms_eps))
     }
 
     /// Scores positions `spans[i]` of every sequence: position `p` predicts token `p + 1`.
@@ -989,7 +1001,7 @@ impl Ctx {
             s.resize(max, 0);
         }
         for step in 0..n_new {
-            let h = self.hidden(&seqs, table, |_, _| None)?;
+            let h = self.hidden(&seqs, table, None, |_, _| None)?;
             for (i, s) in seqs.iter_mut().enumerate() {
                 let p = lens[i] + step;
                 let mut l = vec![0.0f32; c.vocab];
@@ -1165,7 +1177,7 @@ fn check_kernels(ctx: &Ctx, cand: &Cand, path: &str, ids: &[usize]) -> Res<Strin
     let m = Qwen2Model::load(&g, &mut r, &lim)?;
     let c = ctx.orig.cfg;
     let e = cand.embd.dense();
-    let h = ctx.hidden(&[ids.to_vec()], &e, |l, s| Some(&cand.layers[l][s]))?;
+    let h = ctx.hidden(&[ids.to_vec()], &e, None, |l, s| Some(&cand.layers[l][s]))?;
     let head = ctx.head_weight(&cand.head.as_ref().map_or(e, Data::dense), true);
     let l = apply(&head, &h, &fake_q8(&h, c.dim));
     let mut cache = m.new_cache(ids.len());
@@ -1199,19 +1211,49 @@ fn official(g: &GgufFile, r: &mut BufReader<File>, cfg: &Qwen2Config) -> Res<Can
             _ => return Err(format!("{name}: unexpected type")),
         })
     };
-    Ok(Cand {
-        embd: load("token_embd.weight", cfg.vocab, cfg.dim)?,
-        head: Some(load("output.weight", cfg.vocab, cfg.dim)?),
-        layers: (0..cfg.n_layer)
-            .map(|l| {
-                (0..7)
-                    .map(|s| {
-                        let (rows, cols) = site_shape(cfg, s);
-                        load(&format!("blk.{l}.{}.weight", SITES[s]), rows, cols)
-                    })
-                    .collect()
+    let layers = (0..cfg.n_layer)
+        .map(|l| {
+            (0..7)
+                .map(|s| {
+                    let (rows, cols) = site_shape(cfg, s);
+                    load(&format!("blk.{l}.{}.weight", SITES[s]), rows, cols)
+                })
+                .collect()
+        })
+        .collect::<Res<_>>()?;
+    let (embd, head) = (
+        load("token_embd.weight", cfg.vocab, cfg.dim)?,
+        load("output.weight", cfg.vocab, cfg.dim)?,
+    );
+    let mut vec = |name: &str, len: usize| -> Res<Vec<f32>> {
+        let t = g.tensor(name).ok_or_else(|| format!("missing {name}"))?;
+        let v = g.read_f32(r, t, &lim).map_err(|e| e.to_string())?;
+        if v.len() == len {
+            Ok(v)
+        } else {
+            Err(format!("{name}: unexpected length"))
+        }
+    };
+    let kv = cfg.n_kv_head * cfg.head_dim;
+    let vecs = (0..cfg.n_layer)
+        .map(|l| {
+            Ok(LayerVecs {
+                attn_norm: vec(&format!("blk.{l}.attn_norm.weight"), cfg.dim)?,
+                ffn_norm: vec(&format!("blk.{l}.ffn_norm.weight"), cfg.dim)?,
+                bias: [
+                    vec(&format!("blk.{l}.attn_q.bias"), cfg.dim)?,
+                    vec(&format!("blk.{l}.attn_k.bias"), kv)?,
+                    vec(&format!("blk.{l}.attn_v.bias"), kv)?,
+                ],
             })
-            .collect::<Res<_>>()?,
+        })
+        .collect::<Res<Vec<_>>>()?;
+    let out_norm = vec("output_norm.weight", cfg.dim)?;
+    Ok(Cand {
+        embd,
+        head: Some(head),
+        layers,
+        vecs: Some((vecs, out_norm)),
     })
 }
 
@@ -1311,16 +1353,45 @@ fn reproduction(off: &Cand, ours: &Cand, orig: &Orig) -> Res<String> {
     if let (Some(a), Some(b)) = (&off.head, &ours.head) {
         go("output (Q8_0)", &table, a, b);
     }
+    // Column scales the official file moved from the weights into its norms.
+    let scales = |ours: &[f32], theirs: &[f32]| -> Vec<f32> {
+        ours.iter().zip(theirs).map(|(a, b)| a / b).collect()
+    };
+    let identity: Vec<usize> = (0..orig.cfg.dim).collect();
+    let (mut spread, mut n) = ([f32::INFINITY, 0.0], 0.0);
+    let mut moved = 0.0;
     for l in 0..orig.cfg.n_layer {
+        let lv = orig.vecs(l)?;
+        let theirs = off.vecs.as_ref().map_or(&lv, |v| &v.0[l]);
+        let att = scales(&lv.attn_norm, &theirs.attn_norm);
+        let ffn = scales(&lv.ffn_norm, &theirs.ffn_norm);
+        for k in att.iter().chain(&ffn) {
+            spread = [spread[0].min(*k), spread[1].max(*k)];
+            moved += f32::from(u8::from((k - 1.0).abs() > 1e-3));
+            n += 1.0;
+        }
         for (i, name) in SITES.iter().enumerate() {
-            go(
-                name,
-                &orig.site(l, i)?,
-                &off.layers[l][i],
-                &ours.layers[l][i],
-            );
+            let w = orig.site(l, i)?;
+            let cols = site_shape(&orig.cfg, i).1;
+            let k = match i {
+                0..=2 => &att,
+                4 | 5 => &ffn,
+                _ => {
+                    go(name, &w, &off.layers[l][i], &ours.layers[l][i]);
+                    continue;
+                }
+            };
+            let w = remap(&w, cols, None, None, Some((&identity, k)));
+            go(name, &w, &off.layers[l][i], &q4_plain(&w, cols));
         }
     }
+    let _ = writeln!(
+        s,
+        "| (official norms / original norms) | {:.1}% of the channels were rescaled, by {:.3} to {:.3} | | | | |",
+        100.0 * moved / n,
+        spread[0],
+        spread[1]
+    );
     for (k, g) in groups {
         let _ = writeln!(
             s,
@@ -1488,7 +1559,7 @@ fn main() -> Res<()> {
             let s = sample(&tok, &text(path)?, n_eval, ctx.seq)?;
             (s, ctx.second_half(n_eval))
         };
-        let reference = ctx.hidden(&seqs, &table, |_, _| None)?;
+        let reference = ctx.hidden(&seqs, &table, None, |_, _| None)?;
         let mut sec = format!(
             "### `{name}`: {} positions in {} sequences\n\n{TABLE_HEAD}",
             spans.iter().map(|s| s.1 - s.0).sum::<usize>(),
@@ -1517,12 +1588,14 @@ fn main() -> Res<()> {
             let c = &cands[first.min(cands.len() - 1)].1;
             let id = ctx.head_weight(&table, false);
             for (s, site) in SITES.iter().enumerate() {
-                let h = ctx.hidden(&seqs, &table, |l, k| (k == s).then(|| &c.layers[l][k]))?;
+                let h = ctx.hidden(&seqs, &table, None, |l, k| {
+                    (k == s).then(|| &c.layers[l][k])
+                })?;
                 let r = ctx.compare(&seqs, &reference, &ptable, &h, &id, &spans);
                 let b = c.layers.iter().map(|l| l[s].bytes()).sum();
                 done(&format!("only {site}"), b, &r, &mut sec);
             }
-            let h = ctx.hidden(&seqs, &c.embd.dense(), |_, _| None)?;
+            let h = ctx.hidden(&seqs, &c.embd.dense(), None, |_, _| None)?;
             let r = ctx.compare(&seqs, &reference, &ptable, &h, &id, &spans);
             done("only token_embd", c.embd.bytes(), &r, &mut sec);
             if let Some(hd) = &c.head {
@@ -1533,7 +1606,7 @@ fn main() -> Res<()> {
         }
         for (label, c) in &cands {
             let e = c.embd.dense();
-            let h = ctx.hidden(&seqs, &e, |l, s| Some(&c.layers[l][s]))?;
+            let h = ctx.hidden(&seqs, &e, c.vecs.as_ref(), |l, s| Some(&c.layers[l][s]))?;
             let head = Weight {
                 w: Packed::new(&c.head.as_ref().map_or(e, Data::dense), cfg.vocab, cfg.dim),
                 q8: true,
