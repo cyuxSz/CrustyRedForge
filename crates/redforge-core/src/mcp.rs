@@ -373,6 +373,7 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
             {
                 "security" => CorpusProfile::Security,
                 "stress" => CorpusProfile::Stress,
+                "tensor" => CorpusProfile::Tensor,
                 _ => CorpusProfile::Standard,
             };
 
@@ -475,6 +476,7 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
             {
                 "security" => CorpusProfile::Security,
                 "stress" => CorpusProfile::Stress,
+                "tensor" => CorpusProfile::Tensor,
                 _ => CorpusProfile::Standard,
             };
             let bench_runs = args
@@ -514,6 +516,25 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                     ..Default::default()
                 },
                 weights: ScoreWeights::default(),
+                oracle_mode: match args
+                    .get("oracle_mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("bit-exact")
+                {
+                    "float-tol" | "bounded_float_tolerance" => {
+                        crate::oracle::OracleMode::BoundedFloatTolerance {
+                            max_rel_err: args
+                                .get("max_rel_err")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(1e-4) as f32,
+                            max_abs_err: args
+                                .get("max_abs_err")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(1e-5) as f32,
+                        }
+                    }
+                    _ => crate::oracle::OracleMode::BitExactSha256,
+                },
             };
             let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
             match run_arena(&arena_cfg, &ai_cfg, &[]) {

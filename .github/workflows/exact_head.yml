@@ -1,0 +1,90 @@
+name: Exact head cascade (real model, CPU)
+
+on:
+  push:
+    branches: ["claude/exact-head-cascade", "claude/head-kernel", "claude/forge-join", "claude/pool-wakeups", "claude/forge-ahead"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo clippy -p redforge-tensor --all-targets -- -D warnings
+      - run: cargo test -p redforge-tensor --release
+
+  study:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[study]')
+    # Cheap measurements of every idea, before and besides the kernels.
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [real_exact_study, real_exact_extras]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Qwen2.5-0.5B-Instruct Q4_0 GGUF
+        uses: actions/cache@v4
+        with:
+          path: models/real.gguf
+          key: gguf-qwen2.5-0.5b-instruct-q4_0-v1
+      - name: Download the model on a cache miss
+        run: |
+          mkdir -p models
+          if [ ! -s models/real.gguf ]; then
+            curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o models/real.gguf \
+              https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf
+          fi
+          echo "7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed  models/real.gguf" | sha256sum -c -
+      - name: Measure
+        run: |
+          grep -m1 "model name" /proc/cpuinfo
+          cargo test -p redforge-tensor --release -- --ignored ${{ matrix.test }} --nocapture
+          cat exact_study.md exact_extras.md 2>/dev/null >> "$GITHUB_STEP_SUMMARY" || true
+
+  bench:
+    # Same tokens, before and after, on one runner; one process per configuration.
+    # Several copies, because each runner can be a different CPU and kernels rank differently.
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3, 4]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Qwen2.5-0.5B-Instruct Q4_0 GGUF
+        uses: actions/cache@v4
+        with:
+          path: models/real.gguf
+          key: gguf-qwen2.5-0.5b-instruct-q4_0-v1
+      - name: Download the model on a cache miss
+        run: |
+          mkdir -p models
+          if [ ! -s models/real.gguf ]; then
+            curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o models/real.gguf \
+              https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf
+          fi
+          echo "7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed  models/real.gguf" | sha256sum -c -
+      - name: Build
+        run: |
+          cargo build -p redforge-tensor --release --example lean_head
+          RUSTFLAGS="-C target-cpu=native" cargo build -p redforge-tensor --release --example lean_head --target-dir target/native
+      - name: Before and after (interleaved rounds)
+        env:
+          LEAN_HEAD_CEILING: ${{ matrix.copy == 1 && 1 || 0 }}
+          LEAN_HEAD_QUICK: ${{ matrix.copy == 1 && '0' || '1' }}
+        run: bash tools/lean_head/bench.sh models/real.gguf
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: lean-head-report-${{ matrix.copy }}
+          path: lean_head_report.md

@@ -1,0 +1,70 @@
+#![forbid(unsafe_code)]
+
+use std::io::{self, BufReader, BufWriter, Read, Write};
+
+#[inline(always)]
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = (u32::from(bits >> 15)) << 31;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let mant = u32::from(bits & 0x3FF);
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        // Subnormal f16
+        let val = (mant as f32) * f32::from_bits(0x3380_0000); // 2^-24
+        return if sign != 0 { -val } else { val };
+    }
+    if exp == 31 {
+        // Map Inf/NaN block scales cleanly to IEEE f32 Inf/NaN
+        return f32::from_bits(sign | 0x7F80_0000 | (mant << 13));
+    }
+    let f_exp = (exp + 112) << 23;
+    f32::from_bits(sign | f_exp | (mant << 13))
+}
+
+fn q4_0_dot_baseline(frame: &[u8]) -> f32 {
+    // Each 52-byte block: [d_w: f16][16B q4 nibbles = 32 weights][d_x: f16][32B q8 activations]
+    let (blocks, _) = frame.as_chunks::<52>();
+    let mut total: f32 = 0.0;
+    for blk in blocks {
+        let d_w = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let d_x = f16_to_f32(u16::from_le_bytes([blk[18], blk[19]]));
+        if !d_w.is_finite() || !d_x.is_finite() {
+            continue;
+        }
+        // Naive element-wise dequantization in FP32
+        for j in 0..16 {
+            let byte = blk[2 + j];
+            let w_lo = (i32::from(byte & 0x0F) - 8) as f32 * d_w;
+            let w_hi = (i32::from(byte >> 4) - 8) as f32 * d_w;
+            let x_lo = i32::from(blk[20 + j] as i8) as f32 * d_x;
+            let x_hi = i32::from(blk[36 + j] as i8) as f32 * d_x;
+            total += w_lo * x_lo + w_hi * x_hi;
+        }
+    }
+    total
+}
+
+fn main() {
+    let mut reader = BufReader::with_capacity(65536, io::stdin().lock());
+    let mut writer = BufWriter::with_capacity(65536, io::stdout().lock());
+    let mut len_buf = [0u8; 4];
+    let mut payload = Vec::new();
+    loop {
+        match reader.read_exact(&mut len_buf) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(_) => return,
+        }
+        let len = u32::from_le_bytes(len_buf) as usize;
+        payload.resize(len, 0);
+        if reader.read_exact(&mut payload).is_err() {
+            return;
+        }
+        let val = q4_0_dot_baseline(&payload);
+        let _ = writer.write_all(&4u32.to_le_bytes());
+        let _ = writer.write_all(&val.to_le_bytes());
+    }
+    let _ = writer.flush();
+}

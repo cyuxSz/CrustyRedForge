@@ -17,7 +17,7 @@ use crate::contract::{
 };
 use crate::corpus::{Corpus, CorpusConfig};
 use crate::loop_engine::{SecurityProfile, validate_repair_identity};
-use crate::oracle::{BaselineOracle, ScoreWeights};
+use crate::oracle::{BaselineOracle, FloatToleranceTelemetry, OracleMode, ScoreWeights};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -37,6 +37,8 @@ pub struct ArenaConfig {
     pub timeout_ms: u64,
     pub corpus: CorpusConfig,
     pub weights: ScoreWeights,
+    #[serde(default)]
+    pub oracle_mode: OracleMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +66,8 @@ pub struct ArenaEntry {
     pub speedup_per_1k_tokens: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blood_profile_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub float_telemetry: Option<FloatToleranceTelemetry>,
     pub error: Option<String>,
 }
 
@@ -111,9 +115,13 @@ impl ArenaReport {
         md.push_str("| :---: | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n");
         for e in &self.entries {
             let gate = if e.gate1_passed {
-                "BIT-EXACT ✓"
+                if let Some(ft) = e.float_telemetry {
+                    format!("FLOAT-TOL ✓ ({} ULP)", ft.max_ulp_diff)
+                } else {
+                    "BIT-EXACT ✓".to_string()
+                }
             } else {
-                "FAIL ✗"
+                "FAIL ✗".to_string()
             };
             let med = e
                 .median_ms
@@ -356,6 +364,7 @@ pub fn run_arena(
                 repair_tokens: 0,
                 speedup_per_1k_tokens: None,
                 blood_profile_summary: None,
+                float_telemetry: None,
                 error: Some(format!(
                     "{} compiler not installed on host",
                     proposal.language.as_str()
@@ -388,6 +397,7 @@ pub fn run_arena(
                 repair_tokens: 0,
                 speedup_per_1k_tokens: None,
                 blood_profile_summary: None,
+                float_telemetry: None,
                 error: Some(v_err.to_string()),
             });
             continue;
@@ -415,11 +425,12 @@ pub fn run_arena(
                 allow_unsafe,
             ) {
                 Ok(art) => {
-                    let gate1 = oracle.verify_gate1_with_policy(
+                    let gate1 = oracle.verify_gate1_with_mode(
                         art.gate1_binary(),
                         &corpus,
                         proposal.language,
                         !allow_unsafe,
+                        cfg.oracle_mode,
                     );
                     if gate1.passed || attempt >= cfg.max_repair_attempts || !ai_cfg.has_live_llm()
                     {
@@ -496,7 +507,7 @@ pub fn run_arena(
 
         match eval_res {
             Ok((art, gate1, repairs)) => {
-                let report = oracle.benchmark_gate2_with_quality(
+                let report = oracle.benchmark_gate2_with_mode(
                     &art.binary_path,
                     Some(&art.work_dir),
                     proposal.language,
@@ -508,6 +519,7 @@ pub fn run_arena(
                     gate1,
                     art.budget_warnings,
                     art.warning_count,
+                    cfg.oracle_mode,
                 );
                 let speedup = report.telemetry.as_ref().and_then(|t| {
                     if t.median_ms > 0.0 {
@@ -549,6 +561,7 @@ pub fn run_arena(
                         .telemetry
                         .as_ref()
                         .and_then(|t| t.hw.blood_profile_summary.clone()),
+                    float_telemetry: report.gate1.float_telemetry,
                     error: report.gate1.failure_reason,
                 });
             }
@@ -576,6 +589,7 @@ pub fn run_arena(
                     repair_tokens: d_rep,
                     speedup_per_1k_tokens: None,
                     blood_profile_summary: None,
+                    float_telemetry: None,
                     error: Some(err_str),
                 });
             }

@@ -1,0 +1,16 @@
+[package]
+name = "redforge-tensor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Hardware-agnostic ComputeBackend (CpuSwarBackend + GpuKernelBackend bridge) and verified low-RAM quantized/ternary/MoE inference kernels for CrustyRedForge"
+
+[features]
+default = []
+# Feature gate reserved for local workstation GPU runtimes (CUDA / WGPU / Vulkan)
+gpu-stub = []
+
+[dependencies]
+serde.workspace = true
