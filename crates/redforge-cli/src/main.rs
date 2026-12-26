@@ -2,27 +2,35 @@
 
 use clap::{Parser, Subcommand};
 use redforge_core::adapters::adapter_for;
-use redforge_core::ai_client::AiConfig;
-use redforge_core::arena::{ArenaConfig, run_arena, save_arena_json, save_arena_markdown};
+use redforge_core::arena::{ArenaConfig, ArenaReport, save_arena_json, save_arena_markdown};
 use redforge_core::compiler::{ToolchainStatus, clean_workspace, compile_candidate_with_toolchain};
-use redforge_core::contract::{Backend, Language};
+use redforge_core::contract::{Backend, Language, SecurityProfile, validate_source};
 use redforge_core::corpus::{Corpus, CorpusConfig, CorpusProfile};
-use redforge_core::loop_engine::{
-    LoopConfig, OutputLanguage, ProgressEvent, SecurityProfile, run_evolution_loop_cancellable,
-    save_outcome_json,
-};
-use redforge_core::mcp::run_mcp_stdio_server;
-use redforge_core::memory::EvolutionaryMemory;
+use redforge_core::installer;
 use redforge_core::oracle::{BaselineOracle, ScoreWeights};
+use redforge_core::sandbox::sandbox_status;
+#[cfg(feature = "ai")]
+use redforge_evolve::ai_client::AiConfig;
+#[cfg(feature = "ai")]
+use redforge_evolve::loop_engine::{
+    LoopConfig, OutputLanguage, ProgressEvent, run_evolution_loop_cancellable, save_outcome_json,
+};
+#[cfg(feature = "ai")]
+use redforge_evolve::mcp::run_mcp_stdio_server;
+#[cfg(feature = "ai")]
+use redforge_evolve::memory::EvolutionaryMemory;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "ai")]
 use std::sync::Arc;
+#[cfg(feature = "ai")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Parser)]
 #[command(
     name = "redforge",
     version = env!("CARGO_PKG_VERSION"),
-    about = "Evolutionary multi-language (Rust/Blood/Zig/C/C++/Rattle) superoptimization harness with bit-exact verification"
+    about = "Evolutionary multi-language (Rust/Blood/Zig/C/C++/Rattle/Go) superoptimization harness with bit-exact verification"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -34,7 +42,19 @@ struct Cli {
 enum Commands {
     /// Detect Rust, Forge, Blood, Zig, Clang/GCC, Rattle, perf, GNU time, and Windows RSS support
     Doctor,
+    /// List the languages the forge can use, which compilers are installed and how to get the rest
+    Modules,
+    /// Install the compilers of the languages you choose, from their official source and after asking
+    Setup {
+        /// Languages or toolchains, for example `zig blood`
+        #[arg(required = true)]
+        names: Vec<String>,
+        /// Install without asking (required when nobody can answer, for example in CI)
+        #[arg(long)]
+        yes: bool,
+    },
     /// Run the evolutionary cross-language verification and optimization loop
+    #[cfg(feature = "ai")]
     Evolve {
         #[arg(long)]
         target: PathBuf,
@@ -65,7 +85,7 @@ enum Commands {
         /// Security profile: `strict` (default, #![forbid(unsafe_code)] + ASan/UBSan/ReleaseSafe Gate 1) or `relaxed` (permits unsafe/SIMD max-perf while keeping Gate 1 bit-exact SHA-256)
         #[arg(long, default_value = "strict")]
         security_profile: String,
-        /// Target final output language after intermediate exploration: `auto` (default), `rust`, `blood`, `zig`, `c`, `cpp`, or `rattle`
+        /// Target final output language after intermediate exploration: `auto` (default), `rust`, `blood`, `zig`, `c`, `cpp`, `rattle`, or `go`
         #[arg(long, default_value = "auto")]
         output_lang: String,
         /// Adversarial corpus profile: `standard` (default), `security` (Unicode/bidi/ANSI/paths/sparse-ID), or `stress` (adds 32 KiB streaming probe)
@@ -117,6 +137,9 @@ enum Commands {
         candidates_file: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
+        /// Exit with an error unless every entry compiles, runs and matches the oracle (for CI)
+        #[arg(long)]
+        require_all: bool,
         #[arg(long, alias = "workspace", default_value = ".redforge_arena_tmp")]
         workdir: PathBuf,
         #[arg(long)]
@@ -164,12 +187,40 @@ enum Commands {
         /// Skip 2-stage Profile-Guided Optimization even if `llvm-profdata` is installed
         #[arg(long)]
         no_pgo: bool,
+        /// Exit with an error if any permutation fails or is skipped (for CI)
+        #[arg(long)]
+        require_all: bool,
         #[arg(long, alias = "workspace", default_value = ".redforge_sweep_tmp")]
         workdir: PathBuf,
         #[arg(long)]
         report_json: Option<PathBuf>,
         #[arg(long)]
         report_md: Option<PathBuf>,
+    },
+    /// Experimental: verify and time faster versions of a web function that stay readable JavaScript
+    #[cfg(feature = "js")]
+    Js {
+        /// File whose default export is the function as it is today
+        #[arg(long)]
+        original: PathBuf,
+        /// Faster version of the same function (repeatable)
+        #[arg(long = "candidate", required = true)]
+        candidates: Vec<PathBuf>,
+        /// JSON file with the arguments of each call
+        #[arg(long)]
+        cases: PathBuf,
+        /// Pairs of processes to time
+        #[arg(long, default_value_t = 11)]
+        rounds: usize,
+        #[arg(long, default_value_t = 60000)]
+        timeout_ms: u64,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long)]
+        report_json: Option<PathBuf>,
+        /// Exit with an error unless every candidate is verified (for CI)
+        #[arg(long)]
+        require_all: bool,
     },
     /// Safely clean temporary build directories & stale .shared_target artifacts without touching user source files or SQLite memory
     Clean {
@@ -180,6 +231,7 @@ enum Commands {
         keep_shared_cache: bool,
     },
     /// Ingest PR / CodeRabbit review comments (JSON file or GitHub PR via `gh`) into SQLite memory across 12 security/systems categories
+    #[cfg(feature = "ai")]
     IngestReviews {
         /// Local JSON file containing PR / CodeRabbit review comments
         #[arg(long)]
@@ -199,6 +251,7 @@ enum Commands {
         no_anonymize: bool,
     },
     /// Inspect verified optimization rules and dead ends stored in SQLite memory
+    #[cfg(feature = "ai")]
     Memory {
         #[arg(long, default_value = "redforge_memory.db")]
         db: PathBuf,
@@ -206,6 +259,7 @@ enum Commands {
         limit: usize,
     },
     /// Start MCP (Model Context Protocol) JSON-RPC stdio server for Antigravity / IDE agents
+    #[cfg(feature = "ai")]
     Mcp {
         #[arg(long, default_value = "redforge_memory.db")]
         db: PathBuf,
@@ -266,12 +320,234 @@ fn parse_arena_entry(spec: &str) -> Result<(Language, Option<Backend>, PathBuf),
     Ok((lang, None, path))
 }
 
+#[cfg(feature = "ai")]
+fn run_arena(
+    cfg: &ArenaConfig,
+    entries: &[(Language, Option<Backend>, PathBuf)],
+    dry_run: bool,
+    candidates_file: Option<PathBuf>,
+) -> Result<ArenaReport, String> {
+    let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
+    redforge_evolve::arena::run_arena(cfg, &ai_cfg, entries)
+}
+
+#[cfg(not(feature = "ai"))]
+fn run_arena(
+    cfg: &ArenaConfig,
+    entries: &[(Language, Option<Backend>, PathBuf)],
+    dry_run: bool,
+    candidates_file: Option<PathBuf>,
+) -> Result<ArenaReport, String> {
+    if entries.is_empty() && candidates_file.is_none() && !dry_run {
+        return Err(
+            "this build has no `ai` module to write candidates: pass --entry or --candidates-file"
+                .to_string(),
+        );
+    }
+    redforge_core::arena::run_arena(cfg, entries, candidates_file.as_deref(), None)
+}
+
+fn list_modules() {
+    let tc = ToolchainStatus::detect();
+    for tool in installer::toolchains() {
+        let state = match (tool.installed_version(&tc), tool.plan()) {
+            (Some(version), _) => format!("installed: {version}"),
+            (None, Ok(_)) => format!("missing: run `redforge setup {}`", tool.id),
+            (None, Err(how)) => format!("missing: {how}"),
+        };
+        println!("{:<8} {:<40} {state}", tool.id, tool.needed_for);
+    }
+    let ai = if cfg!(feature = "ai") {
+        "included in this build"
+    } else {
+        "not in this build (cargo feature `ai`)"
+    };
+    println!(
+        "{:<8} {:<40} {ai}",
+        "ai", "candidates written by a model, memory"
+    );
+    let js = if cfg!(feature = "js") {
+        "included in this build, needs Node 22.13 or newer"
+    } else {
+        "not in this build (cargo feature `js`)"
+    };
+    println!(
+        "{:<8} {:<40} {js}",
+        "js", "experimental: readable JavaScript"
+    );
+}
+
+/// Shows what would be installed, waits for a yes and installs it.
+fn setup(names: &[String], yes: bool) -> Result<(), String> {
+    let tc = ToolchainStatus::detect();
+    let mut plans: Vec<installer::Plan> = Vec::new();
+    for name in names {
+        let tool = installer::find(name).ok_or_else(|| {
+            format!("unknown language `{name}`; `redforge modules` lists the ones available")
+        })?;
+        if let Some(version) = tool.installed_version(&tc) {
+            println!("{} is already installed: {version}", tool.id);
+        } else if !plans.iter().any(|p| p.toolchain.id == tool.id) {
+            plans.push(tool.plan()?);
+        }
+    }
+    if plans.is_empty() {
+        return Ok(());
+    }
+    for plan in &plans {
+        println!("{}\n", plan.describe());
+    }
+    if !yes {
+        if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+            return Err(
+                "nothing was downloaded: nobody can answer here, so pass --yes to install"
+                    .to_string(),
+            );
+        }
+        print!("Download and install? [y/N] ");
+        std::io::stdout().flush().map_err(|e| e.to_string())?;
+        let mut answer = String::new();
+        std::io::stdin()
+            .read_line(&mut answer)
+            .map_err(|e| e.to_string())?;
+        if !matches!(
+            answer.trim().to_lowercase().as_str(),
+            "y" | "yes" | "s" | "si" | "sí"
+        ) {
+            println!("Nothing was downloaded.");
+            return Ok(());
+        }
+    }
+    for plan in &plans {
+        installer::install(plan).map_err(|e| format!("{}: {e}", plan.toolchain.name))?;
+        println!("{} installed", plan.toolchain.name);
+        let bin = plan.bin_dir();
+        let in_path = std::env::var_os("PATH")
+            .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir == bin));
+        if !in_path {
+            println!(
+                "Add it to your PATH: export PATH=\"{}:$PATH\"",
+                bin.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "js")]
+fn compare_javascript(
+    cfg: &redforge_lang_js::JsConfig,
+    report_json: Option<&Path>,
+    require_all: bool,
+) -> Result<(), String> {
+    let report = redforge_lang_js::run(cfg)?;
+    if let Some(path) = report_json {
+        let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        std::fs::write(path, json).map_err(|e| e.to_string())?;
+    }
+    println!("{}", report.to_markdown());
+    if require_all {
+        let failed: Vec<String> = report
+            .entries
+            .iter()
+            .filter_map(|e| Some(format!("{}: {}", e.file, e.error.as_ref()?)))
+            .collect();
+        exit_if_unverified("js", &failed);
+    }
+    Ok(())
+}
+
+/// Says on stderr which of the chosen languages cannot run here and what installs them.
+fn warn_about_missing_compilers(chosen: impl Iterator<Item = Language>) {
+    let tc = ToolchainStatus::detect();
+    let mut told: Vec<&str> = Vec::new();
+    for lang in chosen {
+        if adapter_for(lang).is_available(&tc) {
+            continue;
+        }
+        let Some(tool) = installer::find(lang.as_str()) else {
+            continue;
+        };
+        if told.contains(&tool.id) {
+            continue;
+        }
+        told.push(tool.id);
+        match tool.plan() {
+            Ok(plan) => eprintln!(
+                "[SETUP] {} is missing, so it will not run. `redforge setup {}` installs {} from {}",
+                lang.as_str(),
+                tool.id,
+                tool.name,
+                plan.url
+            ),
+            Err(how) => eprintln!(
+                "[SETUP] {} is missing, so it will not run. {how}",
+                lang.as_str()
+            ),
+        }
+    }
+}
+
+/// Says on stderr when candidates will run with less isolation than the documentation promises.
+fn warn_about_isolation() {
+    if let Some(warning) = &sandbox_status().warning {
+        eprintln!("[SANDBOX] {warning}");
+    }
+}
+
+fn exit_if_unverified(what: &str, failures: &[String]) {
+    if failures.is_empty() {
+        return;
+    }
+    eprintln!(
+        "REDFORGE {}: {} not verified",
+        what.to_uppercase(),
+        failures.len()
+    );
+    for failure in failures {
+        eprintln!("- {failure}");
+    }
+    std::process::exit(1);
+}
+
 fn main() {
     let cli = Cli::parse();
     match cli.cmd {
         Commands::Doctor => {
             let st = ToolchainStatus::detect();
             println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+        }
+        Commands::Modules => list_modules(),
+        Commands::Setup { names, yes } => {
+            if let Err(e) = setup(&names, yes) {
+                eprintln!("SETUP: {e}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(feature = "js")]
+        Commands::Js {
+            original,
+            candidates,
+            cases,
+            rounds,
+            timeout_ms,
+            seed,
+            report_json,
+            require_all,
+        } => {
+            warn_about_isolation();
+            let cfg = redforge_lang_js::JsConfig {
+                original,
+                candidates,
+                cases,
+                rounds,
+                timeout_ms,
+                seed,
+            };
+            if let Err(e) = compare_javascript(&cfg, report_json.as_deref(), require_all) {
+                eprintln!("JS: {e}");
+                std::process::exit(1);
+            }
         }
         Commands::Clean {
             workdir,
@@ -302,10 +578,12 @@ fn main() {
             timeout_ms,
             candidates_file,
             dry_run,
+            require_all,
             workdir,
             report_json,
             report_md,
         } => {
+            warn_about_isolation();
             let parsed_langs = parse_lang_csv(&langs);
             let languages = if parsed_langs.is_empty() {
                 vec![Language::Rust, Language::Blood, Language::Zig, Language::C]
@@ -322,9 +600,17 @@ fn main() {
                     }
                 }
             }
+            let asks_for_languages =
+                source_entries.is_empty() && candidates_file.is_none() && !dry_run;
+            let baseline_language = Language::from_path(&target);
+            warn_about_missing_compilers(
+                std::iter::once(baseline_language)
+                    .chain(source_entries.iter().map(|(lang, _, _)| *lang))
+                    .chain(languages.iter().copied().filter(|_| asks_for_languages)),
+            );
             let arena_cfg = ArenaConfig {
                 target_name: name,
-                baseline_language: Language::from_path(&target),
+                baseline_language,
                 baseline_source: target,
                 languages,
                 workspace_dir: workdir,
@@ -341,8 +627,7 @@ fn main() {
                 },
                 weights: ScoreWeights::default(),
             };
-            let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
-            match run_arena(&arena_cfg, &ai_cfg, &source_entries) {
+            match run_arena(&arena_cfg, &source_entries, dry_run, candidates_file) {
                 Ok(report) => {
                     println!("{}", report.to_markdown());
                     if let Some(p) = report_json
@@ -355,6 +640,9 @@ fn main() {
                     {
                         eprintln!("failed writing arena Markdown: {e}");
                     }
+                    if require_all {
+                        exit_if_unverified("arena", &report.failures());
+                    }
                 }
                 Err(e) => {
                     eprintln!("REDFORGE ARENA ERROR: {e}");
@@ -362,6 +650,7 @@ fn main() {
                 }
             }
         }
+        #[cfg(feature = "ai")]
         Commands::Evolve {
             target,
             name,
@@ -386,11 +675,15 @@ fn main() {
             report_json,
             export_champion,
         } => {
+            warn_about_isolation();
             let baseline_language = lang
                 .as_deref()
                 .and_then(Language::from_str_opt)
                 .unwrap_or_else(|| Language::from_path(&target));
             let explore_languages = explore.as_deref().map(parse_lang_csv).unwrap_or_default();
+            warn_about_missing_compilers(
+                std::iter::once(baseline_language).chain(explore_languages.iter().copied()),
+            );
             let sec_profile = parse_security_profile(&security_profile);
             let out_lang =
                 OutputLanguage::from_str_opt(&output_lang).unwrap_or(OutputLanguage::Auto);
@@ -570,6 +863,12 @@ fn main() {
                             );
                         }
                     }
+                    for discarded in &outcome.discarded_finalists {
+                        println!("[DUEL] discarded {discarded}");
+                    }
+                    if let Some(duel) = &outcome.confirmation {
+                        println!("[DUEL] champion against the original on fresh inputs: {duel}");
+                    }
                     if let Some(best) = &outcome.best_source_path {
                         println!(
                             "CHAMPION ({}): {:+.1} pts -> {}",
@@ -609,6 +908,7 @@ fn main() {
             security_profile,
             corpus_profile,
         } => {
+            warn_about_isolation();
             let tc = ToolchainStatus::detect();
             let base_lang = Language::from_path(&baseline);
             let cand_lang = Language::from_path(&candidate);
@@ -628,6 +928,10 @@ fn main() {
                 eprintln!("failed reading candidate: {e}");
                 std::process::exit(1);
             });
+            if let Err(reason) = validate_source(cand_lang, &cand_code, allow_unsafe) {
+                eprintln!("candidate rejected before compiling: {reason}");
+                std::process::exit(1);
+            }
 
             let base_art = compile_candidate_with_toolchain(
                 &workdir.join("baseline"),
@@ -707,6 +1011,7 @@ fn main() {
             });
             println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
         }
+        #[cfg(feature = "ai")]
         Commands::IngestReviews {
             file,
             repo,
@@ -717,9 +1022,9 @@ fn main() {
         } => {
             let anonymize = !no_anonymize;
             let res = if let Some(path) = file {
-                redforge_core::review_ingest::ingest_reviews_file(&path, &db, &target, anonymize)
+                redforge_evolve::review_ingest::ingest_reviews_file(&path, &db, &target, anonymize)
             } else if let (Some(r), Some(num)) = (repo, pr) {
-                redforge_core::review_ingest::ingest_github_pr_reviews(
+                redforge_evolve::review_ingest::ingest_github_pr_reviews(
                     &r, num, &db, &target, anonymize,
                 )
             } else {
@@ -738,6 +1043,7 @@ fn main() {
                 }
             }
         }
+        #[cfg(feature = "ai")]
         Commands::Memory { db, limit } => match EvolutionaryMemory::open(&db) {
             Ok(mem) => {
                 let rules = mem.top_rules(limit).unwrap_or_default();
@@ -778,10 +1084,12 @@ fn main() {
             bench_scale,
             timeout_ms,
             no_pgo,
+            require_all,
             workdir,
             report_json,
             report_md,
         } => {
+            warn_about_isolation();
             let cfg = redforge_core::gate25::Gate25Config {
                 target_name: name,
                 source_path: target,
@@ -814,6 +1122,9 @@ fn main() {
                     {
                         eprintln!("failed writing sweep JSON: {e}");
                     }
+                    if require_all {
+                        exit_if_unverified("sweep", &report.failures());
+                    }
                 }
                 Err(e) => {
                     eprintln!("REDFORGE SWEEP ERROR: {e}");
@@ -821,6 +1132,7 @@ fn main() {
                 }
             }
         }
+        #[cfg(feature = "ai")]
         Commands::Mcp { db } => {
             if let Err(e) = run_mcp_stdio_server(db) {
                 eprintln!("MCP server error: {e}");

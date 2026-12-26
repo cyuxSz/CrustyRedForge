@@ -8,16 +8,15 @@
 //! and AI token cost (`prompt`, `completion`, `repair`, `speedup / 1k tokens`).
 
 use crate::adapters::adapter_for;
-use crate::ai_client::{
-    AiConfig, RunTokenTracker, TokenUsage, generate_single_for_language, repair_candidate_tracked,
-};
 use crate::compiler::{ToolchainStatus, compile_candidate_with_toolchain};
 use crate::contract::{
-    Backend, CandidateProposal, Language, parse_and_validate_batch, validate_candidate,
+    Backend, CandidateProposal, Language, SecurityProfile, parse_and_validate_batch,
+    validate_candidate, validate_repair_identity,
 };
 use crate::corpus::{Corpus, CorpusConfig};
-use crate::loop_engine::{SecurityProfile, validate_repair_identity};
-use crate::oracle::{BaselineOracle, ScoreWeights};
+use crate::duel::{Duel, DuelGround, Verdict, rss_differs};
+use crate::oracle::{BaselineOracle, ScoreWeights, Telemetry};
+use crate::proposer::{Challenge, Proposer, Repair, RunTokenTracker, TokenUsage};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -58,6 +57,9 @@ pub struct ArenaEntry {
     pub binary_bytes: Option<u64>,
     pub warning_count: u32,
     pub score_delta: f64,
+    /// Comparison in turns against the original, on inputs the search never saw.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duel: Option<Duel>,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub repair_tokens: u64,
@@ -82,10 +84,72 @@ pub struct ArenaReport {
     pub toolchain: ToolchainStatus,
     pub entries: Vec<ArenaEntry>,
     pub total_tokens: TokenUsage,
+    /// Best verified entry that beats the original by more than the noise, if any does.
     pub winner_id: Option<String>,
+    /// Best entry for each single goal, which may not be the winner.
+    #[serde(default)]
+    pub best_by_goal: BestByGoal,
+}
+
+/// Entries that improve one goal beyond the noise, whatever they do to the others.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BestByGoal {
+    pub time: Option<String>,
+    pub memory: Option<String>,
+    pub size: Option<String>,
+}
+
+impl BestByGoal {
+    fn among(entries: &[ArenaEntry], baseline: &Telemetry) -> Self {
+        let verified = || entries.iter().filter(|e| e.gate1_passed);
+        let id = |e: &ArenaEntry| e.id.clone();
+        let lighter = |e: &&ArenaEntry| {
+            e.peak_rss_kb.is_some_and(|rss| {
+                rss > 0
+                    && rss < baseline.hw.peak_rss_kb
+                    && rss_differs(baseline.hw.peak_rss_kb, rss)
+            })
+        };
+        Self {
+            time: verified()
+                .filter_map(|e| Some((e, e.duel.as_ref()?)))
+                .filter(|(_, duel)| duel.verdict == Verdict::Faster)
+                .max_by(|(_, a), (_, b)| a.speedup.median.total_cmp(&b.speedup.median))
+                .map(|(e, _)| id(e)),
+            memory: verified()
+                .filter(lighter)
+                .min_by_key(|e| e.peak_rss_kb)
+                .map(id),
+            size: verified()
+                .filter(|e| e.binary_bytes.is_some_and(|b| b < baseline.binary_bytes))
+                .min_by_key(|e| e.binary_bytes)
+                .map(id),
+        }
+    }
 }
 
 impl ArenaReport {
+    /// Entries that did not produce a verified result, with the reason. Empty when every
+    /// language compiled, ran and matched the oracle.
+    pub fn failures(&self) -> Vec<String> {
+        if self.entries.is_empty() {
+            return vec!["the arena had no entries to verify".into()];
+        }
+        self.entries
+            .iter()
+            .filter(|e| !e.gate1_passed)
+            .map(|e| {
+                format!(
+                    "{} ({}/{}): {}",
+                    e.id,
+                    e.language.as_str(),
+                    e.backend.as_str(),
+                    e.error.as_deref().unwrap_or("failed without a reason")
+                )
+            })
+            .collect()
+    }
+
     /// Renders a reproducible Markdown comparison table (latency, RSS, binary, tokens, safety).
     pub fn to_markdown(&self) -> String {
         let mut md = String::new();
@@ -98,17 +162,18 @@ impl ArenaReport {
             self.bench_scale
         ));
         md.push_str(&format!(
-            "- **Oracle SHA-256:** `{}`\n- **Baseline ({}):** `{:.3} ms` · `{} KB` RSS · `{} B`\n\n",
+            "- **Oracle SHA-256:** `{}`\n- **Baseline ({}):** `{:.3} ms` · `{} KB` RSS · `{} B`\n- **Sandbox:** `{}`\n\n",
             &self.baseline_sha256[..16.min(self.baseline_sha256.len())],
             self.baseline_language.as_str(),
             self.baseline_ms,
             self.baseline_rss_kb,
-            self.baseline_bytes
+            self.baseline_bytes,
+            self.toolchain.sandbox
         ));
         md.push_str(
-            "| ID | Lang | Backend | Safety | Gate 1 | Median | Speedup | Peak RSS | Binary | Tokens (rep) | Score |\n",
+            "| ID | Lang | Backend | Safety | Gate 1 | Median | Speedup [95%] | Without startup | Peak RSS | Binary | Tokens (rep) | Score |\n",
         );
-        md.push_str("| :---: | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n");
+        md.push_str("| :---: | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n");
         for e in &self.entries {
             let gate = if e.gate1_passed {
                 "BIT-EXACT ✓"
@@ -120,9 +185,14 @@ impl ArenaReport {
                 .map(|m| format!("{m:.3} ms"))
                 .unwrap_or_else(|| "—".into());
             let spd = e
-                .speedup
-                .map(|s| format!("{s:.2}x"))
-                .unwrap_or_else(|| "—".into());
+                .duel
+                .as_ref()
+                .map_or_else(|| "—".into(), ToString::to_string);
+            let compute = e
+                .duel
+                .as_ref()
+                .and_then(|d| d.compute_speedup)
+                .map_or_else(|| "—".into(), |s| format!("{s:.2}x"));
             let rss = e
                 .peak_rss_kb
                 .map(|r| format!("{r} KB"))
@@ -138,7 +208,7 @@ impl ArenaReport {
                 "0 (local)".into()
             };
             md.push_str(&format!(
-                "| `{}` | `{}` | `{}` | `{}` | {} | {} | **{}** | {} | {} | {} | `{:+.1}` |\n",
+                "| `{}` | `{}` | `{}` | `{}` | {} | {} | **{}** | {} | {} | {} | {} | `{:+.1}` |\n",
                 e.id,
                 e.language.as_str(),
                 e.compiler_used,
@@ -146,11 +216,34 @@ impl ArenaReport {
                 gate,
                 med,
                 spd,
+                compute,
                 rss,
                 bin,
                 tok_str,
                 e.score_delta
             ));
+        }
+        let name = |id: &Option<String>| id.as_deref().unwrap_or("the original").to_string();
+        md.push_str(&format!(
+            "\n- **Winner:** `{}`\n- **Best by goal:** time `{}` · memory `{}` · size `{}`\n",
+            name(&self.winner_id),
+            name(&self.best_by_goal.time),
+            name(&self.best_by_goal.memory),
+            name(&self.best_by_goal.size)
+        ));
+        let failures = self.failures();
+        if !failures.is_empty() {
+            md.push_str("\nNot verified:\n\n");
+            for failure in failures {
+                // One line each: compiler output spans many lines and would break the list.
+                let line = failure
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .replace('`', "'");
+                let line: String = line.chars().take(400).collect();
+                md.push_str(&format!("- {line}\n"));
+            }
         }
         md
     }
@@ -158,13 +251,14 @@ impl ArenaReport {
 
 /// Runs a multi-language empirical benchmark & tokenomics arena against a single immutable baseline oracle.
 ///
-/// Candidates can be supplied via `ai_cfg.candidates_file` (offline/deterministic or hand-crafted multi-lang),
-/// generated via live LLM (one dedicated prompt per language for clean token attribution), or tested with
-/// explicit `(Language, Backend, PathBuf)` source overrides.
+/// Candidates come from `source_files`, else from `candidates_file` (a JSON batch), else from
+/// `proposer` (one request per language, so tokens can be attributed), else from the baseline
+/// itself. `proposer` also gets the chance to repair what fails.
 pub fn run_arena(
     cfg: &ArenaConfig,
-    ai_cfg: &AiConfig,
     source_files: &[(Language, Option<Backend>, PathBuf)],
+    candidates_file: Option<&Path>,
+    proposer: Option<&dyn Proposer>,
 ) -> Result<ArenaReport, String> {
     let tc = ToolchainStatus::detect();
     fs::create_dir_all(&cfg.workspace_dir).map_err(|e| e.to_string())?;
@@ -210,6 +304,14 @@ pub fn run_arena(
         cfg.bench_scale,
     )?;
 
+    let duel_ground = DuelGround::prepare(
+        &base_art.binary_path,
+        cfg.baseline_language,
+        &cfg.corpus,
+        cfg.bench_runs,
+        cfg.timeout_ms,
+    )?;
+
     let tracker = RunTokenTracker::new();
     // (proposal, initial_gen_prompt_tokens, initial_gen_completion_tokens)
     let mut proposals: Vec<(CandidateProposal, u64, u64)> = Vec::new();
@@ -237,7 +339,7 @@ pub fn run_arena(
 
     // 2. Optional candidates JSON file
     if proposals.is_empty()
-        && let Some(cfile) = &ai_cfg.candidates_file
+        && let Some(cfile) = candidates_file
     {
         let raw = fs::read_to_string(cfile)
             .map_err(|e| format!("failed reading candidates file {}: {e}", cfile.display()))?;
@@ -246,7 +348,9 @@ pub fn run_arena(
     }
 
     // 3. Live LLM generation: one isolated call per requested `(Language, Backend)` for clean token attribution
-    if proposals.is_empty() && ai_cfg.has_live_llm() {
+    if proposals.is_empty()
+        && let Some(proposer) = proposer
+    {
         let mut idx = 1usize;
         for &lang in &cfg.languages {
             let ad = adapter_for(lang);
@@ -263,15 +367,16 @@ pub fn run_arena(
                 .get(&lang_key)
                 .cloned()
                 .unwrap_or_default();
-            if let Ok(prop) = generate_single_for_language(
-                ai_cfg,
-                &id,
-                lang,
-                backend,
-                cfg.baseline_language,
-                &baseline_code,
-                allow_unsafe,
-                Some(&tracker),
+            if let Ok(prop) = proposer.rewrite(
+                &Challenge {
+                    id: &id,
+                    language: lang,
+                    backend,
+                    baseline_language: cfg.baseline_language,
+                    baseline_code: &baseline_code,
+                    allow_unsafe,
+                },
+                &tracker,
             ) {
                 let after_gen = tracker
                     .snapshot()
@@ -351,6 +456,7 @@ pub fn run_arena(
                 binary_bytes: None,
                 warning_count: 0,
                 score_delta: -100.0,
+                duel: None,
                 prompt_tokens: 0,
                 completion_tokens: 0,
                 repair_tokens: 0,
@@ -383,6 +489,7 @@ pub fn run_arena(
                 binary_bytes: None,
                 warning_count: 0,
                 score_delta: -100.0,
+                duel: None,
                 prompt_tokens: 0,
                 completion_tokens: 0,
                 repair_tokens: 0,
@@ -393,6 +500,7 @@ pub fn run_arena(
             continue;
         }
 
+        let repairer = |attempt: u32| proposer.filter(|_| attempt < cfg.max_repair_attempts);
         let mut attempt = 0u32;
         let eval_res = loop {
             let work_dir = cfg.workspace_dir.join(format!(
@@ -421,25 +529,25 @@ pub fn run_arena(
                         proposal.language,
                         !allow_unsafe,
                     );
-                    if gate1.passed || attempt >= cfg.max_repair_attempts || !ai_cfg.has_live_llm()
-                    {
+                    let Some(proposer) = repairer(attempt).filter(|_| !gate1.passed) else {
                         break Ok((art, gate1, attempt));
-                    }
+                    };
                     let reason = gate1
                         .failure_reason
                         .clone()
                         .unwrap_or_else(|| "bit-for-bit divergence".into());
                     attempt += 1;
-                    match repair_candidate_tracked(
-                        ai_cfg,
-                        &proposal,
-                        attempt,
-                        "GATE_1_BIT_MISMATCH",
-                        &reason,
-                        gate1.shrunk_counterexample_hex.as_deref(),
-                        &baseline_code,
-                        allow_unsafe,
-                        Some(&tracker),
+                    match proposer.repair(
+                        &Repair {
+                            failing: &proposal,
+                            attempt,
+                            error_kind: "GATE_1_BIT_MISMATCH",
+                            diagnostic: &reason,
+                            counterexample_hex: gate1.shrunk_counterexample_hex.as_deref(),
+                            baseline_code: &baseline_code,
+                            allow_unsafe,
+                        },
+                        &tracker,
                     ) {
                         Ok(fixed) if validate_repair_identity(&proposal, &fixed).is_ok() => {
                             proposal = fixed;
@@ -449,20 +557,21 @@ pub fn run_arena(
                 }
                 Err(err) => {
                     let err_str = err.to_string();
-                    if attempt >= cfg.max_repair_attempts || !ai_cfg.has_live_llm() {
+                    let Some(proposer) = repairer(attempt) else {
                         break Err((err_str, attempt));
-                    }
+                    };
                     attempt += 1;
-                    match repair_candidate_tracked(
-                        ai_cfg,
-                        &proposal,
-                        attempt,
-                        "COMPILE_ERROR",
-                        &err_str,
-                        None,
-                        &baseline_code,
-                        allow_unsafe,
-                        Some(&tracker),
+                    match proposer.repair(
+                        &Repair {
+                            failing: &proposal,
+                            attempt,
+                            error_kind: "COMPILE_ERROR",
+                            diagnostic: &err_str,
+                            counterexample_hex: None,
+                            baseline_code: &baseline_code,
+                            allow_unsafe,
+                        },
+                        &tracker,
                     ) {
                         Ok(fixed) if validate_repair_identity(&proposal, &fixed).is_ok() => {
                             proposal = fixed;
@@ -496,7 +605,8 @@ pub fn run_arena(
 
         match eval_res {
             Ok((art, gate1, repairs)) => {
-                let report = oracle.benchmark_gate2_with_quality(
+                let gate1_binary = art.gate1_binary().to_path_buf();
+                let mut report = oracle.benchmark_gate2_with_quality(
                     &art.binary_path,
                     Some(&art.work_dir),
                     proposal.language,
@@ -509,13 +619,16 @@ pub fn run_arena(
                     art.budget_warnings,
                     art.warning_count,
                 );
-                let speedup = report.telemetry.as_ref().and_then(|t| {
-                    if t.median_ms > 0.0 {
-                        Some(oracle.baseline_telemetry.median_ms / t.median_ms)
-                    } else {
-                        None
-                    }
-                });
+                let duel = duel_ground.settle(
+                    &mut report,
+                    &gate1_binary,
+                    &art.binary_path,
+                    proposal.language,
+                    !allow_unsafe,
+                    &oracle.baseline_telemetry,
+                    &cfg.weights,
+                );
+                let speedup = duel.as_ref().map(|d| d.speedup.median);
                 let speedup_per_1k = speedup.and_then(|s| {
                     if entry_tok_total > 0 {
                         Some(s / (entry_tok_total as f64 / 1000.0))
@@ -541,6 +654,7 @@ pub fn run_arena(
                     binary_bytes: Some(art.binary_bytes),
                     warning_count: art.warning_count,
                     score_delta: report.score_delta,
+                    duel,
                     prompt_tokens: d_prompt,
                     completion_tokens: d_comp,
                     repair_tokens: d_rep,
@@ -571,6 +685,7 @@ pub fn run_arena(
                     binary_bytes: None,
                     warning_count: 0,
                     score_delta: -100.0,
+                    duel: None,
                     prompt_tokens: d_prompt,
                     completion_tokens: d_comp,
                     repair_tokens: d_rep,
@@ -584,9 +699,11 @@ pub fn run_arena(
 
     let winner_id = entries
         .iter()
-        .filter(|e| e.gate1_passed)
+        .filter(|e| e.gate1_passed && e.score_delta > 0.0)
         .max_by(|a, b| a.score_delta.total_cmp(&b.score_delta))
         .map(|e| e.id.clone());
+
+    let best_by_goal = BestByGoal::among(&entries, &oracle.baseline_telemetry);
 
     Ok(ArenaReport {
         target_name: cfg.target_name.clone(),
@@ -603,6 +720,7 @@ pub fn run_arena(
         entries,
         total_tokens: tracker.snapshot(),
         winner_id,
+        best_by_goal,
     })
 }
 

@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/redforge-core",
+    "crates/redforge-evolve",
+    "crates/redforge-lang-js",
     "crates/redforge-cli",
     "crates/redforge-ui",
 ]

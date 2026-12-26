@@ -1,0 +1,13 @@
+[package]
+name = "redforge-lang-js"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Experimental: verified, measured and still readable JavaScript for heavy web functions"
+
+[dependencies]
+redforge-core = { path = "../redforge-core" }
+serde.workspace = true
+serde_json.workspace = true

@@ -81,11 +81,10 @@ fn process_frame(frame: [u8], mut out: std.bytes.Bytes) {
     out.push_u64_le(hash)
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let raw = std.sys.Stdio.read_all_bytes(256u64 * 1024u64 * 1024u64)?
-    let r = std.bytes.Reader.new(raw.view_of())
-    let out = std.bytes.Bytes.with_capacity(65_536u64)
-
+// Answers every complete frame in `input` and returns how many bytes those frames took.
+fn drain_frames(input: [u8], mut out: std.bytes.Bytes) -> u64 {
+    let r = std.bytes.Reader.new(input)
+    let used: u64 = 0u64
     loop {
         match r.u32_le() {
             .None => break,
@@ -95,9 +94,26 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
                     .None => break,
                     .Some(frame) => {
                         process_frame(frame, mut out)
+                        used += 4u64 + len
                     }
                 }
             }
+        }
+    }
+    used
+}
+
+// Reads the stream in chunks: memory follows the largest frame, not the length of the input.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.with_capacity(65_536u64)
+    let out = std.bytes.Bytes.with_capacity(65_536u64)
+
+    while std.sys.Stdio.read_in(mut input)? > 0u64 {
+        let used = drain_frames(input.view_of(), mut out)
+        input.consume(used)
+        if out.len() >= 32_768u64 {
+            std.sys.Stdio.write_out(out.view_of())?
+            out.clear()
         }
     }
 

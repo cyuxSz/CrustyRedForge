@@ -1,101 +1,20 @@
 #![forbid(unsafe_code)]
 
-use crate::adapters::adapter_for;
-use crate::contract::{
+use crate::memory::{DeadEnd, LearnedRule};
+use redforge_core::adapters::adapter_for;
+use redforge_core::contract::{
     Backend, CandidateBatch, CandidateProposal, Language, parse_and_validate_batch,
     parse_and_validate_single,
 };
-use crate::memory::{DeadEnd, LearnedRule};
-use serde::{Deserialize, Serialize};
+use redforge_core::proposer::{Challenge, Proposer, Repair, record_untracked};
+pub use redforge_core::proposer::{
+    LangTokenStats, RunTokenTracker, TokenUsage, session_token_usage,
+};
 use serde_json::json;
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-
-static TOTAL_PROMPT_TOKENS: AtomicU64 = AtomicU64::new(0);
-static TOTAL_COMPLETION_TOKENS: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct LangTokenStats {
-    pub prompt_tokens: u64,
-    pub completion_tokens: u64,
-    pub repair_tokens: u64,
-    pub calls: u32,
-}
-
-impl LangTokenStats {
-    pub fn total_tokens(&self) -> u64 {
-        self.prompt_tokens.saturating_add(self.completion_tokens)
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TokenUsage {
-    pub prompt_tokens: u64,
-    pub completion_tokens: u64,
-    #[serde(default)]
-    pub repair_tokens: u64,
-    #[serde(default)]
-    pub per_language: BTreeMap<String, LangTokenStats>,
-}
-
-impl TokenUsage {
-    pub fn total_tokens(&self) -> u64 {
-        self.prompt_tokens.saturating_add(self.completion_tokens)
-    }
-}
-
-/// Thread-safe per-run token tracker isolated from other MCP / UI runs.
-#[derive(Debug, Clone, Default)]
-pub struct RunTokenTracker {
-    inner: Arc<Mutex<TokenUsage>>,
-}
-
-impl RunTokenTracker {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn record(&self, lang_tag: &str, prompt: u64, completion: u64, is_repair: bool) {
-        TOTAL_PROMPT_TOKENS.fetch_add(prompt, Ordering::Relaxed);
-        TOTAL_COMPLETION_TOKENS.fetch_add(completion, Ordering::Relaxed);
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.prompt_tokens = guard.prompt_tokens.saturating_add(prompt);
-            guard.completion_tokens = guard.completion_tokens.saturating_add(completion);
-            if is_repair {
-                guard.repair_tokens = guard
-                    .repair_tokens
-                    .saturating_add(prompt.saturating_add(completion));
-            }
-            let entry = guard.per_language.entry(lang_tag.to_string()).or_default();
-            entry.prompt_tokens = entry.prompt_tokens.saturating_add(prompt);
-            entry.completion_tokens = entry.completion_tokens.saturating_add(completion);
-            if is_repair {
-                entry.repair_tokens = entry
-                    .repair_tokens
-                    .saturating_add(prompt.saturating_add(completion));
-            }
-            entry.calls = entry.calls.saturating_add(1);
-        }
-    }
-
-    pub fn snapshot(&self) -> TokenUsage {
-        self.inner.lock().map(|g| g.clone()).unwrap_or_default()
-    }
-}
-
-pub fn session_token_usage() -> TokenUsage {
-    TokenUsage {
-        prompt_tokens: TOTAL_PROMPT_TOKENS.load(Ordering::Relaxed),
-        completion_tokens: TOTAL_COMPLETION_TOKENS.load(Ordering::Relaxed),
-        repair_tokens: 0,
-        per_language: BTreeMap::new(),
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiProvider {
@@ -144,6 +63,43 @@ impl AiConfig {
 
     pub fn has_live_llm(&self) -> bool {
         !self.dry_run && self.candidates_file.is_none() && self.api_key.is_some()
+    }
+}
+
+impl Proposer for AiConfig {
+    fn rewrite(
+        &self,
+        ask: &Challenge<'_>,
+        tokens: &RunTokenTracker,
+    ) -> Result<CandidateProposal, String> {
+        generate_single_for_language(
+            self,
+            ask.id,
+            ask.language,
+            ask.backend,
+            ask.baseline_language,
+            ask.baseline_code,
+            ask.allow_unsafe,
+            Some(tokens),
+        )
+    }
+
+    fn repair(
+        &self,
+        ask: &Repair<'_>,
+        tokens: &RunTokenTracker,
+    ) -> Result<CandidateProposal, String> {
+        repair_candidate_tracked(
+            self,
+            ask.failing,
+            ask.attempt,
+            ask.error_kind,
+            ask.diagnostic,
+            ask.counterexample_hex,
+            ask.baseline_code,
+            ask.allow_unsafe,
+            Some(tokens),
+        )
     }
 }
 
@@ -321,8 +277,7 @@ Current champion source code (Beam #1):\n```\n{current_best_code}\n```{secondary
             tr.record(cand.language.as_str(), p_tok / n, c_tok / n, false);
         }
     } else {
-        TOTAL_PROMPT_TOKENS.fetch_add(p_tok, Ordering::Relaxed);
-        TOTAL_COMPLETION_TOKENS.fetch_add(c_tok, Ordering::Relaxed);
+        record_untracked(p_tok, c_tok);
     }
     Ok(batch)
 }
@@ -364,8 +319,7 @@ Reference baseline (`{base_lang}`):\n```\n{baseline_code}\n```",
     if let Some(tr) = tracker {
         tr.record(target_lang.as_str(), p_tok, c_tok, false);
     } else {
-        TOTAL_PROMPT_TOKENS.fetch_add(p_tok, Ordering::Relaxed);
-        TOTAL_COMPLETION_TOKENS.fetch_add(c_tok, Ordering::Relaxed);
+        record_untracked(p_tok, c_tok);
     }
     parse_and_validate_single(&raw_content, allow_unsafe).map_err(|e| e.to_string())
 }
@@ -439,8 +393,7 @@ Reference baseline source code (for exact semantics):\n```\n{baseline_code}\n```
     if let Some(tr) = tracker {
         tr.record(failing.language.as_str(), p_tok, c_tok, true);
     } else {
-        TOTAL_PROMPT_TOKENS.fetch_add(p_tok, Ordering::Relaxed);
-        TOTAL_COMPLETION_TOKENS.fetch_add(c_tok, Ordering::Relaxed);
+        record_untracked(p_tok, c_tok);
     }
     parse_and_validate_single(&raw_content, allow_unsafe_rust).map_err(|e| e.to_string())
 }

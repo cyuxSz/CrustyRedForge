@@ -1,15 +1,13 @@
 #![forbid(unsafe_code)]
 
 use crate::contract::Language;
+use crate::sandbox::{RunPolicy, SandboxedRun};
+use crate::supervisor::{Captured, Limits, MAX_STDERR_BYTES, StdinSource, run_supervised};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 static PROFILER_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -115,118 +113,27 @@ impl Drop for TempInputFile {
     }
 }
 
-struct CapturedSubprocess {
-    success: bool,
-    stdout: String,
-    stderr: String,
-}
-
-/// Safe (`#![forbid(unsafe_code)]`) cross-platform process termination by PID used by timeout watchdogs.
-pub(crate) fn kill_process_by_pid(pid: u32) {
-    #[cfg(unix)]
-    {
-        let _ = Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
-/// Runs a profiler subprocess with redirected file stdin (eliminating stdin/stdout pipe deadlocks
-/// even for >1 MB payloads), concurrent output readers, and a strict watchdog timeout.
+/// Runs a profiler subprocess with redirected file stdin (no stdin/stdout pipe deadlocks even for
+/// payloads over 1 MB) under the shared watchdog and output caps.
 fn run_with_timeout(
-    mut cmd: Command,
+    cmd: Command,
     stdin_file: Option<&TempInputFile>,
     capture_stdout: bool,
     timeout_ms: u64,
-) -> Option<CapturedSubprocess> {
-    if let Some(tf) = stdin_file {
-        cmd.stdin(tf.open_stdio()?);
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    if capture_stdout {
-        cmd.stdout(Stdio::piped());
-    } else {
-        cmd.stdout(Stdio::null());
-    }
-    cmd.stderr(Stdio::piped());
-
-    let mut child = cmd.spawn().ok()?;
-
-    let stdout_handle = child.stdout.take().map(|mut r| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = r.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).to_string()
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|mut r| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = r.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).to_string()
-        })
-    });
-
-    let pid = child.id();
-    let done_pair = Arc::new((Mutex::new(false), Condvar::new()));
-    let timed_out = Arc::new(AtomicBool::new(false));
-
-    let watchdog_done = Arc::clone(&done_pair);
-    let watchdog_timed_out = Arc::clone(&timed_out);
-    let deadline = Duration::from_millis(timeout_ms.max(250));
-
-    let watchdog = thread::spawn(move || {
-        let (lock, cvar) = &*watchdog_done;
-        let Ok(guard) = lock.lock() else {
-            return;
-        };
-        let (finished, _) = cvar
-            .wait_timeout_while(guard, deadline, |done| !*done)
-            .unwrap_or_else(|e| e.into_inner());
-        if !*finished {
-            watchdog_timed_out.store(true, Ordering::SeqCst);
-            kill_process_by_pid(pid);
-        }
-    });
-
-    let status = child.wait().ok()?;
-
-    {
-        let (lock, cvar) = &*done_pair;
-        if let Ok(mut done) = lock.lock() {
-            *done = true;
-            cvar.notify_all();
-        }
-    }
-    let _ = watchdog.join();
-
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-
-    if timed_out.load(Ordering::SeqCst) {
-        return None;
-    }
-
-    Some(CapturedSubprocess {
-        success: status.success(),
-        stdout,
-        stderr,
-    })
+) -> Result<Captured, String> {
+    let stdin = match stdin_file {
+        Some(tf) => StdinSource::Handle(
+            tf.open_stdio()
+                .ok_or_else(|| "cannot reopen the input file".to_string())?,
+        ),
+        None => StdinSource::Null,
+    };
+    let limits = Limits {
+        // Profiler reports are short; the candidate's own stdout is never captured here.
+        max_stdout_bytes: MAX_STDERR_BYTES,
+        ..Limits::with_timeout(timeout_ms)
+    };
+    run_supervised(cmd, stdin, capture_stdout, &limits)
 }
 
 /// Collects Peak RSS + page faults (GNU `/usr/bin/time -v` on Linux, PowerShell `.PeakWorkingSet64` on Windows),
@@ -275,16 +182,17 @@ pub(crate) fn collect_hardware_profile_with_file(
     prof.gpu_ms = gpu_ms;
     prof.vram_kb = vram_kb;
     prof.blood_budget_warnings = budget_warnings;
+    let policy = RunPolicy::for_gate2(language);
 
     if Path::new("/usr/bin/time").exists() {
-        collect_linux_gnu_time(&mut prof, binary, tmp_in, timeout_ms);
+        collect_linux_gnu_time(&mut prof, binary, tmp_in, timeout_ms, policy);
     } else if cfg!(windows)
         && let Some(rss_kb) = measure_windows_peak_rss_kb(binary, tmp_in, timeout_ms)
     {
         prof.peak_rss_kb = rss_kb;
     }
 
-    collect_linux_perf(&mut prof, binary, tmp_in, timeout_ms);
+    collect_linux_perf(&mut prof, binary, tmp_in, timeout_ms, policy);
 
     if language == Language::Blood
         && let Some(wd) = work_dir
@@ -300,11 +208,13 @@ fn collect_linux_gnu_time(
     binary: &Path,
     tmp_in: &TempInputFile,
     timeout_ms: u64,
+    policy: RunPolicy,
 ) {
-    let mut cmd = Command::new("/usr/bin/time");
-    cmd.arg("-v").arg(binary);
-    crate::oracle::apply_isolated_candidate_env(&mut cmd, false);
-    if let Some(out) = run_with_timeout(cmd, Some(tmp_in), false, timeout_ms) {
+    let cmd = SandboxedRun::new(Path::new("/usr/bin/time"), timeout_ms, policy)
+        .arg("-v")
+        .arg(binary)
+        .into_command();
+    if let Ok(out) = run_with_timeout(cmd, Some(tmp_in), false, timeout_ms) {
         for line in out.stderr.lines() {
             if line.contains("Maximum resident set size") {
                 prof.peak_rss_kb = parse_colon_u64(line).unwrap_or(0);
@@ -322,27 +232,26 @@ fn collect_linux_perf(
     binary: &Path,
     tmp_in: &TempInputFile,
     timeout_ms: u64,
+    policy: RunPolicy,
 ) {
-    let perf_bin = std::env::var_os("PATH")
-        .and_then(|paths| {
-            std::env::split_paths(&paths)
-                .map(|d| d.join("perf"))
-                .find(|p| p.is_file())
-        })
-        .unwrap_or_else(|| PathBuf::from("perf"));
-    let mut cmd = Command::new(perf_bin);
-    cmd.args([
-        "stat",
-        "-x,",
-        "-e",
-        "instructions,cycles,cache-misses,branch-misses",
-        "--",
-    ])
-    .arg(binary);
-    crate::oracle::apply_isolated_candidate_env(&mut cmd, false);
+    let Some(perf_bin) = std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|d| d.join("perf"))
+            .find(|p| p.is_file())
+    }) else {
+        return;
+    };
+    let cmd = SandboxedRun::new(&perf_bin, timeout_ms, policy)
+        .arg("stat")
+        .arg("-x,")
+        .arg("-e")
+        .arg("instructions,cycles,cache-misses,branch-misses")
+        .arg("--")
+        .arg(binary)
+        .into_command();
 
-    if let Some(out) = run_with_timeout(cmd, Some(tmp_in), false, timeout_ms)
-        && out.success
+    if let Ok(out) = run_with_timeout(cmd, Some(tmp_in), false, timeout_ms)
+        && out.status.success()
     {
         for line in out.stderr.lines() {
             let cols: Vec<&str> = line.split(',').collect();
@@ -361,6 +270,10 @@ fn collect_linux_perf(
         }
     }
 }
+
+/// `blood profile` compiles an instrumented build before it runs anything, so the time allowed
+/// for one run of the candidate is not enough on a busy machine.
+const BLOOD_PROFILE_MIN_MS: u64 = 60_000;
 
 fn read_blood_package_entry(work_dir: &Path) -> Option<String> {
     let manifest = fs::read_to_string(work_dir.join("package.blood")).ok()?;
@@ -411,13 +324,18 @@ fn collect_blood_profile_summary(
         "0",
     ]);
 
-    let out = match run_with_timeout(cmd, Some(tmp_in), true, timeout_ms) {
-        Some(o) => o,
-        None => return Some("blood profile error: timed out or failed to spawn".into()),
+    let out = match run_with_timeout(
+        cmd,
+        Some(tmp_in),
+        true,
+        timeout_ms.max(BLOOD_PROFILE_MIN_MS),
+    ) {
+        Ok(o) => o,
+        Err(e) => return Some(format!("blood profile error: {e}")),
     };
 
-    let combined = format!("{}\n{}", out.stdout, out.stderr);
-    if !out.success {
+    let combined = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), out.stderr);
+    if !out.status.success() {
         let first_err = combined
             .lines()
             .map(str::trim)
@@ -491,11 +409,11 @@ fn measure_windows_peak_rss_kb(
 
     let mut cmd = Command::new("powershell");
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps_script]);
-    let out = run_with_timeout(cmd, None, true, timeout_ms_clamped.saturating_add(2000))?;
-    if !out.success {
+    let out = run_with_timeout(cmd, None, true, timeout_ms_clamped.saturating_add(2000)).ok()?;
+    if !out.status.success() {
         return None;
     }
-    out.stdout
+    String::from_utf8_lossy(&out.stdout)
         .lines()
         .rev()
         .find_map(|l| l.trim().parse::<u64>().ok())

@@ -1,17 +1,19 @@
 #![forbid(unsafe_code)]
 
-use crate::adapters::adapter_for;
 use crate::ai_client::{
     AiConfig, RunTokenTracker, TokenUsage, generate_candidates_tracked, repair_candidate_tracked,
 };
-use crate::compiler::{
+use crate::memory::EvolutionaryMemory;
+use redforge_core::adapters::adapter_for;
+use redforge_core::compiler::{
     CompileArtifact, ToolchainStatus, cleanup_losing_candidates, compile_candidate_with_toolchain,
     gc_stale_workspace_artifacts,
 };
-use crate::contract::{CandidateProposal, Language};
-use crate::corpus::{Corpus, CorpusConfig};
-use crate::memory::EvolutionaryMemory;
-use crate::oracle::{BaselineOracle, EvalReport, Gate1Result, ScoreWeights};
+pub use redforge_core::contract::SecurityProfile;
+use redforge_core::contract::{CandidateProposal, Language, validate_repair_identity};
+use redforge_core::corpus::{Corpus, CorpusConfig};
+use redforge_core::duel::{Duel, DuelGround, proven_score};
+use redforge_core::oracle::{BaselineOracle, EvalReport, Gate1Result, ScoreWeights, Telemetry};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,32 +29,6 @@ fn default_gc_keep_window() -> u32 {
     2
 }
 
-/// Controls security boundaries during evolutionary optimization.
-/// - `Strict` (default): enforces `#![forbid(unsafe_code)]`, `-F unsafe-code`, C/C++ ASan+UBSan,
-///   Zig ReleaseSafe, Rattle proved-only, and all security invariants.
-/// - `Relaxed`: permits `unsafe` Rust / SIMD intrinsics / direct `-O3` / `ReleaseFast` for maximum
-///   throughput while still requiring 100% bit-for-bit Gate 1 SHA-256 equivalence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SecurityProfile {
-    #[default]
-    Strict,
-    Relaxed,
-}
-
-impl SecurityProfile {
-    pub fn allow_unsafe_rust(self) -> bool {
-        matches!(self, Self::Relaxed)
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Strict => "strict",
-            Self::Relaxed => "relaxed",
-        }
-    }
-}
-
 /// Controls the desired final output language after multi-language exploration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -66,6 +42,7 @@ pub enum OutputLanguage {
     #[serde(alias = "c++")]
     Cpp,
     Rattle,
+    Go,
 }
 
 impl OutputLanguage {
@@ -78,6 +55,7 @@ impl OutputLanguage {
             Self::C => Some(Language::C),
             Self::Cpp => Some(Language::Cpp),
             Self::Rattle => Some(Language::Rattle),
+            Self::Go => Some(Language::Go),
         }
     }
 
@@ -90,6 +68,7 @@ impl OutputLanguage {
             "c" => Some(Self::C),
             "cpp" | "c++" | "cxx" => Some(Self::Cpp),
             "rattle" | "rt" => Some(Self::Rattle),
+            "go" | "golang" => Some(Self::Go),
             _ => None,
         }
     }
@@ -103,6 +82,7 @@ impl OutputLanguage {
             Self::C => "c",
             Self::Cpp => "cpp",
             Self::Rattle => "rattle",
+            Self::Go => "go",
         }
     }
 }
@@ -168,6 +148,13 @@ pub struct LoopOutcome {
     pub baseline_hw_digest: String,
     pub generations: Vec<GenerationSummary>,
     pub best_score: f64,
+    /// How the champion did against the original in turns, on inputs the search never saw.
+    /// Missing when the champion is the original itself.
+    #[serde(default)]
+    pub confirmation: Option<Duel>,
+    /// Finalists that did not hold up in their duel, and why.
+    #[serde(default)]
+    pub discarded_finalists: Vec<String>,
     pub best_language: Language,
     pub best_source_path: Option<PathBuf>,
     pub best_source_code: Option<String>,
@@ -224,6 +211,15 @@ struct BeamEntry {
     source_path: Option<PathBuf>,
     work_dir: Option<PathBuf>,
     hw_digest: String,
+    /// What a duel needs; the original has none.
+    build: Option<Build>,
+}
+
+#[derive(Debug, Clone)]
+struct Build {
+    checked_bin: PathBuf,
+    release_bin: PathBuf,
+    telemetry: Telemetry,
 }
 
 struct PreparedCandidate {
@@ -233,29 +229,6 @@ struct PreparedCandidate {
     gate1: Gate1Result,
     repair_attempts: u32,
     created_dirs: Vec<PathBuf>,
-}
-
-/// Validates that a repaired candidate preserves exact `(id, language, backend)` identity
-/// so the LLM cannot silently drift from Blood to Rust or switch backends mid-repair.
-pub fn validate_repair_identity(
-    original: &CandidateProposal,
-    repaired: &CandidateProposal,
-) -> Result<(), String> {
-    if repaired.id != original.id
-        || repaired.language != original.language
-        || repaired.backend != original.backend
-    {
-        return Err(format!(
-            "repair drifted identity: expected ({}, {:?}, {:?}), got ({}, {:?}, {:?})",
-            original.id,
-            original.language,
-            original.backend,
-            repaired.id,
-            repaired.language,
-            repaired.backend
-        ));
-    }
-    Ok(())
 }
 
 pub fn run_evolution_loop(cfg: &LoopConfig, ai_cfg: &AiConfig) -> Result<LoopOutcome, String> {
@@ -370,7 +343,9 @@ where
         source_path: Some(cfg.baseline_source.clone()),
         work_dir: Some(base_dir),
         hw_digest: baseline_hw_digest.clone(),
+        build: None,
     }];
+    let original = beam[0].clone();
     let mut best_for_output_lang: Option<BeamEntry> = cfg
         .output_language
         .target_lang()
@@ -505,6 +480,9 @@ where
             }
             OutputLanguage::Rattle => {
                 "Target output language: RATTLE (intermediate cross-language exploration allowed; final champion MUST be optimized Rattle)"
+            }
+            OutputLanguage::Go => {
+                "Target output language: GO (intermediate cross-language exploration allowed; final champion MUST be optimized Go)"
             }
         };
 
@@ -893,6 +871,11 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                     source_path: Some(prep.src_file.clone()),
                     work_dir: Some(prep.artifact.work_dir.clone()),
                     hw_digest: digest,
+                    build: Some(Build {
+                        checked_bin: prep.artifact.gate1_binary().to_path_buf(),
+                        release_bin: prep.artifact.binary_path.clone(),
+                        telemetry: tel.clone(),
+                    }),
                 };
                 if let Some(req) = cfg.output_language.target_lang()
                     && entry.lang == req
@@ -980,15 +963,16 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
         }
     }
 
-    let best = cfg
-        .output_language
-        .target_lang()
-        .and_then(|req| {
-            best_for_output_lang
-                .as_ref()
-                .or_else(|| beam.iter().find(|b| b.lang == req))
-        })
-        .unwrap_or(&beam[0]);
+    let wanted = cfg.output_language.target_lang();
+    let finalists: Vec<&BeamEntry> = match wanted {
+        Some(req) => best_for_output_lang
+            .iter()
+            .chain(beam.iter().filter(|b| b.lang == req))
+            .collect(),
+        None => beam.iter().collect(),
+    };
+    let confirmed = confirm_champion(cfg, &oracle, &original, &finalists)?;
+    let best = &confirmed.entry;
     let outcome = LoopOutcome {
         target_name: cfg.target_name.clone(),
         toolchain,
@@ -999,6 +983,8 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
         baseline_hw_digest,
         generations: history,
         best_score: best.score,
+        confirmation: confirmed.duel,
+        discarded_finalists: confirmed.discarded,
         best_language: best.lang,
         best_source_path: best.source_path.clone(),
         best_source_code: Some(best.code.clone()),
@@ -1007,6 +993,78 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
     };
     emit(ProgressEvent::Completed(outcome.clone()));
     Ok(outcome)
+}
+
+struct Confirmed {
+    entry: BeamEntry,
+    duel: Option<Duel>,
+    discarded: Vec<String>,
+}
+
+/// Takes the finalists from best to worst and returns the first one that still verifies and still
+/// beats the original on fresh inputs. The original wins when none does, except when the user
+/// asked for another language: there, a verified translation is the point even without a gain.
+fn confirm_champion(
+    cfg: &LoopConfig,
+    oracle: &BaselineOracle,
+    original: &BeamEntry,
+    finalists: &[&BeamEntry],
+) -> Result<Confirmed, String> {
+    let translation = cfg
+        .output_language
+        .target_lang()
+        .is_some_and(|wanted| wanted != original.lang);
+    let mut discarded = Vec::new();
+    let mut ground = None;
+    for &finalist in finalists {
+        let Some(build) = &finalist.build else {
+            break;
+        };
+        let ground = match &mut ground {
+            Some(ground) => ground,
+            empty => empty.insert(DuelGround::prepare(
+                &oracle.binary_path,
+                original.lang,
+                &cfg.corpus,
+                cfg.bench_runs,
+                cfg.timeout_ms,
+            )?),
+        };
+        let result = ground.duel(
+            &build.checked_bin,
+            &build.release_bin,
+            finalist.lang,
+            !cfg.security_profile.allow_unsafe_rust(),
+        );
+        let label = finalist.lang.as_str();
+        match result {
+            Ok(duel) => {
+                let score = proven_score(
+                    &oracle.baseline_telemetry,
+                    &build.telemetry,
+                    &duel,
+                    &cfg.weights,
+                );
+                if score > 0.0 || translation {
+                    return Ok(Confirmed {
+                        entry: BeamEntry {
+                            score,
+                            ..finalist.clone()
+                        },
+                        duel: Some(duel),
+                        discarded,
+                    });
+                }
+                discarded.push(format!("{label}: no gain beyond the noise ({duel})"));
+            }
+            Err(reason) => discarded.push(format!("{label}: {reason}")),
+        }
+    }
+    Ok(Confirmed {
+        entry: original.clone(),
+        duel: None,
+        discarded,
+    })
 }
 
 pub fn save_outcome_json(outcome: &LoopOutcome, out_path: &Path) -> Result<(), String> {
