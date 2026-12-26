@@ -2,21 +2,26 @@
 
 use clap::{Parser, Subcommand};
 use redforge_core::adapters::adapter_for;
-use redforge_core::ai_client::AiConfig;
-use redforge_core::arena::{ArenaConfig, run_arena, save_arena_json, save_arena_markdown};
+use redforge_core::arena::{ArenaConfig, ArenaReport, save_arena_json, save_arena_markdown};
 use redforge_core::compiler::{ToolchainStatus, clean_workspace, compile_candidate_with_toolchain};
-use redforge_core::contract::{Backend, Language, validate_source};
+use redforge_core::contract::{Backend, Language, SecurityProfile, validate_source};
 use redforge_core::corpus::{Corpus, CorpusConfig, CorpusProfile};
-use redforge_core::loop_engine::{
-    LoopConfig, OutputLanguage, ProgressEvent, SecurityProfile, run_evolution_loop_cancellable,
-    save_outcome_json,
-};
-use redforge_core::mcp::run_mcp_stdio_server;
-use redforge_core::memory::EvolutionaryMemory;
 use redforge_core::oracle::{BaselineOracle, ScoreWeights};
 use redforge_core::sandbox::sandbox_status;
+#[cfg(feature = "ai")]
+use redforge_evolve::ai_client::AiConfig;
+#[cfg(feature = "ai")]
+use redforge_evolve::loop_engine::{
+    LoopConfig, OutputLanguage, ProgressEvent, run_evolution_loop_cancellable, save_outcome_json,
+};
+#[cfg(feature = "ai")]
+use redforge_evolve::mcp::run_mcp_stdio_server;
+#[cfg(feature = "ai")]
+use redforge_evolve::memory::EvolutionaryMemory;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "ai")]
 use std::sync::Arc;
+#[cfg(feature = "ai")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Parser)]
@@ -36,6 +41,7 @@ enum Commands {
     /// Detect Rust, Forge, Blood, Zig, Clang/GCC, Rattle, perf, GNU time, and Windows RSS support
     Doctor,
     /// Run the evolutionary cross-language verification and optimization loop
+    #[cfg(feature = "ai")]
     Evolve {
         #[arg(long)]
         target: PathBuf,
@@ -187,6 +193,7 @@ enum Commands {
         keep_shared_cache: bool,
     },
     /// Ingest PR / CodeRabbit review comments (JSON file or GitHub PR via `gh`) into SQLite memory across 12 security/systems categories
+    #[cfg(feature = "ai")]
     IngestReviews {
         /// Local JSON file containing PR / CodeRabbit review comments
         #[arg(long)]
@@ -206,6 +213,7 @@ enum Commands {
         no_anonymize: bool,
     },
     /// Inspect verified optimization rules and dead ends stored in SQLite memory
+    #[cfg(feature = "ai")]
     Memory {
         #[arg(long, default_value = "redforge_memory.db")]
         db: PathBuf,
@@ -213,6 +221,7 @@ enum Commands {
         limit: usize,
     },
     /// Start MCP (Model Context Protocol) JSON-RPC stdio server for Antigravity / IDE agents
+    #[cfg(feature = "ai")]
     Mcp {
         #[arg(long, default_value = "redforge_memory.db")]
         db: PathBuf,
@@ -271,6 +280,33 @@ fn parse_arena_entry(spec: &str) -> Result<(Language, Option<Backend>, PathBuf),
     let path = PathBuf::from(spec);
     let lang = Language::from_path(Path::new(spec));
     Ok((lang, None, path))
+}
+
+#[cfg(feature = "ai")]
+fn run_arena(
+    cfg: &ArenaConfig,
+    entries: &[(Language, Option<Backend>, PathBuf)],
+    dry_run: bool,
+    candidates_file: Option<PathBuf>,
+) -> Result<ArenaReport, String> {
+    let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
+    redforge_evolve::arena::run_arena(cfg, &ai_cfg, entries)
+}
+
+#[cfg(not(feature = "ai"))]
+fn run_arena(
+    cfg: &ArenaConfig,
+    entries: &[(Language, Option<Backend>, PathBuf)],
+    dry_run: bool,
+    candidates_file: Option<PathBuf>,
+) -> Result<ArenaReport, String> {
+    if entries.is_empty() && candidates_file.is_none() && !dry_run {
+        return Err(
+            "this build has no `ai` module to write candidates: pass --entry or --candidates-file"
+                .to_string(),
+        );
+    }
+    redforge_core::arena::run_arena(cfg, entries, candidates_file.as_deref(), None)
 }
 
 /// Says on stderr when candidates will run with less isolation than the documentation promises.
@@ -372,8 +408,7 @@ fn main() {
                 },
                 weights: ScoreWeights::default(),
             };
-            let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
-            match run_arena(&arena_cfg, &ai_cfg, &source_entries) {
+            match run_arena(&arena_cfg, &source_entries, dry_run, candidates_file) {
                 Ok(report) => {
                     println!("{}", report.to_markdown());
                     if let Some(p) = report_json
@@ -396,6 +431,7 @@ fn main() {
                 }
             }
         }
+        #[cfg(feature = "ai")]
         Commands::Evolve {
             target,
             name,
@@ -747,6 +783,7 @@ fn main() {
             });
             println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
         }
+        #[cfg(feature = "ai")]
         Commands::IngestReviews {
             file,
             repo,
@@ -757,9 +794,9 @@ fn main() {
         } => {
             let anonymize = !no_anonymize;
             let res = if let Some(path) = file {
-                redforge_core::review_ingest::ingest_reviews_file(&path, &db, &target, anonymize)
+                redforge_evolve::review_ingest::ingest_reviews_file(&path, &db, &target, anonymize)
             } else if let (Some(r), Some(num)) = (repo, pr) {
-                redforge_core::review_ingest::ingest_github_pr_reviews(
+                redforge_evolve::review_ingest::ingest_github_pr_reviews(
                     &r, num, &db, &target, anonymize,
                 )
             } else {
@@ -778,6 +815,7 @@ fn main() {
                 }
             }
         }
+        #[cfg(feature = "ai")]
         Commands::Memory { db, limit } => match EvolutionaryMemory::open(&db) {
             Ok(mem) => {
                 let rules = mem.top_rules(limit).unwrap_or_default();
@@ -866,6 +904,7 @@ fn main() {
                 }
             }
         }
+        #[cfg(feature = "ai")]
         Commands::Mcp { db } => {
             if let Err(e) = run_mcp_stdio_server(db) {
                 eprintln!("MCP server error: {e}");

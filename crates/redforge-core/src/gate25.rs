@@ -15,9 +15,8 @@
 use crate::compiler::{
     ToolchainStatus, count_compiler_warnings, probe_forge, strip_secret_env_vars,
 };
-use crate::contract::{Backend, CandidateProposal, Language, validate_candidate};
+use crate::contract::{Backend, CandidateProposal, Language, SecurityProfile, validate_candidate};
 use crate::corpus::{Corpus, CorpusConfig};
-use crate::loop_engine::SecurityProfile;
 use crate::oracle::{BaselineOracle, ScoreWeights};
 use crate::sandbox::{RunPolicy, SandboxedRun, sandbox_status};
 use crate::supervisor::{Limits, StdinSource, run_supervised};

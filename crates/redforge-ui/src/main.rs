@@ -3,16 +3,16 @@
 use eframe::egui::{
     self, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, RichText, Stroke,
 };
-use redforge_core::ai_client::AiConfig;
 use redforge_core::compiler::{ToolchainStatus, clean_workspace};
 use redforge_core::contract::Language;
 use redforge_core::corpus::{CorpusConfig, CorpusProfile};
-use redforge_core::loop_engine::{
+use redforge_core::oracle::ScoreWeights;
+use redforge_evolve::ai_client::AiConfig;
+use redforge_evolve::loop_engine::{
     EvaluatedCandidate, GenerationSummary, LoopConfig, LoopOutcome, OutputLanguage, ProgressEvent,
     SecurityProfile, run_evolution_loop_cancellable,
 };
-use redforge_core::memory::{DeadEnd, EvolutionaryMemory, LearnedRule};
-use redforge_core::oracle::ScoreWeights;
+use redforge_evolve::memory::{DeadEnd, EvolutionaryMemory, LearnedRule};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

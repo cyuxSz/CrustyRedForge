@@ -1,14 +1,15 @@
 #![forbid(unsafe_code)]
 
-use crate::adapters::adapter_for;
 use crate::ai_client::AiConfig;
-use crate::arena::{ArenaConfig, run_arena};
-use crate::compiler::{ToolchainStatus, clean_workspace, compile_candidate_with_toolchain};
-use crate::contract::{Backend, CandidateProposal, Language, validate_candidate};
-use crate::corpus::{Corpus, CorpusConfig, CorpusProfile};
+use crate::arena::run_arena;
 use crate::loop_engine::{LoopConfig, run_evolution_loop};
 use crate::memory::EvolutionaryMemory;
-use crate::oracle::{BaselineOracle, ScoreWeights, sha256_hex};
+use redforge_core::adapters::adapter_for;
+use redforge_core::arena::ArenaConfig;
+use redforge_core::compiler::{ToolchainStatus, clean_workspace, compile_candidate_with_toolchain};
+use redforge_core::contract::{Backend, CandidateProposal, Language, validate_candidate};
+use redforge_core::corpus::{Corpus, CorpusConfig, CorpusProfile};
+use redforge_core::oracle::{BaselineOracle, ScoreWeights, sha256_hex};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
@@ -414,8 +415,8 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                     .and_then(Value::as_str)
                     .unwrap_or("strict")
                 {
-                    "relaxed" => crate::loop_engine::SecurityProfile::Relaxed,
-                    _ => crate::loop_engine::SecurityProfile::Strict,
+                    "relaxed" => redforge_core::contract::SecurityProfile::Relaxed,
+                    _ => redforge_core::contract::SecurityProfile::Strict,
                 },
                 output_language: crate::loop_engine::OutputLanguage::from_str_opt(
                     args.get("output_lang")
@@ -465,8 +466,8 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 .and_then(Value::as_str)
                 .unwrap_or("strict")
             {
-                "relaxed" => crate::loop_engine::SecurityProfile::Relaxed,
-                _ => crate::loop_engine::SecurityProfile::Strict,
+                "relaxed" => redforge_core::contract::SecurityProfile::Relaxed,
+                _ => redforge_core::contract::SecurityProfile::Strict,
             };
             let corpus_profile = match args
                 .get("corpus_profile")
@@ -592,8 +593,8 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 .and_then(Value::as_str)
                 .unwrap_or("strict")
             {
-                "relaxed" => crate::loop_engine::SecurityProfile::Relaxed,
-                _ => crate::loop_engine::SecurityProfile::Strict,
+                "relaxed" => redforge_core::contract::SecurityProfile::Relaxed,
+                _ => redforge_core::contract::SecurityProfile::Strict,
             };
             let corpus_profile = match args
                 .get("corpus_profile")
@@ -615,7 +616,7 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             let seq = MCP_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
-            let cfg = crate::gate25::Gate25Config {
+            let cfg = redforge_core::gate25::Gate25Config {
                 target_name,
                 source_path: PathBuf::from(src_path),
                 workspace_dir: PathBuf::from(format!(
@@ -635,7 +636,7 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 weights: ScoreWeights::default(),
                 enable_pgo,
             };
-            match crate::gate25::run_gate25_sweep(&cfg) {
+            match redforge_core::gate25::run_gate25_sweep(&cfg) {
                 Ok(report) => {
                     let markdown = report.to_markdown();
                     json!({ "report": report, "markdown": markdown })

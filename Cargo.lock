@@ -2655,6 +2655,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "redforge-core",
+ "redforge-evolve",
  "serde_json",
 ]
 
@@ -2662,12 +2663,22 @@ dependencies = [
 name = "redforge-core"
 version = "1.6.0"
 dependencies = [
- "chrono",
  "hex",
- "rusqlite",
  "serde",
  "serde_json",
  "sha2",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "redforge-evolve"
+version = "1.6.0"
+dependencies = [
+ "chrono",
+ "redforge-core",
+ "rusqlite",
+ "serde",
+ "serde_json",
  "thiserror 2.0.24",
  "ureq",
 ]
@@ -2679,6 +2690,7 @@ dependencies = [
  "eframe",
  "egui",
  "redforge-core",
+ "redforge-evolve",
 ]
 
 [[package]]
