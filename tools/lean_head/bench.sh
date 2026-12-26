@@ -47,6 +47,12 @@ for round in 1 2 3; do
   run "lean-$round" --every 5 --head lean --k 8 --dirs "$tmp/dirs"
   run "lean-rows8-$round" --every 5 --head lean --kernel rows8 --k 8 --dirs "$tmp/dirs"
 done
+table "What stays in the file" | tee -a "$report"
+for round in 1 2; do
+  run "ram-embd-$round" --every 5 --head ram --embd disk --kernel rows8
+  run "lean-layers-$round" --every 5 --head lean --layers disk --kernel rows8 --k 8 --dirs "$tmp/dirs"
+  run "ram-all-$round" --every 5 --head stream --embd disk --layers disk --kernel rows8
+done
 if [ -x target/native/release/examples/lean_head ]; then
   table "The same, compiled for this CPU (target-cpu=native)" | tee -a "$report"
   portable=$bin
@@ -76,8 +82,8 @@ for f in "$tmp"/ram-* "$tmp"/lean-*; do same ram-1 "$(basename "$f")"; done
 # Opt-in, because it drops the machine's page cache and needs sudo.
 if [ "${LEAN_HEAD_CEILING:-0}" = 1 ] && command -v systemd-run > /dev/null && sudo -n true 2> /dev/null; then
   { echo; echo "## Under a memory ceiling (cgroup MemoryMax, page cache included, no swap)"; echo; echo "$head_row"; echo "$rule"; } | tee -a "$report"
-  for mb in 460 380; do
-    for h in "ram" "ram --embd disk" "lean"; do
+  for mb in 460 380 260 160 80; do
+    for h in "ram --embd disk" "lean" "lean --layers disk" "stream --embd disk --layers disk"; do
       echo "Ceiling $mb MiB, head $h:" | tee -a "$report"
       echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
       sudo systemd-run --quiet --pipe --wait --collect --uid="$(id -u)" --working-directory="$PWD" \
