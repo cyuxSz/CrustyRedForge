@@ -89,6 +89,9 @@ impl ArenaReport {
     /// Entries that did not produce a verified result, with the reason. Empty when every
     /// language compiled, ran and matched the oracle.
     pub fn failures(&self) -> Vec<String> {
+        if self.entries.is_empty() {
+            return vec!["the arena had no entries to verify".into()];
+        }
         self.entries
             .iter()
             .filter(|e| !e.gate1_passed)

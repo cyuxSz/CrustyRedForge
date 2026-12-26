@@ -157,7 +157,7 @@ fn detect() -> Sandbox {
             Err(why) => (
                 None,
                 Some(format!(
-                    "bubblewrap is installed but cannot start ({why}); on Ubuntu 24.04 AppArmor may be blocking user namespaces"
+                    "bubblewrap is installed but cannot start ({why}); on Ubuntu 24.04 this is usually AppArmor, see kernel.apparmor_restrict_unprivileged_userns"
                 )),
             ),
         },
