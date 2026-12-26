@@ -1,7 +1,7 @@
 //! Greedy decoding of `tools/lean_head/prompts.tsv` with the LM head in RAM or left on disk.
 //!
 //! `lean_head MODEL PROMPTS [--head ram|lean] [--kernel swar|wide] [--dirs FILE] [--k N]
-//!  [--threads N] [--save-dirs FILE] [--tokens OUT] [--limit N]`
+//!  [--threads N] [--save-dirs FILE] [--tokens OUT] [--every N]`
 //!
 //! One process per configuration, so the RSS figures belong to it alone. `--save-dirs` computes
 //! the directions from a built-in text and exits; the file only changes speed, never the tokens.
@@ -77,7 +77,7 @@ fn main() -> Res<()> {
     let lean = get("--head", "ram") == "lean";
     let k: usize = get("--k", "8").parse()?;
     let threads: usize = get("--threads", "0").parse()?;
-    let limit: usize = get("--limit", "1000").parse()?;
+    let every: usize = get("--every", "1").parse::<usize>()?.max(1);
     let wide = CpuWideBackend;
     let swar = CpuSwarBackend;
     let backend: &dyn ComputeBackend = match get("--kernel", "swar").as_str() {
@@ -141,7 +141,7 @@ fn main() -> Res<()> {
     let io0 = disk_reads();
     let wall = Instant::now();
     with_pool(threads, |pool| -> Res<()> {
-        for line in text.lines().take(limit) {
+        for line in text.lines().step_by(every) {
             let mut f = line.splitn(3, '\t');
             let (kind, n) = (f.next().unwrap_or(""), f.next().unwrap_or("0"));
             let n: usize = n.parse()?;

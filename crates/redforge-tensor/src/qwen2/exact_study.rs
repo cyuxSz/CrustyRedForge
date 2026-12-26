@@ -343,6 +343,9 @@ fn real_exact_study() {
     for (pi, text) in CALIB.iter().chain(&HELD).enumerate() {
         prev.iter_mut().for_each(|p| *p = None);
         let mut obs = |l: usize, s: usize, x: &mut [f32]| {
+            if s > 3 {
+                return;
+            }
             let q = quantize_row_q8_0(x);
             let e = &mut st[l * 4 + s];
             for b in &q {

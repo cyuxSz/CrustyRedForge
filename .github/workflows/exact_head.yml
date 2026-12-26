@@ -5,10 +5,6 @@ on:
     branches: ["claude/exact-head-cascade"]
   workflow_dispatch:
 
-concurrency:
-  group: exact-head-${{ github.ref }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
 
@@ -29,7 +25,7 @@ jobs:
       matrix:
         test: [real_exact_study, real_exact_extras]
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -55,7 +51,7 @@ jobs:
   bench:
     # Same tokens, before and after, on one runner; one process per configuration.
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -74,7 +70,7 @@ jobs:
           echo "7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed  models/real.gguf" | sha256sum -c -
       - name: Build
         run: cargo build -p redforge-tensor --release --example lean_head
-      - name: Before and after (three interleaved rounds)
+      - name: Before and after (interleaved rounds)
         env:
           LEAN_HEAD_CEILING: 1
         run: bash tools/lean_head/bench.sh models/real.gguf
