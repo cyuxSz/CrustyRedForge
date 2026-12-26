@@ -741,14 +741,128 @@ pub struct Qwen2Model {
 /// sequences that share a prompt keep its K and V once instead of N times.
 pub struct KvCache {
     /// Positions `base..max_len`, `kv_dim` values each, per layer.
-    k: Vec<Vec<f32>>,
-    v: Vec<Vec<f32>>,
+    k: Vec<KvBuf>,
+    v: Vec<KvBuf>,
+    format: KvFormat,
     prefix: Option<Arc<KvCache>>,
     kv_dim: usize,
     /// First position stored in `k`/`v` (the prefix length).
     base: usize,
     max_len: usize,
     pub len: usize,
+}
+
+/// How the KV cache stores K and V.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvFormat {
+    /// Exact (the default).
+    F32,
+    /// Half the memory. **Lossy**: each value is rounded to the nearest `f16` (saturating at
+    /// ±65504), so logits can change. An option, off by default.
+    F16,
+}
+
+enum KvBuf {
+    F32(Vec<f32>),
+    F16(Vec<u16>),
+}
+
+impl KvBuf {
+    fn new(format: KvFormat, n: usize) -> Self {
+        match format {
+            KvFormat::F32 => Self::F32(vec![0.0; n]),
+            KvFormat::F16 => Self::F16(vec![0; n]),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::F32(b) => b.len() * 4,
+            Self::F16(b) => b.len() * 2,
+        }
+    }
+
+    fn write(&mut self, at: usize, src: &[f32]) {
+        match self {
+            Self::F32(b) => b[at..at + src.len()].copy_from_slice(src),
+            Self::F16(b) => {
+                for (d, x) in b[at..at + src.len()].iter_mut().zip(src) {
+                    *d = f32_to_f16_rne(*x);
+                }
+            }
+        }
+    }
+
+    fn run(&self, n: usize) -> KvRun<'_> {
+        match self {
+            Self::F32(b) => KvRun::F32(&b[..n]),
+            Self::F16(b) => KvRun::F16(&b[..n]),
+        }
+    }
+}
+
+/// A run of stored K or V values.
+#[derive(Clone, Copy)]
+enum KvRun<'a> {
+    F32(&'a [f32]),
+    F16(&'a [u16]),
+}
+
+impl<'a> KvRun<'a> {
+    /// Values `at..at + len`: borrowed for `F32`, decoded into `tmp` for `F16`.
+    fn slice<'b>(&self, at: usize, len: usize, tmp: &'b mut [f32]) -> &'b [f32]
+    where
+        'a: 'b,
+    {
+        match *self {
+            Self::F32(b) => &b[at..at + len],
+            Self::F16(b) => {
+                for (d, h) in tmp[..len].iter_mut().zip(&b[at..at + len]) {
+                    *d = f16_to_f32(*h);
+                }
+                &tmp[..len]
+            }
+        }
+    }
+}
+
+/// `f32` to IEEE binary16, rounding to nearest even. Finite values past ±65504 saturate to it,
+/// infinities stay infinite and NaN stays NaN.
+pub fn f32_to_f16_rne(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xFF) as i32;
+    let mant = b & 0x007F_FFFF;
+    if exp == 0xFF {
+        return sign | if mant != 0 { 0x7E00 } else { 0x7C00 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7BFF;
+    }
+    let (m, shift) = if e > 0 {
+        (mant, 13u32)
+    } else {
+        (mant | 0x0080_0000, (14 - e) as u32)
+    };
+    if shift > 24 {
+        return sign;
+    }
+    let half = 1u32 << (shift - 1);
+    let rest = m & ((1u32 << shift) - 1);
+    let mut q = m >> shift;
+    if rest > half || (rest == half && q & 1 == 1) {
+        q += 1;
+    }
+    if e > 0 {
+        let v = ((e as u32) << 10) + q;
+        if v >= 0x7C00 {
+            return sign | 0x7BFF;
+        }
+        sign | v as u16
+    } else {
+        sign | q as u16
+    }
 }
 
 impl KvCache {
@@ -773,9 +887,11 @@ impl KvCache {
         }
         let per_layer = kv_dim.checked_mul(extra).ok_or("cache size overflow")?;
         let layers = prefix.k.len();
+        let format = prefix.format;
         Ok(KvCache {
-            k: vec![vec![0.0; per_layer]; layers],
-            v: vec![vec![0.0; per_layer]; layers],
+            k: (0..layers).map(|_| KvBuf::new(format, per_layer)).collect(),
+            v: (0..layers).map(|_| KvBuf::new(format, per_layer)).collect(),
+            format,
             prefix: Some(Arc::clone(prefix)),
             kv_dim,
             base: prefix.len,
@@ -786,7 +902,11 @@ impl KvCache {
 
     /// Bytes of K and V stored in this cache, not counting a shared prefix.
     pub fn own_bytes(&self) -> usize {
-        self.k.iter().chain(&self.v).map(|l| l.len() * 4).sum()
+        self.k.iter().chain(&self.v).map(KvBuf::bytes).sum()
+    }
+
+    pub fn format(&self) -> KvFormat {
+        self.format
     }
 
     /// Calls `f(k, v, n)` for each stored run of positions `0..upto`, oldest first, where `k`
@@ -796,14 +916,14 @@ impl KvCache {
         li: usize,
         upto: usize,
         kv_dim: usize,
-        f: &mut impl FnMut(&[f32], &[f32], usize),
+        f: &mut impl FnMut(KvRun<'_>, KvRun<'_>, usize),
     ) {
         if let Some(p) = &self.prefix {
             p.runs(li, upto.min(self.base), kv_dim, f);
         }
         if upto > self.base {
             let n = upto - self.base;
-            f(&self.k[li][..n * kv_dim], &self.v[li][..n * kv_dim], n);
+            f(self.k[li].run(n * kv_dim), self.v[li].run(n * kv_dim), n);
         }
     }
 }
@@ -971,8 +1091,8 @@ impl Qwen2Model {
         self.rope(q, c.n_head, pos);
         self.rope(k, c.n_kv_head, pos);
         let at = pos - cache.base;
-        cache.k[li][at * kv_dim..(at + 1) * kv_dim].copy_from_slice(k);
-        cache.v[li][at * kv_dim..(at + 1) * kv_dim].copy_from_slice(v);
+        cache.k[li].write(at * kv_dim, k);
+        cache.v[li].write(at * kv_dim, v);
     }
 
     /// Causal grouped-query attention of query `q` at `pos` over cache positions `0..=pos`.
@@ -991,6 +1111,7 @@ impl Qwen2Model {
         let scale = 1.0 / (c.head_dim as f32).sqrt();
         let scores = &mut scores[..=pos];
         let hd = c.head_dim;
+        let mut tmp = vec![0.0f32; hd];
         for hh in 0..c.n_head {
             let kvh = hh / group;
             let qh = &q[hh * hd..(hh + 1) * hd];
@@ -998,7 +1119,7 @@ impl Qwen2Model {
             let mut t = 0;
             cache.runs(li, pos + 1, kv_dim, &mut |ks, _, n| {
                 for j in 0..n {
-                    let kt = &ks[j * kv_dim + kvh * hd..][..hd];
+                    let kt = ks.slice(j * kv_dim + kvh * hd, hd, &mut tmp);
                     let s = qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale;
                     scores[t] = s;
                     max = max.max(s);
@@ -1016,7 +1137,7 @@ impl Qwen2Model {
             cache.runs(li, pos + 1, kv_dim, &mut |_, vs, n| {
                 for j in 0..n {
                     let p = scores[t] / sum;
-                    let vt = &vs[j * kv_dim + kvh * hd..][..hd];
+                    let vt = vs.slice(j * kv_dim + kvh * hd, hd, &mut tmp);
                     for (a, b) in out.iter_mut().zip(vt) {
                         *a += p * b;
                     }
@@ -1286,10 +1407,20 @@ impl Qwen2Model {
     }
 
     pub fn new_cache(&self, max_len: usize) -> KvCache {
+        self.new_cache_with(max_len, KvFormat::F32)
+    }
+
+    /// A cache that stores K and V as `format` ([`KvFormat::F16`] is lossy; see there).
+    pub fn new_cache_with(&self, max_len: usize, format: KvFormat) -> KvCache {
         let kv = self.cfg.n_kv_head * self.cfg.head_dim * max_len;
         KvCache {
-            k: vec![vec![0.0; kv]; self.cfg.n_layer],
-            v: vec![vec![0.0; kv]; self.cfg.n_layer],
+            k: (0..self.cfg.n_layer)
+                .map(|_| KvBuf::new(format, kv))
+                .collect(),
+            v: (0..self.cfg.n_layer)
+                .map(|_| KvBuf::new(format, kv))
+                .collect(),
+            format,
             prefix: None,
             kv_dim: self.cfg.n_kv_head * self.cfg.head_dim,
             base: 0,
@@ -2167,8 +2298,12 @@ mod tests {
             assert_eq!(bits(&pre), bits(&last));
             assert_eq!(c2.len, toks.len());
             for li in 0..m.cfg.n_layer {
-                assert_eq!(bits(&c1.k[li][..7 * 32]), bits(&c2.k[li][..7 * 32]));
-                assert_eq!(bits(&c1.v[li][..7 * 32]), bits(&c2.v[li][..7 * 32]));
+                let f = |b: &KvBuf| match b {
+                    KvBuf::F32(v) => bits(&v[..7 * 32]),
+                    KvBuf::F16(_) => unreachable!(),
+                };
+                assert_eq!(f(&c1.k[li]), f(&c2.k[li]));
+                assert_eq!(f(&c1.v[li]), f(&c2.v[li]));
             }
             assert_eq!(bits(&m.forward(2, &mut c2, path).unwrap()), bits(&next1));
             with_pool(3, |pool| {
@@ -2552,6 +2687,78 @@ mod tests {
         assert!(fresh.stream_embedding(&g, Cursor::new(bytes)).is_err());
     }
 
+    #[test]
+    fn f16_rounding_is_nearest_even_and_saturates() {
+        // Every finite f16 survives the round trip.
+        for h in 0u16..=0xFFFF {
+            let exp = (h >> 10) & 0x1F;
+            if exp == 0x1F {
+                continue;
+            }
+            assert_eq!(f32_to_f16_rne(f16_to_f32(h)), h, "{h:#06x}");
+        }
+        // Halfway between 1.0 and the next f16 rounds to even (down); just past it rounds up.
+        let one = f16_to_f32(0x3C00);
+        let next = f16_to_f32(0x3C01);
+        let mid = (one + next) / 2.0;
+        assert_eq!(f32_to_f16_rne(mid), 0x3C00);
+        assert_eq!(f32_to_f16_rne(f32::from_bits(mid.to_bits() + 1)), 0x3C01);
+        let mid_up = (next + f16_to_f32(0x3C02)) / 2.0;
+        assert_eq!(f32_to_f16_rne(mid_up), 0x3C02);
+        // Saturation, infinities, NaN, signed zero and underflow.
+        assert_eq!(f32_to_f16_rne(1.0e6), 0x7BFF);
+        assert_eq!(f32_to_f16_rne(-1.0e6), 0xFBFF);
+        assert_eq!(f32_to_f16_rne(65520.0), 0x7BFF);
+        assert_eq!(f32_to_f16_rne(f32::INFINITY), 0x7C00);
+        assert_eq!(f32_to_f16_rne(f32::NEG_INFINITY), 0xFC00);
+        assert!(f16_to_f32(f32_to_f16_rne(f32::NAN)).is_nan());
+        assert_eq!(f32_to_f16_rne(-0.0), 0x8000);
+        assert_eq!(f32_to_f16_rne(1.0e-10), 0);
+        // Relative error of normal values is at most 2^-11.
+        let mut rng = Rng(9);
+        for _ in 0..10_000 {
+            let x = rng.f() * 1000.0;
+            if x.abs() < 1.0e-4 {
+                continue;
+            }
+            let y = f16_to_f32(f32_to_f16_rne(x));
+            assert!(((y - x) / x).abs() <= 1.0 / 2048.0 + 1e-7, "{x} -> {y}");
+        }
+    }
+
+    #[test]
+    fn f16_kv_cache_halves_memory_keeps_logits_close_and_f32_stays_exact() {
+        let (m, _) = load_tiny();
+        let be = CpuSwarBackend;
+        let ids = [5usize, 17, 33, 2, 64, 90, 11, 40];
+        for path in [Path::Reference, Path::Optimized(&be)] {
+            let mut c32 = m.new_cache_with(ids.len(), KvFormat::F32);
+            let mut c16 = m.new_cache_with(ids.len(), KvFormat::F16);
+            let mut d = m.new_cache(ids.len());
+            assert_eq!(c16.format(), KvFormat::F16);
+            assert_eq!(c16.own_bytes() * 2, c32.own_bytes());
+            for t in ids {
+                let a = m.forward(t, &mut c32, path).unwrap();
+                let b = m.forward(t, &mut c16, path).unwrap();
+                let e = m.forward(t, &mut d, path).unwrap();
+                assert_eq!(a, e, "F32 is the default and exact");
+                let scale = a.iter().fold(0f32, |x, v| x.max(v.abs()));
+                let max_err = a
+                    .iter()
+                    .zip(&b)
+                    .fold(0f32, |x, (p, q)| x.max((p - q).abs()));
+                // Same tolerance as the other tiny-model checks (random weights amplify noise).
+                assert!(max_err <= 0.05 * scale, "{max_err} vs scale {scale}");
+                assert!(b.iter().all(|v| v.is_finite()));
+            }
+            // A fork keeps the prefix's format, and prefill works on it.
+            let shared = Arc::new(c16);
+            let mut f = KvCache::fork(&shared, 2).unwrap();
+            assert_eq!(f.format(), KvFormat::F16);
+            m.prefill(&[1, 2], &mut f, path, None).unwrap();
+        }
+    }
+
     /// Real model run: `models/real.gguf` (Qwen2.5-0.5B-Instruct Q4_0) in the workspace root.
     /// Writes `tensor_benchmark_report.md` there. Skips when the file is absent.
     #[test]
@@ -2634,6 +2841,7 @@ mod tests {
         const TIE_MARGIN: f32 = 0.25;
         let (mut clear_pos, mut clear_hits) = (0usize, 0usize);
         let (mut seq_tsv, mut steps_tsv) = (String::new(), String::new());
+        let mut kept: Vec<(Vec<usize>, Vec<StepRecord>)> = Vec::new();
         for (i, text) in prompts.iter().enumerate() {
             let ids = tok.encode(text).unwrap();
             ptoks += ids.len();
@@ -2656,6 +2864,7 @@ mod tests {
             mix_hits += mp.argmax_matches;
             mix_nll += mp.nll_opt;
             mix_secs += mp.opt_secs;
+            kept.push((ids.iter().chain(&cont).copied().collect(), steps.clone()));
             let all: Vec<String> = ids.iter().chain(&cont).map(|t| t.to_string()).collect();
             seq_tsv.push_str(&format!("{i}\t{text}\t{}\n", all.join(" ")));
             for (k, st) in steps.iter().enumerate() {
@@ -3012,6 +3221,48 @@ mod tests {
             m.cfg.n_kv_head * m.cfg.head_dim,
         );
         println!("{prefix_section}");
+        // Optional lossy KV format, off by default: the same teacher-forced positions with the
+        // optimized path and an f16 KV cache, against the f64 reference and the f32-KV run.
+        let (kv_hits, kv_same, kv_nll, kv_pos, kv_secs) = with_pool(0, |pool| {
+            let path = Path::Optimized(&backend);
+            let (mut hits, mut same, mut nll_sum, mut n) = (0usize, 0usize, 0f64, 0usize);
+            let t0 = std::time::Instant::now();
+            for (seq, steps) in &kept {
+                let mut c = m.new_cache_with(seq.len(), KvFormat::F16);
+                for (k, st) in steps.iter().enumerate() {
+                    let l = m.forward_pooled(seq[k], &mut c, path, pool).unwrap();
+                    let a = argmax(&l);
+                    hits += usize::from(a == st.ref_argmax);
+                    same += usize::from(a == st.opt_argmax);
+                    nll_sum += nll(&l, seq[k + 1]);
+                    n += 1;
+                }
+            }
+            (hits, same, nll_sum, n, t0.elapsed().as_secs_f64())
+        });
+        let ppl_kv16 = (kv_nll / kv_pos.max(1) as f64).exp();
+        let kv_pos_bytes = m.cfg.n_layer * 2 * m.cfg.n_kv_head * m.cfg.head_dim;
+        let kv16_section = format!(
+            "\n## Option, off by default: KV cache in f16 (lossy; same {kv_pos} positions, optimized path, pool)\n\n\
+             | Metric | f32 KV (default) | f16 KV |\n|---|---|---|\n\
+             | KV bytes per position | {} | {} |\n\
+             | KV for a 32k-token context | {:.0} MiB | {:.0} MiB |\n\
+             | Greedy parity vs f64 reference | {hits}/{pos} ({pct:.2}%) | {kv_hits}/{kv_pos} ({:.2}%) |\n\
+             | Same argmax as the f32-KV optimized run | | {kv_same}/{kv_pos} ({:.2}%) |\n\
+             | ppl_delta vs f64 reference | {:.4} | {:.4} |\n\
+             | tok/s | {:.2} | {:.2} |\n",
+            kv_pos_bytes * 4,
+            kv_pos_bytes * 2,
+            (kv_pos_bytes * 4 * 32768) as f64 / (1024.0 * 1024.0),
+            (kv_pos_bytes * 2 * 32768) as f64 / (1024.0 * 1024.0),
+            100.0 * kv_hits as f64 / kv_pos.max(1) as f64,
+            100.0 * kv_same as f64 / kv_pos.max(1) as f64,
+            (ppl_opt - ppl_ref).abs(),
+            (ppl_kv16 - ppl_ref).abs(),
+            pos as f64 / os.max(1e-9),
+            kv_pos as f64 / kv_secs.max(1e-9),
+        );
+        println!("{kv16_section}");
         // Layer matrices read from the file per matmul, same run (the embedding is already in the
         // file). Lossless: the decode logits must equal the all-in-RAM run bit for bit. The file
         // is in the page cache here, so this measures the read and decode, not a disk.
@@ -3062,7 +3313,7 @@ mod tests {
         );
         println!("{weights_section}");
         let report = format!(
-            "{report}{mixed}{ab}{prefill}{embd_section}{prefix_section}{weights_section}{diagnostics}"
+            "{report}{mixed}{ab}{prefill}{embd_section}{prefix_section}{kv16_section}{weights_section}{diagnostics}"
         );
         std::fs::write(root.join("tensor_benchmark_report.md"), &report).unwrap();
         println!("{report}");
