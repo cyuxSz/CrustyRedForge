@@ -9,6 +9,7 @@
 
 use crate::contract::Language;
 use crate::supervisor::DEFAULT_MAX_STDOUT_BYTES;
+use crate::supervisor::{Limits, StdinSource, run_supervised};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -101,7 +102,8 @@ struct Sandbox {
     status: SandboxStatus,
 }
 
-fn resolve_exe_path(name: &str) -> Option<PathBuf> {
+/// Absolute path of a program of this host.
+pub fn resolve_exe_path(name: &str) -> Option<PathBuf> {
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
             let cand = dir.join(name);
@@ -190,6 +192,29 @@ fn sandbox() -> &'static Sandbox {
 /// The isolation in force on this host, probed once per process.
 pub fn sandbox_status() -> &'static SandboxStatus {
     &sandbox().status
+}
+
+/// Runs `program` with `args` under the same isolation and limits as every candidate. For modules
+/// whose language needs an interpreter; a program that exits with an error is an `Err`.
+pub fn run_isolated(
+    program: &Path,
+    args: &[OsString],
+    stdin: Vec<u8>,
+    timeout_ms: u64,
+    policy: RunPolicy,
+) -> Result<Vec<u8>, String> {
+    let mut run = SandboxedRun::new(program, timeout_ms, policy);
+    run.args = args.to_vec();
+    let limits = Limits {
+        max_stdout_bytes: policy.max_stdout_bytes,
+        ..Limits::with_timeout(timeout_ms)
+    };
+    let out = run_supervised(run.into_command(), StdinSource::Bytes(stdin), true, &limits)?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err(out.stderr.trim().to_string())
+    }
 }
 
 /// A command line to run isolated. `program` may be a tool that runs the candidate for us

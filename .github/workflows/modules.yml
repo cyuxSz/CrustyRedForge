@@ -40,7 +40,8 @@ jobs:
         run: |
           cargo clippy --locked -p redforge-core --all-targets
           cargo clippy --locked -p redforge-cli --no-default-features --all-targets
-          cargo clippy --locked -p redforge-core -p redforge-evolve -p redforge-cli --all-targets
+          cargo clippy --locked -p redforge-cli --no-default-features --features js --all-targets
+          cargo clippy --locked -p redforge-core -p redforge-evolve -p redforge-lang-js -p redforge-cli --all-targets
 
       - name: Tests of the CLI without AI
         run: cargo test --locked -p redforge-cli --no-default-features
@@ -61,6 +62,20 @@ jobs:
           redforge arena --target examples/kernels/zig_candidate/src/main.zig --name go_and_zig \
             --entry zig:examples/kernels/zig_candidate/src/main.zig \
             --entry go:examples/kernels/go_candidate/src/main.go --require-all
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: JavaScript alone (experimental)
+        run: |
+          cargo test --locked -p redforge-lang-js
+          for file in fold_accents/only_not_ascii search_documents/candidate; do
+            dir="examples/javascript/$(dirname "$file")"
+            cargo run --locked -q -p redforge-cli --no-default-features --features js -- js \
+              --original "$dir/original.mjs" --candidate "examples/javascript/$file.mjs" \
+              --cases "$dir/cases.json" --rounds 15 --require-all | tee -a "$GITHUB_STEP_SUMMARY"
+          done
 
       - name: Size and cold build time
         run: |

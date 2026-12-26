@@ -54,6 +54,10 @@ jobs:
           echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
       - name: Run Unit + Multi-Language, Security & Gate 2.5 E2E Tests
         run: cargo test --workspace
 

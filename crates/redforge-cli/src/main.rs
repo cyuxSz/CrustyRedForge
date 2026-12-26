@@ -197,6 +197,31 @@ enum Commands {
         #[arg(long)]
         report_md: Option<PathBuf>,
     },
+    /// Experimental: verify and time faster versions of a web function that stay readable JavaScript
+    #[cfg(feature = "js")]
+    Js {
+        /// File whose default export is the function as it is today
+        #[arg(long)]
+        original: PathBuf,
+        /// Faster version of the same function (repeatable)
+        #[arg(long = "candidate", required = true)]
+        candidates: Vec<PathBuf>,
+        /// JSON file with the arguments of each call
+        #[arg(long)]
+        cases: PathBuf,
+        /// Pairs of processes to time
+        #[arg(long, default_value_t = 11)]
+        rounds: usize,
+        #[arg(long, default_value_t = 60000)]
+        timeout_ms: u64,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long)]
+        report_json: Option<PathBuf>,
+        /// Exit with an error unless every candidate is verified (for CI)
+        #[arg(long)]
+        require_all: bool,
+    },
     /// Safely clean temporary build directories & stale .shared_target artifacts without touching user source files or SQLite memory
     Clean {
         #[arg(long, alias = "workspace", default_value = ".redforge_tmp")]
@@ -341,6 +366,15 @@ fn list_modules() {
         "{:<8} {:<40} {ai}",
         "ai", "candidates written by a model, memory"
     );
+    let js = if cfg!(feature = "js") {
+        "included in this build, needs Node 22.13 or newer"
+    } else {
+        "not in this build (cargo feature `js`)"
+    };
+    println!(
+        "{:<8} {:<40} {js}",
+        "js", "experimental: readable JavaScript"
+    );
 }
 
 /// Shows what would be installed, waits for a yes and installs it.
@@ -396,6 +430,29 @@ fn setup(names: &[String], yes: bool) -> Result<(), String> {
                 bin.display()
             );
         }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "js")]
+fn compare_javascript(
+    cfg: &redforge_lang_js::JsConfig,
+    report_json: Option<&Path>,
+    require_all: bool,
+) -> Result<(), String> {
+    let report = redforge_lang_js::run(cfg)?;
+    if let Some(path) = report_json {
+        let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        std::fs::write(path, json).map_err(|e| e.to_string())?;
+    }
+    println!("{}", report.to_markdown());
+    if require_all {
+        let failed: Vec<String> = report
+            .entries
+            .iter()
+            .filter_map(|e| Some(format!("{}: {}", e.file, e.error.as_ref()?)))
+            .collect();
+        exit_if_unverified("js", &failed);
     }
     Ok(())
 }
@@ -464,6 +521,31 @@ fn main() {
         Commands::Setup { names, yes } => {
             if let Err(e) = setup(&names, yes) {
                 eprintln!("SETUP: {e}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(feature = "js")]
+        Commands::Js {
+            original,
+            candidates,
+            cases,
+            rounds,
+            timeout_ms,
+            seed,
+            report_json,
+            require_all,
+        } => {
+            warn_about_isolation();
+            let cfg = redforge_lang_js::JsConfig {
+                original,
+                candidates,
+                cases,
+                rounds,
+                timeout_ms,
+                seed,
+            };
+            if let Err(e) = compare_javascript(&cfg, report_json.as_deref(), require_all) {
+                eprintln!("JS: {e}");
                 std::process::exit(1);
             }
         }
