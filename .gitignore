@@ -19,3 +19,5 @@ exported_champion.*
 /qwen2_steps.tsv
 /llama_ref.tsv
 /llama-ref-bin/
+/exact_study.md
+/exact_head_report.md

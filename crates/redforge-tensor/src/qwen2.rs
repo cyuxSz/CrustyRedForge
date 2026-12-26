@@ -18,6 +18,9 @@ use crate::{ComputeBackend, Q4Block, Q8Block, f16_to_f32};
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 
+#[cfg(test)]
+mod exact_study;
+
 /// Which matmul path a forward pass uses.
 #[derive(Clone, Copy)]
 pub enum Path<'a> {
@@ -495,6 +498,19 @@ impl Qwen2Model {
         self.forward_impl(token, cache, path, None)
     }
 
+    /// Runs one token and returns the normalized hidden state that feeds the LM head, without
+    /// computing any logit. `observe(layer, site, x)` sees the input of the four activation sites
+    /// (0 attention q/k/v, 1 attn_output, 2 ffn_gate/ffn_up, 3 ffn_down).
+    pub fn forward_hidden(
+        &self,
+        token: usize,
+        cache: &mut KvCache,
+        path: Path<'_>,
+        observe: Option<&mut Observer<'_>>,
+    ) -> Result<Vec<f32>, String> {
+        self.hidden_impl(token, cache, path, &mut None, observe)
+    }
+
     /// Like [`Self::forward`], and also records the residual stream after every attention and
     /// FFN block and the quantization error of every matmul site into `probe` (diagnostics only:
     /// each site is computed twice more).
@@ -526,6 +542,28 @@ impl Qwen2Model {
         path: Path<'_>,
         mut probe: Option<&mut Probe<'_>>,
     ) -> Result<Vec<f32>, String> {
+        let x = self.hidden_impl(token, cache, path, &mut probe, None)?;
+        let head = self.output.as_ref().unwrap_or(&self.embd);
+        let xq = match path {
+            Path::Optimized(_) | Path::Mixed(_) => Some(quantize_row_q8_0(&x)),
+            Path::Reference => None,
+        };
+        let mut logits = vec![0.0f32; self.cfg.vocab];
+        head.matvec(&x, xq.as_deref(), path, &mut logits);
+        if let Some(p) = probe {
+            Self::probe_site(head, &x, 7, p);
+        }
+        Ok(logits)
+    }
+
+    fn hidden_impl(
+        &self,
+        token: usize,
+        cache: &mut KvCache,
+        path: Path<'_>,
+        probe: &mut Option<&mut Probe<'_>>,
+        mut observe: Option<&mut Observer<'_>>,
+    ) -> Result<Vec<f32>, String> {
         let c = &self.cfg;
         if token >= c.vocab {
             return Err(format!("token {token} is outside the vocabulary"));
@@ -555,6 +593,9 @@ impl Qwen2Model {
         for (li, l) in self.layers.iter().enumerate() {
             rmsnorm(&x, &l.attn_norm, c.rms_eps, &mut h);
             let hq = quant(&h);
+            if let Some(f) = observe.as_deref_mut() {
+                f(li, 0, &h);
+            }
             l.wq.matvec(&h, hq.as_deref(), path, &mut q);
             l.wk.matvec(&h, hq.as_deref(), path, &mut k);
             l.wv.matvec(&h, hq.as_deref(), path, &mut v);
@@ -600,6 +641,9 @@ impl Qwen2Model {
                     }
                 }
             }
+            if let Some(f) = observe.as_deref_mut() {
+                f(li, 1, &att);
+            }
             match path {
                 Path::Mixed(_) => l.wo.matvec(&att, None, Path::Reference, &mut o),
                 _ => l.wo.matvec(&att, quant(&att).as_deref(), path, &mut o),
@@ -613,6 +657,9 @@ impl Qwen2Model {
             }
             rmsnorm(&x, &l.ffn_norm, c.rms_eps, &mut h);
             let hq = quant(&h);
+            if let Some(f) = observe.as_deref_mut() {
+                f(li, 2, &h);
+            }
             l.w_gate.matvec(&h, hq.as_deref(), path, &mut gate);
             l.w_up.matvec(&h, hq.as_deref(), path, &mut up);
             if let Some(p) = probe.as_deref_mut() {
@@ -621,6 +668,9 @@ impl Qwen2Model {
             }
             for (g, u) in gate.iter_mut().zip(&up) {
                 *g = *g / (1.0 + (-*g).exp()) * u;
+            }
+            if let Some(f) = observe.as_deref_mut() {
+                f(li, 3, &gate);
             }
             l.w_down
                 .matvec(&gate, quant(&gate).as_deref(), path, &mut o);
@@ -633,16 +683,13 @@ impl Qwen2Model {
             }
         }
         rmsnorm(&x.clone(), &self.out_norm, c.rms_eps, &mut x);
-        let head = self.output.as_ref().unwrap_or(&self.embd);
-        let mut logits = vec![0.0f32; c.vocab];
-        head.matvec(&x, quant(&x).as_deref(), path, &mut logits);
-        if let Some(p) = probe {
-            Self::probe_site(head, &x, 7, p);
-        }
         cache.len += 1;
-        Ok(logits)
+        Ok(x)
     }
 }
+
+/// Callback of [`Qwen2Model::forward_hidden`]: `(layer, site, input)`.
+pub type Observer<'a> = dyn FnMut(usize, usize, &[f32]) + 'a;
 
 /// Matmul sites recorded by [`Probe`], in order.
 pub const PROBE_SITES: [&str; 8] = [
