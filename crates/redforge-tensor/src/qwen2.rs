@@ -536,9 +536,51 @@ impl MatRef<'_> {
     }
 }
 
+/// The GGUF file, shared by every tensor that stays in it.
+type SharedSource = Arc<Mutex<Box<dyn ReadSeek>>>;
+
+/// What [`Qwen2Model::load_streaming`] leaves in the file instead of loading into RAM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Streaming {
+    /// The token embedding (one row read per token). Needs an untied LM head.
+    pub embedding: bool,
+    /// The seven matrices of every layer (each read whole by its matmul).
+    pub layers: bool,
+}
+
+/// Describes tensor `name` in the file as a [`DiskMatrix`], checking that it is a supported
+/// `rows × cols` matrix. Reads nothing; the header already checked that the data is in the file.
+fn disk_matrix(
+    g: &GgufFile,
+    src: &SharedSource,
+    name: &str,
+    rows: usize,
+    cols: usize,
+) -> Result<DiskMatrix, String> {
+    let t = g
+        .tensor(name)
+        .ok_or_else(|| format!("missing tensor {name}"))?;
+    if t.dims != [cols as u64, rows as u64] {
+        return Err(format!("{name}: shape {:?} != {rows}x{cols}", t.dims));
+    }
+    let bytes = tensor_bytes(t.ggml_type, rows, cols)?;
+    let start = g
+        .data_offset
+        .checked_add(t.offset)
+        .ok_or("tensor offset overflow")?;
+    Ok(DiskMatrix {
+        src: Arc::clone(src),
+        start,
+        ty: t.ggml_type,
+        rows,
+        cols,
+        bytes,
+    })
+}
+
 /// A matrix that stays in the GGUF file and is read whole each time it is used.
 struct DiskMatrix {
-    src: Arc<Mutex<Box<dyn ReadSeek>>>,
+    src: SharedSource,
     /// Absolute file offset of the tensor data.
     start: u64,
     ty: GgmlType,
@@ -609,6 +651,9 @@ impl Weight {
 
 /// Bytes of one tensor of `ty` with `rows × cols` values, for the types the runner reads.
 fn tensor_bytes(ty: GgmlType, rows: usize, cols: usize) -> Result<usize, String> {
+    if matches!(ty, GgmlType::Q4_0 | GgmlType::Q8_0) && !cols.is_multiple_of(32) {
+        return Err("quantized row length is not a multiple of 32".into());
+    }
     let per_row = match ty {
         GgmlType::Q4_0 => cols / 32 * Q4_0_BLOCK_BYTES as usize,
         GgmlType::Q8_0 => cols / 32 * Q8_0_BLOCK_BYTES as usize,
@@ -645,7 +690,7 @@ impl<T: Read + Seek + Send> ReadSeek for T {}
 enum Embedding {
     Resident(Matrix),
     OnDisk {
-        src: Mutex<Box<dyn ReadSeek>>,
+        src: SharedSource,
         /// Absolute file offset of row 0.
         start: u64,
         ty: GgmlType,
@@ -954,6 +999,30 @@ fn rmsnorm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
 impl Qwen2Model {
     /// Loads every tensor into RAM, checking shapes against the metadata.
     pub fn load<R: Read + Seek>(g: &GgufFile, r: &mut R, lim: &GgufLimits) -> Result<Self, String> {
+        Self::load_impl(g, r, lim, None)
+    }
+
+    /// Like [`Self::load`], but what `st` names stays in `src` (the same GGUF file `g` was
+    /// parsed from) and is never read into RAM at load: the embedding is read one row per
+    /// token, layer matrices one at a time by their matmul. Lossless: logits are bit-identical
+    /// to [`Self::load`]. For models that don't fit in RAM, at the cost of file reads per token.
+    pub fn load_streaming<R: Read + Seek + Send + 'static>(
+        g: &GgufFile,
+        src: R,
+        lim: &GgufLimits,
+        st: Streaming,
+    ) -> Result<Self, String> {
+        let shared: SharedSource = Arc::new(Mutex::new(Box::new(src)));
+        let mut guard = shared.lock().map_err(|_| "reader poisoned".to_string())?;
+        Self::load_impl(g, &mut *guard, lim, Some((&shared, st)))
+    }
+
+    fn load_impl<R: Read + Seek>(
+        g: &GgufFile,
+        r: &mut R,
+        lim: &GgufLimits,
+        disk: Option<(&SharedSource, Streaming)>,
+    ) -> Result<Self, String> {
         let arch = g
             .metadata("general.architecture")
             .and_then(GgufValue::as_str)
@@ -998,24 +1067,52 @@ impl Qwen2Model {
         let embd_t = tensor("token_embd.weight")?;
         let vocab = usize::try_from(*embd_t.dims.get(1).ok_or("token_embd is not 2-D")?)
             .map_err(|e| e.to_string())?;
-        let embd = mat("token_embd.weight", vocab, dim)?;
+        let embd = match disk {
+            Some((src, st)) if st.embedding => {
+                if g.tensor("output.weight").is_none() {
+                    return Err("the LM head is tied to the embedding; it must stay in RAM".into());
+                }
+                let d = disk_matrix(g, src, "token_embd.weight", vocab, dim)?;
+                Embedding::OnDisk {
+                    src: d.src,
+                    start: d.start,
+                    ty: d.ty,
+                    rows: vocab,
+                    cols: dim,
+                    row_bytes: d.bytes / vocab.max(1),
+                }
+            }
+            _ => Embedding::Resident(mat("token_embd.weight", vocab, dim)?),
+        };
+        let layer_src = match disk {
+            Some((src, st)) if st.layers => Some(src),
+            _ => None,
+        };
+        macro_rules! weight {
+            ($name:expr, $rows:expr, $cols:expr) => {
+                match layer_src {
+                    Some(src) => Weight::OnDisk(disk_matrix(g, src, &$name, $rows, $cols)?),
+                    None => Weight::Resident(mat(&$name, $rows, $cols)?),
+                }
+            };
+        }
         let kv_dim = n_kv_head * head_dim;
         let mut layers = Vec::with_capacity(n_layer);
         for i in 0..n_layer {
             let p = format!("blk.{i}");
             layers.push(Layer {
                 attn_norm: Vec::new(),
-                wq: Weight::Resident(mat(&format!("{p}.attn_q.weight"), dim, dim)?),
-                wk: Weight::Resident(mat(&format!("{p}.attn_k.weight"), kv_dim, dim)?),
-                wv: Weight::Resident(mat(&format!("{p}.attn_v.weight"), kv_dim, dim)?),
+                wq: weight!(format!("{p}.attn_q.weight"), dim, dim),
+                wk: weight!(format!("{p}.attn_k.weight"), kv_dim, dim),
+                wv: weight!(format!("{p}.attn_v.weight"), kv_dim, dim),
                 bq: Vec::new(),
                 bk: Vec::new(),
                 bv: Vec::new(),
-                wo: Weight::Resident(mat(&format!("{p}.attn_output.weight"), dim, dim)?),
+                wo: weight!(format!("{p}.attn_output.weight"), dim, dim),
                 ffn_norm: Vec::new(),
-                w_gate: Weight::Resident(mat(&format!("{p}.ffn_gate.weight"), ffn_dim, dim)?),
-                w_up: Weight::Resident(mat(&format!("{p}.ffn_up.weight"), ffn_dim, dim)?),
-                w_down: Weight::Resident(mat(&format!("{p}.ffn_down.weight"), dim, ffn_dim)?),
+                w_gate: weight!(format!("{p}.ffn_gate.weight"), ffn_dim, dim),
+                w_up: weight!(format!("{p}.ffn_up.weight"), ffn_dim, dim),
+                w_down: weight!(format!("{p}.ffn_down.weight"), dim, ffn_dim),
             });
         }
         let output = match g.tensor("output.weight") {
@@ -1059,7 +1156,7 @@ impl Qwen2Model {
         };
         Ok(Self {
             cfg,
-            embd: Embedding::Resident(embd),
+            embd,
             layers,
             out_norm,
             output,
@@ -1328,82 +1425,74 @@ impl Qwen2Model {
         let Embedding::Resident(m) = &self.embd else {
             return Ok(0);
         };
-        let t = g
-            .tensor("token_embd.weight")
-            .ok_or("missing tensor token_embd.weight")?;
         let (rows, cols) = (m.rows(), m.cols());
-        if t.dims != [cols as u64, rows as u64] {
-            return Err("token_embd.weight: the file does not match the loaded model".into());
-        }
-        let row_bytes = tensor_bytes(t.ggml_type, 1, cols)?;
-        let start = g
-            .data_offset
-            .checked_add(t.offset)
-            .ok_or("embedding offset overflow")?;
+        let src: SharedSource = Arc::new(Mutex::new(Box::new(src)));
+        let d = disk_matrix(g, &src, "token_embd.weight", rows, cols)?;
         let freed = m.resident_bytes();
         self.embd = Embedding::OnDisk {
-            src: Mutex::new(Box::new(src)),
-            start,
-            ty: t.ggml_type,
+            src,
+            start: d.start,
+            ty: d.ty,
             rows,
             cols,
-            row_bytes,
+            row_bytes: d.bytes / rows.max(1),
         };
         Ok(freed)
     }
 
     /// Moves every layer matrix (q, k, v, output, gate, up, down) out of RAM: each matmul reads
     /// its one tensor from `src` (the same GGUF file `g` was parsed from) and frees it after.
-    /// Peak weight RAM becomes the norms, the head and the largest single matrix (with a batched
-    /// prefill, the read is shared by the whole batch). For models that don't fit in RAM; much
-    /// slower when the file isn't in the page cache. Lossless: logits are bit-identical.
-    /// Returns the bytes freed.
+    /// Lossless: logits are bit-identical. All shapes are checked before anything moves.
+    /// Returns the bytes freed. To never hold them at all, use [`Self::load_streaming`].
     pub fn stream_weights<R: Read + Seek + Send + 'static>(
         &mut self,
         g: &GgufFile,
         src: R,
     ) -> Result<usize, String> {
-        let src: Arc<Mutex<Box<dyn ReadSeek>>> = Arc::new(Mutex::new(Box::new(src)));
-        let mut freed = 0usize;
-        for (li, l) in self.layers.iter_mut().enumerate() {
-            let slots: [(&str, &mut Weight); 7] = [
-                ("attn_q", &mut l.wq),
-                ("attn_k", &mut l.wk),
-                ("attn_v", &mut l.wv),
-                ("attn_output", &mut l.wo),
-                ("ffn_gate", &mut l.w_gate),
-                ("ffn_up", &mut l.w_up),
-                ("ffn_down", &mut l.w_down),
-            ];
-            for (site, w) in slots {
-                let Weight::Resident(m) = w else {
-                    continue;
-                };
-                let name = format!("blk.{li}.{site}.weight");
-                let t = g
-                    .tensor(&name)
-                    .ok_or_else(|| format!("missing tensor {name}"))?;
-                let (rows, cols) = (m.rows(), m.cols());
-                if t.dims != [cols as u64, rows as u64] {
-                    return Err(format!("{name}: the file does not match the loaded model"));
+        let src: SharedSource = Arc::new(Mutex::new(Box::new(src)));
+        let mut planned = Vec::new();
+        for (li, l) in self.layers.iter().enumerate() {
+            for (site, w) in Self::layer_weights(l) {
+                if let Weight::Resident(m) = w {
+                    let name = format!("blk.{li}.{site}.weight");
+                    planned.push(Some(disk_matrix(g, &src, &name, m.rows(), m.cols())?));
+                } else {
+                    planned.push(None);
                 }
-                let bytes = tensor_bytes(t.ggml_type, rows, cols)?;
-                let start = g
-                    .data_offset
-                    .checked_add(t.offset)
-                    .ok_or("weight offset overflow")?;
-                freed += m.resident_bytes();
-                *w = Weight::OnDisk(DiskMatrix {
-                    src: Arc::clone(&src),
-                    start,
-                    ty: t.ggml_type,
-                    rows,
-                    cols,
-                    bytes,
-                });
+            }
+        }
+        let mut freed = 0usize;
+        let mut planned = planned.into_iter();
+        for l in &mut self.layers {
+            for w in [
+                &mut l.wq,
+                &mut l.wk,
+                &mut l.wv,
+                &mut l.wo,
+                &mut l.w_gate,
+                &mut l.w_up,
+                &mut l.w_down,
+            ] {
+                if let Some(Some(d)) = planned.next() {
+                    freed += w.resident_bytes();
+                    *w = Weight::OnDisk(d);
+                }
             }
         }
         Ok(freed)
+    }
+
+    /// A layer's seven matrices with their GGUF site names, in a fixed order.
+    fn layer_weights(l: &Layer) -> [(&'static str, &Weight); 7] {
+        [
+            ("attn_q", &l.wq),
+            ("attn_k", &l.wk),
+            ("attn_v", &l.wv),
+            ("attn_output", &l.wo),
+            ("ffn_gate", &l.w_gate),
+            ("ffn_up", &l.w_up),
+            ("ffn_down", &l.w_down),
+        ]
     }
 
     pub fn new_cache(&self, max_len: usize) -> KvCache {
@@ -2759,6 +2848,154 @@ mod tests {
         }
     }
 
+    #[test]
+    fn load_streaming_never_loads_streamed_tensors_and_is_bit_exact() {
+        let bytes = tiny_model();
+        let lim = GgufLimits::default();
+        let mut r = Cursor::new(bytes.clone());
+        let g = GgufFile::read_header(&mut r, &lim).unwrap();
+        let resident = Qwen2Model::load(&g, &mut r, &lim).unwrap();
+        let all = Streaming {
+            embedding: true,
+            layers: true,
+        };
+        let disk = Qwen2Model::load_streaming(&g, Cursor::new(bytes.clone()), &lim, all).unwrap();
+        assert!(disk.embedding_on_disk());
+        let layer_bytes = 2 * (64 * 64 * 2 + 32 * 64 * 2 + 128 * 64 * 3) / 32 * 18;
+        assert_eq!(
+            disk.resident_bytes(),
+            resident.resident_bytes() - layer_bytes - 96 * 64 / 32 * 18
+        );
+        let only_layers = Streaming {
+            embedding: false,
+            layers: true,
+        };
+        let half =
+            Qwen2Model::load_streaming(&g, Cursor::new(bytes.clone()), &lim, only_layers).unwrap();
+        assert!(!half.embedding_on_disk());
+        let none =
+            Qwen2Model::load_streaming(&g, Cursor::new(bytes), &lim, Streaming::default()).unwrap();
+        assert_eq!(none.resident_bytes(), resident.resident_bytes());
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let be = CpuSwarBackend;
+        for path in [Path::Reference, Path::Optimized(&be)] {
+            let mut cs: Vec<KvCache> = (0..4).map(|_| resident.new_cache(6)).collect();
+            for t in [3usize, 95, 0] {
+                let a = resident.forward(t, &mut cs[0], path).unwrap();
+                for (mdl, c) in [&disk, &half, &none].into_iter().zip(&mut cs[1..]) {
+                    assert_eq!(bits(&a), bits(&mdl.forward(t, c, path).unwrap()));
+                }
+            }
+            let a = resident.prefill(&[7, 8], &mut cs[0], path, None).unwrap();
+            let b = disk.prefill(&[7, 8], &mut cs[1], path, None).unwrap();
+            assert_eq!(bits(&a), bits(&b));
+        }
+        // A source too short for the tensors fails at use, not at load.
+        let mut r = Cursor::new(tiny_model());
+        let g = GgufFile::read_header(&mut r, &lim).unwrap();
+        let cut = r.into_inner()[..g.data_offset as usize].to_vec();
+        let short = Qwen2Model::load_streaming(&g, Cursor::new(cut), &lim, all);
+        assert!(short.is_err(), "norms and head are still read at load");
+    }
+
+    /// Loads the real model (`streamed`: embedding and layer matrices left in the file), decodes
+    /// "The capital of France is" + 16 greedy tokens on the optimized path with the pool, and
+    /// returns (tokens, tok/s, VmHWM KiB). Meant to run alone in its own process, so VmHWM is the
+    /// peak of this mode only.
+    fn peak_rss_run(streamed: bool) -> Option<(Vec<usize>, f64, Option<u64>)> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let path = root.join("models/real.gguf");
+        let file = std::fs::File::open(&path).ok()?;
+        let lim = GgufLimits::default();
+        let mut r = std::io::BufReader::new(file);
+        let g = GgufFile::read_header(&mut r, &lim).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        let m = if streamed {
+            let all = Streaming {
+                embedding: true,
+                layers: true,
+            };
+            Qwen2Model::load_streaming(&g, std::fs::File::open(&path).unwrap(), &lim, all).unwrap()
+        } else {
+            Qwen2Model::load(&g, &mut r, &lim).unwrap()
+        };
+        drop(r);
+        let backend = CpuSwarBackend;
+        let ids = tok.encode("The capital of France is").unwrap();
+        let n_new = 16;
+        let (out, tps) = with_pool(0, |pool| {
+            let path = Path::Optimized(&backend);
+            let mut c = m.new_cache(ids.len() + n_new);
+            let t0 = std::time::Instant::now();
+            let mut l = m.prefill(&ids, &mut c, path, Some(pool)).unwrap();
+            let mut out = Vec::new();
+            for _ in 0..n_new {
+                let t = argmax(&l);
+                out.push(t);
+                if out.len() < n_new {
+                    l = m.forward_pooled(t, &mut c, path, pool).unwrap();
+                }
+            }
+            (out, (ids.len() + n_new) as f64 / t0.elapsed().as_secs_f64())
+        });
+        Some((out, tps, vm_hwm_kib()))
+    }
+
+    /// Run alone: `cargo test --release -- --ignored --exact qwen2::tests::peak_rss_resident_real`.
+    #[test]
+    #[ignore = "needs models/real.gguf; run in its own process"]
+    fn peak_rss_resident_real() {
+        let Some((out, tps, hwm)) = peak_rss_run(false) else {
+            println!("models/real.gguf not found; skipping");
+            return;
+        };
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let ids: Vec<String> = out.iter().map(|t| t.to_string()).collect();
+        let line = format!("{}\t{tps:.3}\t{}\n", hwm.unwrap_or(0), ids.join(" "));
+        std::fs::write(root.join("peak_rss_resident.tsv"), line).unwrap();
+        println!("resident: VmHWM {hwm:?} KiB, {tps:.2} tok/s");
+    }
+
+    /// Run alone, after [`peak_rss_resident_real`]; appends a section to the report.
+    #[test]
+    #[ignore = "needs models/real.gguf; run in its own process"]
+    fn peak_rss_streamed_real() {
+        let Some((out, tps, hwm)) = peak_rss_run(true) else {
+            println!("models/real.gguf not found; skipping");
+            return;
+        };
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let saved = std::fs::read_to_string(root.join("peak_rss_resident.tsv")).unwrap();
+        let mut f = saved.trim_end().split('\t');
+        let r_hwm: u64 = f.next().unwrap().parse().unwrap();
+        let r_tps: f64 = f.next().unwrap().parse().unwrap();
+        let r_out: Vec<usize> = f
+            .next()
+            .unwrap()
+            .split(' ')
+            .map(|t| t.parse().unwrap())
+            .collect();
+        assert_eq!(r_out, out, "streamed weights must decode the same tokens");
+        let mib = |k: u64| k as f64 / 1024.0;
+        let s_hwm = hwm.unwrap_or(0);
+        let section = format!(
+            "\n## Peak RSS of a whole process: weights in RAM vs left in the file (each mode in its own process, page cache warm)\n\n\
+             Decodes \"The capital of France is\" + 16 greedy tokens (optimized path, pool, prompt prefilled in one batch).\n\n\
+             | Mode | Peak RSS (VmHWM) | tok/s |\n|---|---|---|\n\
+             | Weights loaded into RAM | {:.0} MiB | {r_tps:.2} |\n\
+             | Embedding and layer matrices read from the file (`load_streaming`) | {:.0} MiB ({:.0} MiB less) | {tps:.2} |\n\
+             | Same tokens | {} | |\n",
+            mib(r_hwm),
+            mib(s_hwm),
+            mib(r_hwm.saturating_sub(s_hwm)),
+            r_out == out,
+        );
+        println!("{section}");
+        let report =
+            std::fs::read_to_string(root.join("tensor_benchmark_report.md")).unwrap_or_default();
+        std::fs::write(root.join("tensor_benchmark_report.md"), report + &section).unwrap();
+    }
+
     /// Real model run: `models/real.gguf` (Qwen2.5-0.5B-Instruct Q4_0) in the workspace root.
     /// Writes `tensor_benchmark_report.md` there. Skips when the file is absent.
     #[test]
@@ -3301,7 +3538,9 @@ mod tests {
              | VmRSS of the test process | {} MiB | {} MiB |\n\
              | Decode tok/s ({ab_tokens} tokens) | {tps_res:.2} | {tps_w:.2} |\n\
              | Prefill tok/s, batches of 64 ({} tokens) | {batch_tps:.2} | {batch_w_tps:.2} |\n\
-             | Logits bit-identical | | {} |\n",
+             | Logits bit-identical | | {} |\n\n\
+             VmRSS barely moves here: the allocator keeps the memory these matrices used. The peak RSS \
+             of a process that never loads them (`load_streaming`) is measured in its own process below.\n",
             mib(w_before),
             mib(m.resident_bytes()),
             mib(freed_w),

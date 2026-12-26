@@ -19,3 +19,4 @@ exported_champion.*
 /qwen2_steps.tsv
 /llama_ref.tsv
 /llama-ref-bin/
+/peak_rss_resident.tsv
