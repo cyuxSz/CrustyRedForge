@@ -20,3 +20,9 @@ exported_champion.*
 /llama_ref.tsv
 /llama-ref-bin/
 /peak_rss_resident.tsv
+/ram_curve_rows.tsv
+/ram_curve_mode.txt
+/runner_facts.tsv
+/llama_bench.tsv
+/forge_modes.tsv
+/tee_table.md
