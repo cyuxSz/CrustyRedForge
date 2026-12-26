@@ -781,6 +781,12 @@ fn main() {
                             );
                         }
                     }
+                    for discarded in &outcome.discarded_finalists {
+                        println!("[DUEL] discarded {discarded}");
+                    }
+                    if let Some(duel) = &outcome.confirmation {
+                        println!("[DUEL] champion against the original on fresh inputs: {duel}");
+                    }
                     if let Some(best) = &outcome.best_source_path {
                         println!(
                             "CHAMPION ({}): {:+.1} pts -> {}",

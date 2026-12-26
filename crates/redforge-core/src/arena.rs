@@ -14,7 +14,8 @@ use crate::contract::{
     validate_candidate, validate_repair_identity,
 };
 use crate::corpus::{Corpus, CorpusConfig};
-use crate::oracle::{BaselineOracle, ScoreWeights};
+use crate::duel::{Duel, DuelGround, Verdict, rss_differs};
+use crate::oracle::{BaselineOracle, ScoreWeights, Telemetry};
 use crate::proposer::{Challenge, Proposer, Repair, RunTokenTracker, TokenUsage};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -56,6 +57,9 @@ pub struct ArenaEntry {
     pub binary_bytes: Option<u64>,
     pub warning_count: u32,
     pub score_delta: f64,
+    /// Comparison in turns against the original, on inputs the search never saw.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duel: Option<Duel>,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub repair_tokens: u64,
@@ -80,7 +84,48 @@ pub struct ArenaReport {
     pub toolchain: ToolchainStatus,
     pub entries: Vec<ArenaEntry>,
     pub total_tokens: TokenUsage,
+    /// Best verified entry that beats the original by more than the noise, if any does.
     pub winner_id: Option<String>,
+    /// Best entry for each single goal, which may not be the winner.
+    #[serde(default)]
+    pub best_by_goal: BestByGoal,
+}
+
+/// Entries that improve one goal beyond the noise, whatever they do to the others.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BestByGoal {
+    pub time: Option<String>,
+    pub memory: Option<String>,
+    pub size: Option<String>,
+}
+
+impl BestByGoal {
+    fn among(entries: &[ArenaEntry], baseline: &Telemetry) -> Self {
+        let verified = || entries.iter().filter(|e| e.gate1_passed);
+        let id = |e: &ArenaEntry| e.id.clone();
+        let lighter = |e: &&ArenaEntry| {
+            e.peak_rss_kb.is_some_and(|rss| {
+                rss > 0
+                    && rss < baseline.hw.peak_rss_kb
+                    && rss_differs(baseline.hw.peak_rss_kb, rss)
+            })
+        };
+        Self {
+            time: verified()
+                .filter_map(|e| Some((e, e.duel.as_ref()?)))
+                .filter(|(_, duel)| duel.verdict == Verdict::Faster)
+                .max_by(|(_, a), (_, b)| a.speedup.median.total_cmp(&b.speedup.median))
+                .map(|(e, _)| id(e)),
+            memory: verified()
+                .filter(lighter)
+                .min_by_key(|e| e.peak_rss_kb)
+                .map(id),
+            size: verified()
+                .filter(|e| e.binary_bytes.is_some_and(|b| b < baseline.binary_bytes))
+                .min_by_key(|e| e.binary_bytes)
+                .map(id),
+        }
+    }
 }
 
 impl ArenaReport {
@@ -126,9 +171,9 @@ impl ArenaReport {
             self.toolchain.sandbox
         ));
         md.push_str(
-            "| ID | Lang | Backend | Safety | Gate 1 | Median | Speedup | Peak RSS | Binary | Tokens (rep) | Score |\n",
+            "| ID | Lang | Backend | Safety | Gate 1 | Median | Speedup [95%] | Without startup | Peak RSS | Binary | Tokens (rep) | Score |\n",
         );
-        md.push_str("| :---: | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n");
+        md.push_str("| :---: | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n");
         for e in &self.entries {
             let gate = if e.gate1_passed {
                 "BIT-EXACT ✓"
@@ -140,9 +185,14 @@ impl ArenaReport {
                 .map(|m| format!("{m:.3} ms"))
                 .unwrap_or_else(|| "—".into());
             let spd = e
-                .speedup
-                .map(|s| format!("{s:.2}x"))
-                .unwrap_or_else(|| "—".into());
+                .duel
+                .as_ref()
+                .map_or_else(|| "—".into(), ToString::to_string);
+            let compute = e
+                .duel
+                .as_ref()
+                .and_then(|d| d.compute_speedup)
+                .map_or_else(|| "—".into(), |s| format!("{s:.2}x"));
             let rss = e
                 .peak_rss_kb
                 .map(|r| format!("{r} KB"))
@@ -158,7 +208,7 @@ impl ArenaReport {
                 "0 (local)".into()
             };
             md.push_str(&format!(
-                "| `{}` | `{}` | `{}` | `{}` | {} | {} | **{}** | {} | {} | {} | `{:+.1}` |\n",
+                "| `{}` | `{}` | `{}` | `{}` | {} | {} | **{}** | {} | {} | {} | {} | `{:+.1}` |\n",
                 e.id,
                 e.language.as_str(),
                 e.compiler_used,
@@ -166,12 +216,21 @@ impl ArenaReport {
                 gate,
                 med,
                 spd,
+                compute,
                 rss,
                 bin,
                 tok_str,
                 e.score_delta
             ));
         }
+        let name = |id: &Option<String>| id.as_deref().unwrap_or("the original").to_string();
+        md.push_str(&format!(
+            "\n- **Winner:** `{}`\n- **Best by goal:** time `{}` · memory `{}` · size `{}`\n",
+            name(&self.winner_id),
+            name(&self.best_by_goal.time),
+            name(&self.best_by_goal.memory),
+            name(&self.best_by_goal.size)
+        ));
         let failures = self.failures();
         if !failures.is_empty() {
             md.push_str("\nNot verified:\n\n");
@@ -243,6 +302,14 @@ pub fn run_arena(
         cfg.bench_runs,
         cfg.timeout_ms,
         cfg.bench_scale,
+    )?;
+
+    let duel_ground = DuelGround::prepare(
+        &base_art.binary_path,
+        cfg.baseline_language,
+        &cfg.corpus,
+        cfg.bench_runs,
+        cfg.timeout_ms,
     )?;
 
     let tracker = RunTokenTracker::new();
@@ -389,6 +456,7 @@ pub fn run_arena(
                 binary_bytes: None,
                 warning_count: 0,
                 score_delta: -100.0,
+                duel: None,
                 prompt_tokens: 0,
                 completion_tokens: 0,
                 repair_tokens: 0,
@@ -421,6 +489,7 @@ pub fn run_arena(
                 binary_bytes: None,
                 warning_count: 0,
                 score_delta: -100.0,
+                duel: None,
                 prompt_tokens: 0,
                 completion_tokens: 0,
                 repair_tokens: 0,
@@ -536,7 +605,8 @@ pub fn run_arena(
 
         match eval_res {
             Ok((art, gate1, repairs)) => {
-                let report = oracle.benchmark_gate2_with_quality(
+                let gate1_binary = art.gate1_binary().to_path_buf();
+                let mut report = oracle.benchmark_gate2_with_quality(
                     &art.binary_path,
                     Some(&art.work_dir),
                     proposal.language,
@@ -549,13 +619,16 @@ pub fn run_arena(
                     art.budget_warnings,
                     art.warning_count,
                 );
-                let speedup = report.telemetry.as_ref().and_then(|t| {
-                    if t.median_ms > 0.0 {
-                        Some(oracle.baseline_telemetry.median_ms / t.median_ms)
-                    } else {
-                        None
-                    }
-                });
+                let duel = duel_ground.settle(
+                    &mut report,
+                    &gate1_binary,
+                    &art.binary_path,
+                    proposal.language,
+                    !allow_unsafe,
+                    &oracle.baseline_telemetry,
+                    &cfg.weights,
+                );
+                let speedup = duel.as_ref().map(|d| d.speedup.median);
                 let speedup_per_1k = speedup.and_then(|s| {
                     if entry_tok_total > 0 {
                         Some(s / (entry_tok_total as f64 / 1000.0))
@@ -581,6 +654,7 @@ pub fn run_arena(
                     binary_bytes: Some(art.binary_bytes),
                     warning_count: art.warning_count,
                     score_delta: report.score_delta,
+                    duel,
                     prompt_tokens: d_prompt,
                     completion_tokens: d_comp,
                     repair_tokens: d_rep,
@@ -611,6 +685,7 @@ pub fn run_arena(
                     binary_bytes: None,
                     warning_count: 0,
                     score_delta: -100.0,
+                    duel: None,
                     prompt_tokens: d_prompt,
                     completion_tokens: d_comp,
                     repair_tokens: d_rep,
@@ -624,9 +699,11 @@ pub fn run_arena(
 
     let winner_id = entries
         .iter()
-        .filter(|e| e.gate1_passed)
+        .filter(|e| e.gate1_passed && e.score_delta > 0.0)
         .max_by(|a, b| a.score_delta.total_cmp(&b.score_delta))
         .map(|e| e.id.clone());
+
+    let best_by_goal = BestByGoal::among(&entries, &oracle.baseline_telemetry);
 
     Ok(ArenaReport {
         target_name: cfg.target_name.clone(),
@@ -643,6 +720,7 @@ pub fn run_arena(
         entries,
         total_tokens: tracker.snapshot(),
         winner_id,
+        best_by_goal,
     })
 }
 

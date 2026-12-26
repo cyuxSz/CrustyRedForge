@@ -17,7 +17,8 @@ use crate::compiler::{
 };
 use crate::contract::{Backend, CandidateProposal, Language, SecurityProfile, validate_candidate};
 use crate::corpus::{Corpus, CorpusConfig};
-use crate::oracle::{BaselineOracle, ScoreWeights};
+use crate::duel::{Duel, DuelGround};
+use crate::oracle::{BaselineOracle, EvalReport, ScoreWeights};
 use crate::sandbox::{RunPolicy, SandboxedRun, sandbox_status};
 use crate::supervisor::{Limits, StdinSource, run_supervised};
 use serde::{Deserialize, Serialize};
@@ -58,6 +59,9 @@ pub struct Gate25VariantResult {
     pub binary_bytes: Option<u64>,
     pub warning_count: u32,
     pub score_delta: f64,
+    /// Comparison in turns against the default build, on fresh inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duel: Option<Duel>,
     pub output_sha256: Option<String>,
     pub notes: Option<String>,
 }
@@ -118,7 +122,7 @@ impl Gate25SweepReport {
         }
         md.push('\n');
         md.push_str(
-            "| Profile | LTO | Gate 1 | Median | Speedup | Peak RSS | Binary | Score | Notes |\n",
+            "| Profile | LTO | Gate 1 | Median | Speedup [95%] | Peak RSS | Binary | Score | Notes |\n",
         );
         md.push_str("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |\n");
         for v in &self.variants {
@@ -134,9 +138,9 @@ impl Gate25SweepReport {
                 .map(|m| format!("{m:.3} ms"))
                 .unwrap_or_else(|| "—".into());
             let spd = v
-                .speedup_vs_default
-                .map(|s| format!("**{s:.2}x**"))
-                .unwrap_or_else(|| "—".into());
+                .duel
+                .as_ref()
+                .map_or_else(|| "—".into(), |duel| format!("**{duel}**"));
             let rss = v
                 .peak_rss_kb
                 .map(|r| format!("{r} KB"))
@@ -346,6 +350,25 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
         cfg.bench_scale.max(1),
     )?;
 
+    let duel_ground = DuelGround::prepare(
+        &ref_bin,
+        Language::Rust,
+        &cfg.corpus,
+        cfg.bench_runs,
+        cfg.timeout_ms,
+    )?;
+    let settle = |report: &mut EvalReport, bin: &Path| {
+        duel_ground.settle(
+            report,
+            bin,
+            bin,
+            Language::Rust,
+            !allow_unsafe,
+            &oracle.baseline_telemetry,
+            &cfg.weights,
+        )
+    };
+
     let mut variants = Vec::with_capacity(4);
     variants.push(Gate25VariantResult {
         profile_id: "default_release".into(),
@@ -366,6 +389,7 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
         binary_bytes: Some(ref_bytes),
         warning_count: ref_warns,
         score_delta: 0.0,
+        duel: None,
         output_sha256: Some(oracle.expected_sha256.clone()),
         notes: Some("baseline release reference".into()),
     });
@@ -412,7 +436,7 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
             Ok((bin, bytes, cms, warns)) => {
                 let g1 =
                     oracle.verify_gate1_with_policy(&bin, &corpus, Language::Rust, !allow_unsafe);
-                let rep = oracle.benchmark_gate2_with_quality(
+                let mut rep = oracle.benchmark_gate2_with_quality(
                     &bin,
                     Some(&dir),
                     Language::Rust,
@@ -425,13 +449,8 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
                     Vec::new(),
                     warns,
                 );
-                let spd = rep.telemetry.as_ref().and_then(|t| {
-                    if t.median_ms > 0.0 {
-                        Some(oracle.baseline_telemetry.median_ms / t.median_ms)
-                    } else {
-                        None
-                    }
-                });
+                let duel = settle(&mut rep, &bin);
+                let spd = duel.as_ref().map(|d| d.speedup.median);
                 variants.push(Gate25VariantResult {
                     profile_id: pid.into(),
                     rustflags: full_flags,
@@ -447,6 +466,7 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
                     binary_bytes: Some(bytes),
                     warning_count: warns,
                     score_delta: rep.score_delta,
+                    duel,
                     output_sha256: Some(rep.gate1.output_sha256),
                     notes: rep.gate1.failure_reason.or_else(|| Some(note.into())),
                 });
@@ -467,6 +487,7 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
                     binary_bytes: None,
                     warning_count: 0,
                     score_delta: -100.0,
+                    duel: None,
                     output_sha256: None,
                     notes: Some(err.lines().next().unwrap_or("compile failed").into()),
                 });
@@ -554,7 +575,7 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
             )?;
             let g1 =
                 oracle.verify_gate1_with_policy(&pgo_bin, &corpus, Language::Rust, !allow_unsafe);
-            let rep = oracle.benchmark_gate2_with_quality(
+            let mut rep = oracle.benchmark_gate2_with_quality(
                 &pgo_bin,
                 Some(&pgo_dir.join("stage2_use")),
                 Language::Rust,
@@ -567,13 +588,8 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
                 Vec::new(),
                 warns,
             );
-            let spd = rep.telemetry.as_ref().and_then(|t| {
-                if t.median_ms > 0.0 {
-                    Some(oracle.baseline_telemetry.median_ms / t.median_ms)
-                } else {
-                    None
-                }
-            });
+            let duel = settle(&mut rep, &pgo_bin);
+            let spd = duel.as_ref().map(|d| d.speedup.median);
             Ok(Gate25VariantResult {
                 profile_id: "pgo_native".into(),
                 rustflags: if allow_unsafe {
@@ -593,6 +609,7 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
                 binary_bytes: Some(bytes),
                 warning_count: warns,
                 score_delta: rep.score_delta,
+                duel,
                 output_sha256: Some(rep.gate1.output_sha256),
                 notes: rep
                     .gate1
@@ -618,6 +635,7 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
                 binary_bytes: None,
                 warning_count: 0,
                 score_delta: 0.0,
+                duel: None,
                 output_sha256: None,
                 notes: Some(format!(
                     "PGO skipped: {}",
@@ -641,6 +659,7 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
             binary_bytes: None,
             warning_count: 0,
             score_delta: 0.0,
+            duel: None,
             output_sha256: None,
             notes: Some("llvm-profdata not installed (rustup component add llvm-tools)".into()),
         });
@@ -648,8 +667,9 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
 
     let winner = variants
         .iter()
-        .filter(|v| v.gate1_passed && !v.skipped)
-        .max_by(|a, b| a.score_delta.total_cmp(&b.score_delta));
+        .filter(|v| v.gate1_passed && !v.skipped && v.score_delta > 0.0)
+        .max_by(|a, b| a.score_delta.total_cmp(&b.score_delta))
+        .or(variants.first());
 
     Ok(Gate25SweepReport {
         target_name: cfg.target_name.clone(),
