@@ -120,9 +120,12 @@ fn run_with_timeout(
     stdin_file: Option<&TempInputFile>,
     capture_stdout: bool,
     timeout_ms: u64,
-) -> Option<Captured> {
+) -> Result<Captured, String> {
     let stdin = match stdin_file {
-        Some(tf) => StdinSource::Handle(tf.open_stdio()?),
+        Some(tf) => StdinSource::Handle(
+            tf.open_stdio()
+                .ok_or_else(|| "cannot reopen the input file".to_string())?,
+        ),
         None => StdinSource::Null,
     };
     let limits = Limits {
@@ -130,7 +133,7 @@ fn run_with_timeout(
         max_stdout_bytes: MAX_STDERR_BYTES,
         ..Limits::with_timeout(timeout_ms)
     };
-    run_supervised(cmd, stdin, capture_stdout, &limits).ok()
+    run_supervised(cmd, stdin, capture_stdout, &limits)
 }
 
 /// Collects Peak RSS + page faults (GNU `/usr/bin/time -v` on Linux, PowerShell `.PeakWorkingSet64` on Windows),
@@ -211,7 +214,7 @@ fn collect_linux_gnu_time(
         .arg("-v")
         .arg(binary)
         .into_command();
-    if let Some(out) = run_with_timeout(cmd, Some(tmp_in), false, timeout_ms) {
+    if let Ok(out) = run_with_timeout(cmd, Some(tmp_in), false, timeout_ms) {
         for line in out.stderr.lines() {
             if line.contains("Maximum resident set size") {
                 prof.peak_rss_kb = parse_colon_u64(line).unwrap_or(0);
@@ -247,7 +250,7 @@ fn collect_linux_perf(
         .arg(binary)
         .into_command();
 
-    if let Some(out) = run_with_timeout(cmd, Some(tmp_in), false, timeout_ms)
+    if let Ok(out) = run_with_timeout(cmd, Some(tmp_in), false, timeout_ms)
         && out.status.success()
     {
         for line in out.stderr.lines() {
@@ -318,8 +321,8 @@ fn collect_blood_profile_summary(
     ]);
 
     let out = match run_with_timeout(cmd, Some(tmp_in), true, timeout_ms) {
-        Some(o) => o,
-        None => return Some("blood profile error: timed out or failed to spawn".into()),
+        Ok(o) => o,
+        Err(e) => return Some(format!("blood profile error: {e}")),
     };
 
     let combined = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), out.stderr);
@@ -397,7 +400,7 @@ fn measure_windows_peak_rss_kb(
 
     let mut cmd = Command::new("powershell");
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps_script]);
-    let out = run_with_timeout(cmd, None, true, timeout_ms_clamped.saturating_add(2000))?;
+    let out = run_with_timeout(cmd, None, true, timeout_ms_clamped.saturating_add(2000)).ok()?;
     if !out.status.success() {
         return None;
     }

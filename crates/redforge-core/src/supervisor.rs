@@ -52,6 +52,8 @@ enum Phase {
     Running,
     Finished,
     TimedOut,
+    /// The process ended, but something it started still holds this stream open.
+    LeftOpen(&'static str),
     Overflow(&'static str, usize),
 }
 
@@ -202,7 +204,7 @@ pub(crate) fn run_supervised(
 
     // Collect the output before declaring success: bytes still in the pipe count against the cap.
     // The wait is bounded too, because a grandchild may outlive the process and hold the pipe open.
-    let collect = |rx: Option<Receiver<Vec<u8>>>| -> Vec<u8> {
+    let collect = |rx: Option<Receiver<Vec<u8>>>, name: &'static str| -> Vec<u8> {
         let Some(rx) = rx else {
             return Vec::new();
         };
@@ -210,12 +212,12 @@ pub(crate) fn run_supervised(
             .saturating_sub(t0.elapsed())
             .max(Duration::from_millis(250));
         rx.recv_timeout(left).unwrap_or_else(|_| {
-            shared.finish_with(Phase::TimedOut);
+            shared.finish_with(Phase::LeftOpen(name));
             Vec::new()
         })
     };
-    let stdout = collect(stdout_rx);
-    let stderr = collect(stderr_rx);
+    let stdout = collect(stdout_rx, "stdout");
+    let stderr = collect(stderr_rx, "stderr");
     shared.finish_with(Phase::Finished);
     let _ = watchdog.join();
 
@@ -225,6 +227,9 @@ pub(crate) fn run_supervised(
         Phase::TimedOut => Err(format!(
             "timeout exceeded ({} ms) — killed",
             limits.timeout_ms
+        )),
+        Phase::LeftOpen(name) => Err(format!(
+            "ended after {elapsed_ms:.0} ms but left a process behind holding {name} open"
         )),
         Phase::Overflow(name, cap) => Err(format!("{name} exceeded its {cap}-byte limit — killed")),
         Phase::Running | Phase::Finished => Ok(Captured {
@@ -296,7 +301,7 @@ mod tests {
         let err = run_supervised(sh("sleep 20 &"), StdinSource::Null, true, &limits(500, 64))
             .err()
             .expect("the pipe never closes in time");
-        assert!(err.contains("timeout"), "{err}");
+        assert!(err.contains("left a process behind"), "{err}");
         assert!(t0.elapsed() < Duration::from_secs(10));
     }
 }
