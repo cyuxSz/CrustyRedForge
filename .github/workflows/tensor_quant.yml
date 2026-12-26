@@ -14,10 +14,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: tensor-quant-${{ github.ref }}
-  cancel-in-progress: true
-
 env:
   # Everything the lab reads, under one cache key.
   LAB_CACHE: quant-lab-inputs-v1
@@ -47,23 +43,32 @@ jobs:
 
       - name: Check the pinned hashes
         run: |
-          sha256sum models/*
-          echo "7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed  models/real.gguf" | sha256sum -c -
+          # The original weights, the official Q4_0 file and the two WikiText-2 splits.
+          sha256sum -c - <<'SUMS'
+          fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe  models/orig.safetensors
+          7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed  models/real.gguf
+          4cd0f6876d07a413aa911261ff6d363c72d757d47f0fdd6015702014c89cb9c7  models/wiki.valid.raw
+          173c87a53759e0201f33e0ccf978e510c2042d7f2cb78229d9a50d79b9e7dd08  models/wiki.test.raw
+          SUMS
 
   lab:
     needs: inputs
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: diagonal
-            args: --recipes ref,ls,imx,imxll --ablate 1
-          - name: descent
-            args: --recipes cd2,cd8,cd4@ov,q8cd8
-          - name: sequential
-            args: --recipes seq2,seq8
+          - name: residual
+            args: --recipes seq4,res4,res4/0.1
+          - name: basis-sort
+            args: --recipes ref,cd4,seq4 --basis sort
+          - name: basis-half
+            args: --recipes ref,cd4,seq4 --basis 0.5
+          - name: basis-both
+            args: --recipes cd4,seq4 --basis sort,0.5
+          - name: mix
+            args: --recipes cd4 --mix cd4 --write cd4=models/cd4.gguf
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

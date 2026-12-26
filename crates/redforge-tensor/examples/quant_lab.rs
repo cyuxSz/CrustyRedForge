@@ -18,9 +18,9 @@ use redforge_tensor::quantize::{
     B, Codes, DiagWeight, OutTensor, q4_bytes, q4_ref, q4_rows_diag, q8_rows, solve_rows,
     write_gguf,
 };
-use redforge_tensor::qwen2::{Qwen2Config, Tokenizer};
+use redforge_tensor::qwen2::{Path, Qwen2Config, Qwen2Model, Tokenizer, argmax};
 use redforge_tensor::safetensors::SafeTensors;
-use redforge_tensor::{Q4Block, f16_to_f32};
+use redforge_tensor::{CpuSwarBackend, Q4Block, f16_to_f32};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::File;
@@ -95,6 +95,74 @@ struct Orig {
     st: SafeTensors,
     file: Mutex<BufReader<File>>,
     cfg: Qwen2Config,
+    basis: Option<Basis>,
+}
+
+/// An exact change of basis of the original model: which channels share a block, and how large
+/// each one is, can be chosen freely as long as writers and readers of a channel agree.
+/// Orders map the new index to the old one; gains multiply a reader's columns and divide the
+/// writer (a norm weight, `ffn_up`'s rows or `attn_v`'s rows and bias).
+struct Basis {
+    residual: Vec<usize>,
+    layers: Vec<LayerBasis>,
+}
+
+#[derive(Default)]
+struct LayerBasis {
+    att_gain: Vec<f32>,
+    ffn_gain: Vec<f32>,
+    ffn: (Vec<usize>, Vec<f32>),
+    value: (Vec<usize>, Vec<f32>),
+}
+
+/// `out[r][c] = w[rows[r]][cols[c]] * gain[c] / div[r]`.
+fn remap(
+    w: &[f32],
+    n_cols: usize,
+    rows: Option<&[usize]>,
+    div: Option<&[f32]>,
+    cols: Option<(&[usize], &[f32])>,
+) -> Vec<f32> {
+    let mut out = Vec::with_capacity(w.len());
+    for r in 0..w.len() / n_cols {
+        let src = &w[rows.map_or(r, |p| p[r]) * n_cols..][..n_cols];
+        let k = div.map_or(1.0, |d| 1.0 / d[r]);
+        match cols {
+            Some((p, g)) => out.extend(p.iter().zip(g).map(|(c, g)| src[*c] * g * k)),
+            None => out.extend(src.iter().map(|v| v * k)),
+        }
+    }
+    out
+}
+
+fn column_rms(w: &[f32], cols: usize) -> Vec<f32> {
+    let mut s = vec![0.0f64; cols];
+    for row in w.chunks_exact(cols) {
+        for (a, v) in s.iter_mut().zip(row) {
+            *a += f64::from(*v).powi(2);
+        }
+    }
+    let n = (w.len() / cols) as f64;
+    s.iter().map(|v| (v / n).sqrt() as f32).collect()
+}
+
+/// Indices sorted by size inside each group of `group` consecutive ones, or left alone.
+fn order(size: &[f32], group: usize, sort: bool) -> Vec<usize> {
+    let mut p: Vec<usize> = (0..size.len()).collect();
+    if sort {
+        for g in p.chunks_mut(group) {
+            g.sort_by(|a, b| size[*a].total_cmp(&size[*b]));
+        }
+    }
+    p
+}
+
+/// Power-of-`-beta` gains that shrink the spread between channels, for channels in order `p`.
+fn gains(size: &[f32], p: &[usize], beta: f32) -> Vec<f32> {
+    let mean = size.iter().sum::<f32>() / size.len() as f32;
+    p.iter()
+        .map(|i| (size[*i] / mean).max(1e-3).powf(-beta))
+        .collect()
 }
 
 const HF_SITES: [&str; 7] = [
@@ -120,16 +188,108 @@ impl Orig {
         self.st.read_f32(&mut *f, t)
     }
 
-    fn site(&self, l: usize, s: usize) -> Res<Vec<f32>> {
+    fn raw_site(&self, l: usize, s: usize) -> Res<Vec<f32>> {
         let (r, c) = site_shape(&self.cfg, s);
         self.get(&format!("model.layers.{l}.{}.weight", HF_SITES[s]), r * c)
+    }
+
+    fn site(&self, l: usize, s: usize) -> Res<Vec<f32>> {
+        let w = self.raw_site(l, s)?;
+        let Some(b) = &self.basis else { return Ok(w) };
+        let (c, lb, res) = (&self.cfg, &b.layers[l], b.residual.as_slice());
+        let cols = site_shape(c, s).1;
+        let (ffn, value) = (&lb.ffn, &lb.value);
+        Ok(match s {
+            0 | 1 => remap(&w, cols, None, None, Some((res, &lb.att_gain))),
+            2 => remap(
+                &w,
+                cols,
+                Some(&value.0),
+                Some(&value.1),
+                Some((res, &lb.att_gain)),
+            ),
+            3 => {
+                let (hd, group) = (c.head_dim, c.n_head / c.n_kv_head);
+                let kv = |h: usize, i: usize| h / group * hd + i;
+                let idx = |f: &dyn Fn(usize, usize) -> usize| -> Vec<usize> {
+                    (0..c.n_head)
+                        .flat_map(|h| (0..hd).map(move |i| (h, i)))
+                        .map(|(h, i)| f(h, i))
+                        .collect()
+                };
+                let p = idx(&|h, i| h * hd + value.0[kv(h, i)] % hd);
+                let g: Vec<f32> = idx(&kv).iter().map(|k| value.1[*k]).collect();
+                remap(&w, cols, Some(res), None, Some((&p, &g)))
+            }
+            4 => remap(&w, cols, Some(&ffn.0), None, Some((res, &lb.ffn_gain))),
+            5 => remap(
+                &w,
+                cols,
+                Some(&ffn.0),
+                Some(&ffn.1),
+                Some((res, &lb.ffn_gain)),
+            ),
+            _ => remap(&w, cols, Some(res), None, Some((&ffn.0, &ffn.1))),
+        })
+    }
+
+    /// Groups channels of similar weight size into the same blocks (`sort`) and evens them out
+    /// (`beta`). Permutations for grouped quantization follow PermuQuant and PQF; moving scale
+    /// between a channel's writer and readers follows cross-layer equalization and AWQ.
+    fn choose_basis(&self, sort: bool, beta: f32) -> Res<Basis> {
+        let c = &self.cfg;
+        let mut size = vec![0.0f32; c.dim];
+        let mut layers = Vec::new();
+        for l in 0..c.n_layer {
+            let site = |s: usize| {
+                self.raw_site(l, s)
+                    .map(|w| column_rms(&w, site_shape(c, s).1))
+            };
+            let mean = |a: &[Vec<f32>]| -> Vec<f32> {
+                (0..a[0].len())
+                    .map(|j| (a.iter().map(|v| v[j] * v[j]).sum::<f32>() / a.len() as f32).sqrt())
+                    .collect()
+            };
+            let att = mean(&[site(0)?, site(1)?, site(2)?]);
+            let ffn = mean(&[site(4)?, site(5)?]);
+            for v in [&att, &ffn] {
+                let m = v.iter().sum::<f32>() / c.dim as f32;
+                add(&mut size, &v.iter().map(|x| x / m).collect::<Vec<_>>());
+            }
+            let down = site(6)?;
+            // attn_output columns that read the same value channel are chosen together.
+            let o = site(3)?;
+            let (hd, group) = (c.head_dim, c.n_head / c.n_kv_head);
+            let value: Vec<f32> = (0..c.n_kv_head * hd)
+                .map(|k| {
+                    let s: f32 = (0..group)
+                        .map(|g| o[(k / hd * group + g) * hd + k % hd].powi(2))
+                        .sum();
+                    (s / group as f32).sqrt()
+                })
+                .collect();
+            let (pf, pv) = (order(&down, c.ffn_dim, sort), order(&value, hd, sort));
+            let (gf, gv) = (gains(&down, &pf, beta), gains(&value, &pv, beta));
+            layers.push(LayerBasis {
+                att_gain: att,
+                ffn_gain: ffn,
+                ffn: (pf, gf),
+                value: (pv, gv),
+            });
+        }
+        let residual = order(&size, c.dim, sort);
+        for l in &mut layers {
+            l.att_gain = gains(&l.att_gain, &residual, beta);
+            l.ffn_gain = gains(&l.ffn_gain, &residual, beta);
+        }
+        Ok(Basis { residual, layers })
     }
 
     fn vecs(&self, l: usize) -> Res<LayerVecs> {
         let c = &self.cfg;
         let kv = c.n_kv_head * c.head_dim;
         let p = format!("model.layers.{l}");
-        Ok(LayerVecs {
+        let mut v = LayerVecs {
             attn_norm: self.get(&format!("{p}.input_layernorm.weight"), c.dim)?,
             ffn_norm: self.get(&format!("{p}.post_attention_layernorm.weight"), c.dim)?,
             bias: [
@@ -137,15 +297,40 @@ impl Orig {
                 self.get(&format!("{p}.self_attn.k_proj.bias"), kv)?,
                 self.get(&format!("{p}.self_attn.v_proj.bias"), kv)?,
             ],
-        })
+        };
+        if let Some(b) = &self.basis {
+            let lb = &b.layers[l];
+            let go = |x: &[f32], p: &[usize], d: &[f32]| -> Vec<f32> {
+                p.iter().zip(d).map(|(i, d)| x[*i] / d).collect()
+            };
+            v.attn_norm = go(&v.attn_norm, &b.residual, &lb.att_gain);
+            v.ffn_norm = go(&v.ffn_norm, &b.residual, &lb.ffn_gain);
+            v.bias[2] = go(&v.bias[2], &lb.value.0, &lb.value.1);
+        }
+        Ok(v)
+    }
+
+    fn residual_order(&self, w: Vec<f32>) -> Vec<f32> {
+        match &self.basis {
+            Some(b) => remap(
+                &w,
+                self.cfg.dim,
+                None,
+                None,
+                Some((&b.residual, &vec![1.0; self.cfg.dim])),
+            ),
+            None => w,
+        }
     }
 
     fn embd(&self) -> Res<Vec<f32>> {
         self.get("model.embed_tokens.weight", self.cfg.vocab * self.cfg.dim)
+            .map(|w| self.residual_order(w))
     }
 
     fn out_norm(&self) -> Res<Vec<f32>> {
         self.get("model.norm.weight", self.cfg.dim)
+            .map(|w| self.residual_order(w))
     }
 }
 
@@ -231,6 +416,8 @@ struct Gram {
     cols: usize,
     h: Vec<f32>,
     cross: Option<Vec<f32>>,
+    /// `residual error ᵀ · input` (`dim × cols`), for sites that write to the residual stream.
+    drift: Option<Vec<f32>>,
 }
 
 impl Gram {
@@ -239,6 +426,33 @@ impl Gram {
             cols,
             h: vec![0.0; cols * cols],
             cross: cross.then(|| vec![0.0; cols * cols]),
+            drift: None,
+        }
+    }
+
+    /// Lets this site also cancel the residual stream's error so far: `fp - own` per token.
+    fn add_drift(&mut self, seen: &[f32], fp: &[f32], own: &[f32], dim: usize) {
+        let d = self.drift.get_or_insert_with(|| vec![0.0; dim * self.cols]);
+        const T: usize = 1024;
+        for ((s, f), o) in seen
+            .chunks(T * self.cols)
+            .zip(fp.chunks(T * dim))
+            .zip(own.chunks(T * dim))
+        {
+            let n = s.len() / self.cols;
+            let mut e = vec![0.0f32; f.len()];
+            let mut st = vec![0.0f32; s.len()];
+            for t in 0..n {
+                for r in 0..dim {
+                    e[r * n + t] = f[t * dim + r] - o[t * dim + r];
+                }
+                for j in 0..self.cols {
+                    st[j * n + t] = s[t * self.cols + j];
+                }
+            }
+            let mut out = vec![0.0f32; dim * self.cols];
+            matmul(&e, &Packed::new(&st, self.cols, n), &mut out);
+            add(d, &out);
         }
     }
 
@@ -289,6 +503,9 @@ fn solve(w: &[f32], g: &Gram, sweeps: usize, damp: f32) -> Vec<Q4Block> {
         Some(c) => {
             let mut b = vec![0.0f32; w.len()];
             matmul(w, &Packed::new(c, cols, cols), &mut b);
+            if let Some(d) = &g.drift {
+                add(&mut b, d);
+            }
             matmul(&dense, &ph, &mut grad);
             for ((g, b), w) in grad.iter_mut().zip(&b).zip(w) {
                 *g = b + lam * w - *g;
@@ -353,6 +570,8 @@ struct Recipe {
     base: Base,
     /// Calibrate on the partly quantized model's own (rounded) inputs, layer after layer.
     sequential: bool,
+    /// Also cancel the residual stream's accumulated error (sequential only).
+    drift: bool,
     /// Account for the `Q8_0` rounding of the inputs.
     q8_aware: bool,
     /// Sites that get the recipe's method; the others get `Diag(Activation)`.
@@ -367,7 +586,7 @@ enum Base {
     Descent(usize),
 }
 
-/// `ref | ls | imx | imxll | cdN | q8cdN | seqN`, plus `@o`, `@v`, `@ov` (only those sites) and
+/// `ref | ls | imx | imxll | cdN | q8cdN | seqN | resN`, plus `@o`, `@v`, `@ov` (only those sites) and
 /// `/damp`.
 fn recipe(name: &str) -> Res<Recipe> {
     let (name, damp) = match name.split_once('/') {
@@ -382,6 +601,7 @@ fn recipe(name: &str) -> Res<Recipe> {
         None => (name, 0x7F),
     };
     let sweeps = |s: &str| s.parse::<usize>().map_err(|e| format!("{name}: {e}"));
+    let drift = name.starts_with("res");
     let (base, sequential, q8_aware) = match name {
         "ref" => (Base::Ref, false, false),
         "ls" => (Base::Diag(DiagWeight::None), false, false),
@@ -389,12 +609,13 @@ fn recipe(name: &str) -> Res<Recipe> {
         "imxll" => (Base::Diag(DiagWeight::LlamaImatrix), false, false),
         n if n.starts_with("q8cd") => (Base::Descent(sweeps(&n[4..])?), false, true),
         n if n.starts_with("cd") => (Base::Descent(sweeps(&n[2..])?), false, false),
-        n if n.starts_with("seq") => (Base::Descent(sweeps(&n[3..])?), true, true),
+        n if n.starts_with("seq") || drift => (Base::Descent(sweeps(&n[3..])?), true, true),
         other => return Err(format!("unknown recipe `{other}`")),
     };
     Ok(Recipe {
         base,
         sequential,
+        drift,
         q8_aware,
         mask,
         damp,
@@ -530,7 +751,13 @@ impl Ctx {
                 }));
             }
             drop((h, hs));
-            let (p, q8, own) = grams(&a, &a_s, dim);
+            let (p, q8, mut own) = grams(&a, &a_s, dim);
+            for (i, r) in recipes.iter().enumerate() {
+                if let (true, Some(g), Some(a), Some(xq)) = (r.drift, &mut own[i], &a_s[i], &xs[i])
+                {
+                    g.add_drift(a, &x, xq, dim);
+                }
+            }
             stage(&[3], &p, q8.as_ref(), &own, &mut done);
             add(&mut x, &apply(&ow[3], &a, &a));
             for (i, a) in a_s.iter().enumerate() {
@@ -580,7 +807,13 @@ impl Ctx {
                 for i in 0..recipes.len() {
                     if let (Some(o), Some(h), Some([wg, wu])) = (&mut own[i], &hs[i], &qw[i]) {
                         let hb = &h[bi * batch * dim..][..hb.len()];
-                        o.add(&fake_q8(&glu(wg, wu, hb), c.ffn_dim), &g);
+                        let seen = fake_q8(&glu(wg, wu, hb), c.ffn_dim);
+                        o.add(&seen, &g);
+                        if let (true, Some(xq)) = (recipes[i].drift, &xs[i]) {
+                            let at = bi * batch * dim;
+                            let to = at + hb.len();
+                            o.add_drift(&seen, &x[at..to], &xq[at..to], dim);
+                        }
                     }
                 }
                 let at = bi * batch * dim;
@@ -666,7 +899,6 @@ impl Ctx {
     }
 
     fn write(&self, g: &GgufFile, cand: &Cand, path: &str) -> Res<u64> {
-        let c = self.orig.cfg;
         let mut tensors = Vec::new();
         for t in &g.tensors {
             let data: Data = if t.name == "token_embd.weight" {
@@ -716,10 +948,130 @@ impl Ctx {
                 data: bytes.into(),
             });
         }
-        let _ = c;
         let f = File::create(path).map_err(|e| format!("{:?}", e.kind()))?;
         write_gguf(&mut BufWriter::new(f), g, &tensors)
     }
+}
+
+impl Ctx {
+    /// Damage of quantizing each matrix of `cand` alone: mean KL to the original model, measured
+    /// on calibration text. Only the layers from the changed one on are recomputed.
+    fn sensitivity(&self, cand: &Cand, seqs: &[Vec<usize>], table: &[f32]) -> Res<Vec<[f64; 7]>> {
+        let c = self.orig.cfg;
+        let mut states = vec![embed(table, c.dim, seqs)];
+        let mut layers = Vec::new();
+        for l in 0..c.n_layer {
+            let w: Vec<Weight> = (0..7)
+                .map(|s| Ok(self.dense_weight(&self.orig.site(l, s)?, s, false)))
+                .collect::<Res<_>>()?;
+            let w: [Weight; 7] = w.try_into().map_err(|_| "seven sites")?;
+            let lv = self.orig.vecs(l)?;
+            let mut x = states[l].clone();
+            run_layer(&c, &lv, &w, &mut x, self.seq, self.batch());
+            states.push(x);
+            layers.push((lv, w));
+        }
+        let norm = self.orig.out_norm()?;
+        let id = self.head_weight(table, false);
+        let reference = rmsnorm_rows(&states[c.n_layer], &norm, c.rms_eps);
+        let mut out = vec![[0.0; 7]; c.n_layer];
+        for l in 0..c.n_layer {
+            for s in 0..7 {
+                let mut x = states[l].clone();
+                let q = self.weight(&cand.layers[l][s], s);
+                let kept = std::mem::replace(&mut layers[l].1[s], q);
+                for (lv, w) in &layers[l..] {
+                    run_layer(&c, lv, w, &mut x, self.seq, self.batch());
+                }
+                layers[l].1[s] = kept;
+                let h = rmsnorm_rows(&x, &norm, c.rms_eps);
+                let r = self.compare(seqs, &reference, &id.w, &h, &id);
+                out[l][s] = interval(&r, |s| s.kl / s.n).0;
+            }
+        }
+        Ok(out)
+    }
+
+    fn head_weight(&self, w: &[f32], q8: bool) -> Weight {
+        Weight {
+            w: Packed::new(w, self.orig.cfg.vocab, self.orig.cfg.dim),
+            q8,
+        }
+    }
+
+    /// The size/quality ladder: the embedding and the LM head share one matrix, as in the
+    /// original model, and the bytes that frees buy `Q8_0` for the matrices where they pay most.
+    fn ladder(
+        &self,
+        name: &str,
+        base: &Cand,
+        kl: &[[f64; 7]],
+        full: usize,
+    ) -> Res<Vec<(String, Cand)>> {
+        let table = self.orig.embd()?;
+        let mut order: Vec<(f64, usize, usize)> = Vec::new();
+        for (l, row) in kl.iter().enumerate() {
+            for (s, k) in row.iter().enumerate() {
+                let (r, c) = site_shape(&self.orig.cfg, s);
+                order.push((k / (r * c) as f64, l, s));
+            }
+        }
+        order.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut out = Vec::new();
+        let mut c = base.clone();
+        c.head = None;
+        out.push((format!("{name}, shared Q4_0 table"), c.clone()));
+        c.embd = Data::Q8(q8_rows(&table));
+        let low = c.bytes();
+        out.push((format!("{name}, shared Q8_0 table"), c.clone()));
+        let steps = [0.1, 0.25, 0.5, 0.75, 1.0];
+        let mut next = 0;
+        for (upgraded, &(_, l, s)) in order.iter().enumerate() {
+            let w = self.orig.site(l, s)?;
+            let new = Data::Q8(q8_rows(&w));
+            let after = c.bytes() + new.bytes() - c.layers[l][s].bytes();
+            while next < steps.len()
+                && after as f64 > low as f64 + steps[next] * (full - low) as f64
+            {
+                out.push((
+                    format!("{name}, shared Q8_0 table + {upgraded} matrices in Q8_0"),
+                    c.clone(),
+                ));
+                next += 1;
+            }
+            c.layers[l][s] = new;
+        }
+        out.push(("everything in Q8_0, shared table".into(), c));
+        Ok(out)
+    }
+}
+
+/// Runs `path` through the integer kernels, one token at a time, and compares the logits with the
+/// batched evaluator's.
+fn check_kernels(ctx: &Ctx, cand: &Cand, path: &str, ids: &[usize]) -> Res<String> {
+    let lim = GgufLimits::default();
+    let mut r = BufReader::new(File::open(path).map_err(|e| format!("{:?}", e.kind()))?);
+    let g = GgufFile::read_header(&mut r, &lim).map_err(|e| e.to_string())?;
+    let m = Qwen2Model::load(&g, &mut r, &lim)?;
+    let c = ctx.orig.cfg;
+    let e = cand.embd.dense();
+    let h = ctx.hidden(&[ids.to_vec()], &e, |l, s| Some(&cand.layers[l][s]))?;
+    let head = ctx.head_weight(&cand.head.as_ref().map_or(e, Data::dense), true);
+    let l = apply(&head, &h, &fake_q8(&h, c.dim));
+    let mut cache = m.new_cache(ids.len());
+    let (mut same, mut worst, n) = (0, 0.0f32, ids.len().min(48));
+    for (t, id) in ids.iter().enumerate().take(n) {
+        let k = m.forward(*id, &mut cache, Path::Optimized(&CpuSwarBackend))?;
+        let b = &l[t * c.vocab..(t + 1) * c.vocab];
+        same += usize::from(argmax(&k) == argmax(b));
+        worst = k
+            .iter()
+            .zip(b)
+            .fold(worst, |w, (x, y)| w.max((x - y).abs()));
+    }
+    Ok(format!(
+        "Integer kernels on the written file, against the batched evaluator: {same}/{n} same top-1, largest logit difference {worst:.4}\n\n"
+    ))
 }
 
 /// Loads the matrices of the official GGUF.
@@ -901,14 +1253,25 @@ fn main() -> Res<()> {
     let tok = Tokenizer::from_gguf(&g)?;
     let mut sr = open(&one("--orig")?)?;
     let st = SafeTensors::read_header(&mut sr)?;
-    let ctx = Ctx {
+    let mut ctx = Ctx {
         orig: Orig {
             st,
             file: Mutex::new(sr),
             cfg,
+            basis: None,
         },
         seq: num("--seq", 512)?,
     };
+    // `--basis sort`, `--basis 0.5` or `--basis sort,0.5`.
+    if let Ok(v) = one("--basis") {
+        let beta = v
+            .split(',')
+            .find_map(|x| x.parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let sort = v.split(',').any(|x| x == "sort");
+        ctx.orig.basis = Some(ctx.orig.choose_basis(sort, beta)?);
+    }
+    let ctx = ctx;
     let mut report = String::new();
     let off = official(&g, &mut gr, &cfg)?;
     let names: Vec<String> = one("--recipes")
@@ -919,7 +1282,12 @@ fn main() -> Res<()> {
         .collect();
     let recipes: Vec<Recipe> = names.iter().map(|n| recipe(n)).collect::<Res<_>>()?;
 
-    let mut cands: Vec<(String, Cand)> = vec![("official Q4_0".into(), off)];
+    let mut cands: Vec<(String, Cand)> = Vec::new();
+    // The official file is in the original basis, so it is only comparable there.
+    if ctx.orig.basis.is_none() {
+        cands.push(("official Q4_0".into(), off));
+    }
+    let first = cands.len();
     if !recipes.is_empty() {
         let calib = sample(
             &tok,
@@ -935,11 +1303,48 @@ fn main() -> Res<()> {
         );
         cands.extend(names.iter().cloned().zip(made));
     }
-    if let Some(i) = names.iter().position(|n| n == "ref") {
+    if let (Some(i), 1) = (names.iter().position(|n| n == "ref"), first) {
         report.push_str("### Reproducing the official file with ggml's reference method\n\n");
         report.push_str(&reproduction(&cands[0].1, &cands[i + 1].1, &ctx.orig)?);
         report.push('\n');
         print!("{report}");
+    }
+    // `--mix recipe`: size against quality, starting from that recipe.
+    if let Ok(name) = one("--mix") {
+        let i = cands
+            .iter()
+            .position(|c| c.0 == name)
+            .ok_or_else(|| format!("no recipe {name}"))?;
+        let mut seqs = sample(
+            &tok,
+            &text(&one("--calib")?)?,
+            num("--mix-seqs", 4)? + 1,
+            ctx.seq,
+        )?;
+        seqs.remove(0); // shared with the calibration sample
+        let t = Instant::now();
+        let table = ctx.orig.embd()?;
+        let kl = ctx.sensitivity(&cands[i].1, &seqs, &table)?;
+        eprintln!("sensitivity: {:.0} s", t.elapsed().as_secs_f64());
+        let mut line = format!(
+            "### KL ×1e5 to the original when only one matrix is in Q4_0 (`{name}`)\n\n| layer | {} |\n|---|{}\n",
+            SITES.join(" | "),
+            "---|".repeat(7)
+        );
+        for (l, row) in kl.iter().enumerate() {
+            let cells: Vec<String> = row.iter().map(|k| format!("{:.1}", k * 1e5)).collect();
+            let _ = writeln!(line, "| {l} | {} |", cells.join(" | "));
+        }
+        let mut order: Vec<String> = Vec::new();
+        let full = cands[i].1.bytes();
+        let more = ctx.ladder(&name, &cands[i].1, &kl, full)?;
+        for (n, c) in &more {
+            order.push(format!("{n}: {} bytes", c.bytes()));
+        }
+        let _ = writeln!(line, "\n{}\n", order.join("; "));
+        print!("{line}");
+        report.push_str(&line);
+        cands.extend(more);
     }
     for w in opt.get("--write").into_iter().flatten() {
         let (name, path) = w.split_once('=').ok_or("--write recipe=path")?;
@@ -952,6 +1357,10 @@ fn main() -> Res<()> {
             "Wrote `{name}`: {n} bytes (official file: {} bytes)\n\n",
             g.file_len
         );
+        print!("{line}");
+        report.push_str(&line);
+        let ids = sample(&tok, &text(&one("--calib")?)?, 1, ctx.seq)?;
+        let line = check_kernels(&ctx, &c.1, path, &ids[0])?;
         print!("{line}");
         report.push_str(&line);
     }
@@ -969,10 +1378,7 @@ fn main() -> Res<()> {
             n_eval * (ctx.seq / 2 - 1),
             ctx.seq
         );
-        let id = Weight {
-            w: Packed::new(&table, cfg.vocab, cfg.dim),
-            q8: false,
-        };
+        let id = ctx.head_weight(&table, false);
         let base = ctx.compare(&seqs, &reference, &ptable, &reference, &id);
         let _ = writeln!(sec, "{}", table_row("original", table.len() * 4, &base));
         drop(id);
@@ -992,11 +1398,8 @@ fn main() -> Res<()> {
         };
         if one("--ablate").is_ok() {
             // Only one group quantized, everything else original.
-            let c = &cands[1.min(cands.len() - 1)].1;
-            let id = Weight {
-                w: Packed::new(&table, cfg.vocab, cfg.dim),
-                q8: false,
-            };
+            let c = &cands[first.min(cands.len() - 1)].1;
+            let id = ctx.head_weight(&table, false);
             for (s, site) in SITES.iter().enumerate() {
                 let h = ctx.hidden(&seqs, &table, |l, k| (k == s).then(|| &c.layers[l][k]))?;
                 let r = ctx.compare(&seqs, &reference, &ptable, &h, &id);
@@ -1007,10 +1410,7 @@ fn main() -> Res<()> {
             let r = ctx.compare(&seqs, &reference, &ptable, &h, &id);
             done("only token_embd", c.embd.bytes(), &r, &mut sec);
             if let Some(hd) = &c.head {
-                let w = Weight {
-                    w: Packed::new(&hd.dense(), cfg.vocab, cfg.dim),
-                    q8: true,
-                };
+                let w = ctx.head_weight(&hd.dense(), true);
                 let r = ctx.compare(&seqs, &reference, &ptable, &reference, &w);
                 done("only output", hd.bytes(), &r, &mut sec);
             }
