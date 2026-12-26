@@ -433,7 +433,7 @@ impl Gram {
     }
 
     /// Lets this site also cancel the residual stream's error so far: `fp - own` per token.
-    fn add_drift(&mut self, seen: &[f32], fp: &[f32], own: &[f32], dim: usize) {
+    fn add_drift(&mut self, seen: &[f32], fp: &[f32], own: &[f32], dim: usize, share: f32) {
         let d = self.drift.get_or_insert_with(|| vec![0.0; dim * self.cols]);
         const T: usize = 1024;
         for ((s, f), o) in seen
@@ -446,7 +446,7 @@ impl Gram {
             let mut st = vec![0.0f32; s.len()];
             for t in 0..n {
                 for r in 0..dim {
-                    e[r * n + t] = f[t * dim + r] - o[t * dim + r];
+                    e[r * n + t] = share * (f[t * dim + r] - o[t * dim + r]);
                 }
                 for j in 0..self.cols {
                     st[j * n + t] = s[t * self.cols + j];
@@ -572,8 +572,12 @@ struct Recipe {
     base: Base,
     /// Calibrate on the partly quantized model's own (rounded) inputs, layer after layer.
     sequential: bool,
-    /// Also cancel the residual stream's accumulated error (sequential only).
-    drift: bool,
+    /// Share of the residual stream's accumulated error to cancel in `attn_output` and
+    /// `ffn_down` (sequential only), as LoaQ does with a tuned strength.
+    drift: f32,
+    /// In those two sites, weigh each token by the norm that follows, so the few tokens with
+    /// huge activations do not decide the fit (LoaQ's normalized target).
+    even: bool,
     /// Account for the `Q8_0` rounding of the inputs.
     q8_aware: bool,
     /// Sites that get the recipe's method; the others get `Diag(Activation)`.
@@ -588,7 +592,8 @@ enum Base {
     Descent(usize),
 }
 
-/// `ref | ls | imx | imxll | cdN | q8cdN | seqN | resN`, plus `@o`, `@v`, `@ov` (only those sites) and
+/// `ref | ls | imx | imxll | cdN | q8cdN | seqN | resN | resN*strength`, `n` in front for
+/// the normalized target, plus `@o`, `@v`, `@ov` (only those sites) and
 /// `/damp`.
 fn recipe(name: &str) -> Res<Recipe> {
     let (name, damp) = match name.split_once('/') {
@@ -603,7 +608,15 @@ fn recipe(name: &str) -> Res<Recipe> {
         None => (name, 0x7F),
     };
     let sweeps = |s: &str| s.parse::<usize>().map_err(|e| format!("{name}: {e}"));
-    let drift = name.starts_with("res");
+    let (name, even) = match name.strip_prefix('n') {
+        Some(n) => (n, true),
+        None => (name, false),
+    };
+    let (name, drift) = match (name.starts_with("res"), name.split_once('*')) {
+        (true, Some((n, d))) => (n, d.parse::<f32>().map_err(|e| e.to_string())?),
+        (true, None) => (name, 1.0),
+        (false, _) => (name, 0.0),
+    };
     let (base, sequential, q8_aware) = match name {
         "ref" => (Base::Ref, false, false),
         "ls" => (Base::Diag(DiagWeight::None), false, false),
@@ -611,20 +624,61 @@ fn recipe(name: &str) -> Res<Recipe> {
         "imxll" => (Base::Diag(DiagWeight::LlamaImatrix), false, false),
         n if n.starts_with("q8cd") => (Base::Descent(sweeps(&n[4..])?), false, true),
         n if n.starts_with("cd") => (Base::Descent(sweeps(&n[2..])?), false, false),
-        n if n.starts_with("seq") || drift => (Base::Descent(sweeps(&n[3..])?), true, true),
+        n if n.starts_with("seq") || drift > 0.0 => (Base::Descent(sweeps(&n[3..])?), true, true),
         other => return Err(format!("unknown recipe `{other}`")),
     };
     Ok(Recipe {
         base,
         sequential,
         drift,
+        even,
         q8_aware,
         mask,
         damp,
     })
 }
 
+/// Multiplies row `t` of `x` by `s[t]`.
+fn scale_rows(x: &[f32], s: &[f32]) -> Vec<f32> {
+    let cols = x.len() / s.len();
+    x.chunks(cols)
+        .zip(s)
+        .flat_map(|(r, k)| r.iter().map(move |v| v * k))
+        .collect()
+}
+
 impl Recipe {
+    /// Adds the statistics of a site that writes to the residual stream. `stream` is the stream
+    /// before the site in the original model, the same in this recipe's model, and the original
+    /// one after the site.
+    fn target(
+        &self,
+        g: &mut Gram,
+        seen: &[f32],
+        fp: &[f32],
+        stream: (&[f32], &[f32], &[f32]),
+        dim: usize,
+    ) {
+        let (before, own, after) = stream;
+        if !self.even {
+            g.add(seen, fp);
+            if self.drift > 0.0 {
+                g.add_drift(seen, before, own, dim, self.drift);
+            }
+            return;
+        }
+        let s: Vec<f32> = after
+            .chunks(dim)
+            .map(|r| 1.0 / (r.iter().map(|v| v * v).sum::<f32>() / dim as f32 + 1e-6).sqrt())
+            .collect();
+        let seen = scale_rows(seen, &s);
+        g.add(&seen, &scale_rows(fp, &s));
+        if self.drift > 0.0 {
+            let (b, o) = (scale_rows(before, &s), scale_rows(own, &s));
+            g.add_drift(&seen, &b, &o, dim, self.drift);
+        }
+    }
+
     fn run(&self, w: &[f32], cols: usize, site: usize, plain: &Gram, own: Option<&Gram>) -> Data {
         let base = if self.mask >> site & 1 == 1 {
             self.base
@@ -753,15 +807,21 @@ impl Ctx {
                 }));
             }
             drop((h, hs));
-            let (p, q8, mut own) = grams(&a, &a_s, dim);
+            let (p, q8, _) = grams(&a, &[], dim);
+            let mut own: Vec<Option<Gram>> = a_s
+                .iter()
+                .map(|a| a.as_ref().map(|_| Gram::new(dim, true)))
+                .collect();
+            let mut after = x.clone();
+            add(&mut after, &apply(&ow[3], &a, &a));
             for (i, r) in recipes.iter().enumerate() {
-                if let (true, Some(g), Some(a), Some(xq)) = (r.drift, &mut own[i], &a_s[i], &xs[i])
-                {
-                    g.add_drift(a, &x, xq, dim);
+                if let (Some(g), Some(a8), Some(xq)) = (&mut own[i], &a_s[i], &xs[i]) {
+                    r.target(g, a8, &a, (&x, xq, &after), dim);
+                    mirror(&mut g.h, dim);
                 }
             }
             stage(&[3], &p, q8.as_ref(), &own, &mut done);
-            add(&mut x, &apply(&ow[3], &a, &a));
+            x = after;
             for (i, a) in a_s.iter().enumerate() {
                 if let (Some(a), Some(x)) = (a, &mut xs[i]) {
                     add(x, &apply(&self.weight(&done[i][3], 3), a, a));
@@ -802,24 +862,24 @@ impl Ctx {
                 .collect();
             for (bi, hb) in h.chunks(batch * dim).enumerate() {
                 let g = glu(&ow[4], &ow[5], hb);
+                let at = bi * batch * dim;
+                let to = at + hb.len();
+                let mut after = x[at..to].to_vec();
+                add(&mut after, &apply(&ow[6], &g, &g));
                 plain.add(&g, &g);
                 if let Some(q) = &mut q8 {
                     q.add(&fake_q8(&g, c.ffn_dim), &g);
                 }
                 for i in 0..recipes.len() {
-                    if let (Some(o), Some(h), Some([wg, wu])) = (&mut own[i], &hs[i], &qw[i]) {
-                        let hb = &h[bi * batch * dim..][..hb.len()];
-                        let seen = fake_q8(&glu(wg, wu, hb), c.ffn_dim);
-                        o.add(&seen, &g);
-                        if let (true, Some(xq)) = (recipes[i].drift, &xs[i]) {
-                            let at = bi * batch * dim;
-                            let to = at + hb.len();
-                            o.add_drift(&seen, &x[at..to], &xq[at..to], dim);
-                        }
+                    if let (Some(o), Some(h), Some([wg, wu]), Some(xq)) =
+                        (&mut own[i], &hs[i], &qw[i], &xs[i])
+                    {
+                        let seen = fake_q8(&glu(wg, wu, &h[at..to]), c.ffn_dim);
+                        let own_x = &xq[at..to];
+                        recipes[i].target(o, &seen, &g, (&x[at..to], own_x, &after), dim);
                     }
                 }
-                let at = bi * batch * dim;
-                add(&mut x[at..at + hb.len()], &apply(&ow[6], &g, &g));
+                x[at..to].copy_from_slice(&after);
             }
             let plain = plain.finish();
             let q8 = q8.map(Gram::finish);

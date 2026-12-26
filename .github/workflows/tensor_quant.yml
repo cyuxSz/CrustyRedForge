@@ -59,10 +59,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: calib-wiki
-            args: --recipes seq4 --calib-seqs 128
-          - name: calib-mixed
-            args: --recipes seq4,cd4 --calib-seqs 128 --calib models/mixed.txt
+          - name: normalized
+            args: --recipes 'nseq4,nres4*0.15,nres4*0.5'
+          - name: strength
+            args: --recipes 'res4*0.15,res4*0.5,seq4/0.05'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
