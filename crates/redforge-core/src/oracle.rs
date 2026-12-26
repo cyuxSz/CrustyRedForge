@@ -6,17 +6,13 @@ use crate::corpus::{
 };
 use crate::profiler::{
     HardwareProfile, TempInputFile, collect_hardware_profile, collect_hardware_profile_with_file,
-    kill_process_by_pid,
 };
+pub use crate::sandbox::RunPolicy;
+use crate::sandbox::SandboxedRun;
+use crate::supervisor::{Limits, StdinSource, run_supervised};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScoreWeights {
@@ -81,6 +77,8 @@ pub struct BaselineOracle {
     gate1_wire: Vec<u8>,
     bench_wire: Vec<u8>,
     expected_bench_sha256: String,
+    expected_bench_len: usize,
+    baseline_policy: RunPolicy,
     shared_gate1_in: Option<TempInputFile>,
     shared_bench_in: Option<TempInputFile>,
 }
@@ -89,224 +87,6 @@ pub struct RunCapture {
     pub stdout: Vec<u8>,
     pub stderr: String,
     pub elapsed_ms: f64,
-}
-
-#[derive(Debug, Clone)]
-enum LinuxSandbox {
-    BwrapAndPrlimit { bwrap: PathBuf, prlimit: PathBuf },
-    PrlimitOnly { prlimit: PathBuf },
-    BwrapOnly { bwrap: PathBuf },
-    None,
-}
-
-fn resolve_exe_path(name: &str) -> Option<PathBuf> {
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let cand = dir.join(name);
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    let fallback = PathBuf::from(format!("/usr/bin/{name}"));
-    fallback.is_file().then_some(fallback)
-}
-
-fn detect_linux_sandbox() -> &'static LinuxSandbox {
-    static SANDBOX: OnceLock<LinuxSandbox> = OnceLock::new();
-    SANDBOX.get_or_init(|| {
-        if !cfg!(target_os = "linux") {
-            return LinuxSandbox::None;
-        }
-        let prlimit_path = resolve_exe_path("prlimit").filter(|p| {
-            Command::new(p)
-                .args(["--cpu=5", "--", "/bin/true"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-        });
-        let bwrap_path = resolve_exe_path("bwrap").filter(|p| {
-            Command::new(p)
-                .args([
-                    "--ro-bind",
-                    "/",
-                    "/",
-                    "--dev",
-                    "/dev",
-                    "--proc",
-                    "/proc",
-                    "--unshare-net",
-                    "--clearenv",
-                    "--die-with-parent",
-                    "--",
-                    "/bin/true",
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-        });
-
-        match (bwrap_path, prlimit_path) {
-            (Some(bwrap), Some(prlimit)) => LinuxSandbox::BwrapAndPrlimit { bwrap, prlimit },
-            (None, Some(prlimit)) => LinuxSandbox::PrlimitOnly { prlimit },
-            (Some(bwrap), None) => LinuxSandbox::BwrapOnly { bwrap },
-            (None, None) => LinuxSandbox::None,
-        }
-    })
-}
-
-/// Execution policy for untrusted candidate binaries.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct RunPolicy {
-    /// Disable `RLIMIT_AS` virtual address space cap (required for ASan shadow memory, Zig, Rattle).
-    /// CPU time limit (`--cpu`), network isolation (`--unshare-net`), env isolation (`env_clear`),
-    /// and Gate 1.5 Peak RSS anti-DoS remain active.
-    pub disable_as_limit: bool,
-    /// Set strict halt-on-error options for Clang/GCC ASan + UBSan binaries.
-    pub asan_mode: bool,
-}
-
-impl RunPolicy {
-    pub fn for_gate1(language: Language, strict: bool) -> Self {
-        let disable_as_limit =
-            crate::adapters::adapter_for(language).needs_relaxed_as_limit(strict);
-        let asan_mode = strict && matches!(language, Language::C | Language::Cpp);
-        Self {
-            disable_as_limit,
-            asan_mode,
-        }
-    }
-
-    pub fn for_gate2(language: Language) -> Self {
-        let disable_as_limit = crate::adapters::adapter_for(language).needs_relaxed_as_limit(false);
-        Self {
-            disable_as_limit,
-            asan_mode: false,
-        }
-    }
-}
-
-/// Applies strict environment isolation so untrusted candidate binaries NEVER inherit host secrets
-/// (`REDFORGE_API_KEY`, `GH_TOKEN`, cloud credentials, `HOME`, etc.).
-pub(crate) fn apply_isolated_candidate_env(cmd: &mut Command, asan_mode: bool) {
-    cmd.env_clear()
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .env("TZ", "UTC");
-    #[cfg(windows)]
-    if let Some(sys_root) = std::env::var_os("SYSTEMROOT") {
-        cmd.env("SYSTEMROOT", sys_root);
-    }
-    if asan_mode {
-        cmd.env(
-            "ASAN_OPTIONS",
-            "detect_leaks=0:halt_on_error=1:abort_on_error=0",
-        )
-        .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1");
-    }
-}
-
-fn build_sandboxed_command_with_policy(
-    binary: &Path,
-    timeout_ms: u64,
-    policy: RunPolicy,
-) -> Command {
-    let cpu_secs = (timeout_ms.div_ceil(1000)).max(2);
-    // 2 GiB virtual address space cap for standard Rust/Blood binaries; bypassed for ASan/Zig/Rattle.
-    let as_bytes: u64 = 2 * 1024 * 1024 * 1024;
-    let mut cmd = match detect_linux_sandbox() {
-        LinuxSandbox::BwrapAndPrlimit { bwrap, prlimit } => {
-            let mut cmd = Command::new(bwrap);
-            cmd.args([
-                "--ro-bind",
-                "/",
-                "/",
-                "--dev",
-                "/dev",
-                "--proc",
-                "/proc",
-                "--unshare-net",
-                "--clearenv",
-                "--setenv",
-                "LC_ALL",
-                "C",
-                "--setenv",
-                "LANG",
-                "C",
-                "--setenv",
-                "TZ",
-                "UTC",
-                "--die-with-parent",
-            ]);
-            if policy.asan_mode {
-                cmd.args([
-                    "--setenv",
-                    "ASAN_OPTIONS",
-                    "detect_leaks=0:halt_on_error=1:abort_on_error=0",
-                    "--setenv",
-                    "UBSAN_OPTIONS",
-                    "halt_on_error=1:print_stacktrace=1",
-                ]);
-            }
-            cmd.arg("--").arg(prlimit);
-            if !policy.disable_as_limit {
-                cmd.arg(format!("--as={as_bytes}"));
-            }
-            cmd.args([&format!("--cpu={cpu_secs}"), "--"]).arg(binary);
-            cmd
-        }
-        LinuxSandbox::PrlimitOnly { prlimit } => {
-            let mut cmd = Command::new(prlimit);
-            if !policy.disable_as_limit {
-                cmd.arg(format!("--as={as_bytes}"));
-            }
-            cmd.args([&format!("--cpu={cpu_secs}"), "--"]).arg(binary);
-            cmd
-        }
-        LinuxSandbox::BwrapOnly { bwrap } => {
-            let mut cmd = Command::new(bwrap);
-            cmd.args([
-                "--ro-bind",
-                "/",
-                "/",
-                "--dev",
-                "/dev",
-                "--proc",
-                "/proc",
-                "--unshare-net",
-                "--clearenv",
-                "--setenv",
-                "LC_ALL",
-                "C",
-                "--setenv",
-                "LANG",
-                "C",
-                "--setenv",
-                "TZ",
-                "UTC",
-                "--die-with-parent",
-            ]);
-            if policy.asan_mode {
-                cmd.args([
-                    "--setenv",
-                    "ASAN_OPTIONS",
-                    "detect_leaks=0:halt_on_error=1:abort_on_error=0",
-                    "--setenv",
-                    "UBSAN_OPTIONS",
-                    "halt_on_error=1:print_stacktrace=1",
-                ]);
-            }
-            cmd.arg("--").arg(binary);
-            cmd
-        }
-        LinuxSandbox::None => Command::new(binary),
-    };
-    apply_isolated_candidate_env(&mut cmd, policy.asan_mode);
-    cmd
 }
 
 /// Repeats a framed wire stream `scale` times so Gate 2 measurements exceed process startup noise.
@@ -322,8 +102,8 @@ pub fn scale_wire_stream(wire: &[u8], scale: usize) -> Vec<u8> {
     out
 }
 
-/// Runs a binary with zero-polling `child.wait()` timing and a separate Condvar watchdog thread
-/// that kills hung/infinite-loop candidates if they exceed `timeout_ms`.
+/// Runs a binary isolated and supervised: `timeout_ms` and the output caps of the policy are
+/// enforced by a watchdog, without polling.
 pub fn run_binary_once(
     binary: &Path,
     wire_input: &[u8],
@@ -338,179 +118,51 @@ pub fn run_binary_once_with_policy(
     timeout_ms: u64,
     policy: RunPolicy,
 ) -> Result<RunCapture, String> {
-    let t0 = Instant::now();
-    let mut cmd = build_sandboxed_command_with_policy(binary, timeout_ms, policy);
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to spawn {}: {e}", binary.display()))?;
-
-    let pid = child.id();
-
-    let stdin_data = wire_input.to_vec();
-    let mut stdin_pipe = child.stdin.take();
-    let writer_handle = thread::spawn(move || {
-        if let Some(mut s) = stdin_pipe.take() {
-            let _ = s.write_all(&stdin_data);
-        }
-    });
-
-    let mut stdout_pipe = child.stdout.take();
-    let stdout_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stdout_pipe.take() {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let mut stderr_pipe = child.stderr.take();
-    let stderr_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stderr_pipe.take() {
-            let _ = r.read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).to_string()
-    });
-
-    let done_pair = Arc::new((Mutex::new(false), Condvar::new()));
-    let timed_out = Arc::new(AtomicBool::new(false));
-    let deadline = Duration::from_millis(timeout_ms.max(250));
-
-    let wd_done = Arc::clone(&done_pair);
-    let wd_timed_out = Arc::clone(&timed_out);
-    let watchdog = thread::spawn(move || {
-        let (lock, cvar) = &*wd_done;
-        let Ok(guard) = lock.lock() else {
-            return;
-        };
-        let (finished, _) = cvar
-            .wait_timeout_while(guard, deadline, |done| !*done)
-            .unwrap_or_else(|e| e.into_inner());
-        if !*finished {
-            wd_timed_out.store(true, Ordering::SeqCst);
-            kill_process_by_pid(pid);
-        }
-    });
-
-    let status = child.wait().map_err(|e| format!("wait error: {e}"))?;
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-    {
-        let (lock, cvar) = &*done_pair;
-        if let Ok(mut done) = lock.lock() {
-            *done = true;
-            cvar.notify_all();
-        }
-    }
-    let _ = watchdog.join();
-    let _ = writer_handle.join();
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
-
-    if timed_out.load(Ordering::SeqCst) {
-        return Err(format!("timeout exceeded ({timeout_ms} ms) — killed"));
-    }
-
-    if !status.success() {
-        return Err(format!("non-zero exit ({:?}): {}", status.code(), stderr));
-    }
-
-    Ok(RunCapture {
-        stdout,
-        stderr,
-        elapsed_ms,
-    })
+    run_isolated(
+        binary,
+        StdinSource::Bytes(wire_input.to_vec()),
+        timeout_ms,
+        policy,
+    )
 }
 
-/// Runs a binary reading stdin directly from an existing `TempInputFile` (zero per-iteration clones
-/// or writer threads) with zero-polling `child.wait()` timing and a Condvar watchdog thread.
+/// Runs a binary reading stdin directly from an existing `TempInputFile` (zero per-iteration
+/// clones or writer threads).
 fn run_binary_once_from_file_with_policy(
     binary: &Path,
     stdin_file: &TempInputFile,
     timeout_ms: u64,
     policy: RunPolicy,
 ) -> Result<RunCapture, String> {
-    let stdin_stdio = stdin_file
+    let stdin = stdin_file
         .open_stdio()
         .ok_or_else(|| "failed opening shared stdin temp file".to_string())?;
-    let t0 = Instant::now();
-    let mut cmd = build_sandboxed_command_with_policy(binary, timeout_ms, policy);
-    let mut child = cmd
-        .stdin(stdin_stdio)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to spawn {}: {e}", binary.display()))?;
+    run_isolated(binary, StdinSource::Handle(stdin), timeout_ms, policy)
+}
 
-    let pid = child.id();
-
-    let mut stdout_pipe = child.stdout.take();
-    let stdout_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stdout_pipe.take() {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let mut stderr_pipe = child.stderr.take();
-    let stderr_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stderr_pipe.take() {
-            let _ = r.read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).to_string()
-    });
-
-    let done_pair = Arc::new((Mutex::new(false), Condvar::new()));
-    let timed_out = Arc::new(AtomicBool::new(false));
-    let deadline = Duration::from_millis(timeout_ms.max(250));
-
-    let wd_done = Arc::clone(&done_pair);
-    let wd_timed_out = Arc::clone(&timed_out);
-    let watchdog = thread::spawn(move || {
-        let (lock, cvar) = &*wd_done;
-        let Ok(guard) = lock.lock() else {
-            return;
-        };
-        let (finished, _) = cvar
-            .wait_timeout_while(guard, deadline, |done| !*done)
-            .unwrap_or_else(|e| e.into_inner());
-        if !*finished {
-            wd_timed_out.store(true, Ordering::SeqCst);
-            kill_process_by_pid(pid);
-        }
-    });
-
-    let status = child.wait().map_err(|e| format!("wait error: {e}"))?;
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-    {
-        let (lock, cvar) = &*done_pair;
-        if let Ok(mut done) = lock.lock() {
-            *done = true;
-            cvar.notify_all();
-        }
+fn run_isolated(
+    binary: &Path,
+    stdin: StdinSource,
+    timeout_ms: u64,
+    policy: RunPolicy,
+) -> Result<RunCapture, String> {
+    let cmd = SandboxedRun::new(binary, timeout_ms, policy).into_command();
+    let limits = Limits {
+        max_stdout_bytes: policy.max_stdout_bytes,
+        ..Limits::with_timeout(timeout_ms)
+    };
+    let out = run_supervised(cmd, stdin, true, &limits)?;
+    if !out.status.success() {
+        return Err(format!(
+            "non-zero exit ({:?}): {}",
+            out.status.code(),
+            out.stderr
+        ));
     }
-    let _ = watchdog.join();
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
-
-    if timed_out.load(Ordering::SeqCst) {
-        return Err(format!("timeout exceeded ({timeout_ms} ms) — killed"));
-    }
-
-    if !status.success() {
-        return Err(format!("non-zero exit ({:?}): {}", status.code(), stderr));
-    }
-
     Ok(RunCapture {
-        stdout,
-        stderr,
-        elapsed_ms,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        elapsed_ms: out.elapsed_ms,
     })
 }
 
@@ -544,6 +196,7 @@ pub fn benchmark_binary(
         iterations,
         timeout_ms,
         budget_warnings,
+        RunPolicy::for_gate2(language),
     )
 }
 
@@ -559,8 +212,8 @@ fn benchmark_binary_with_file(
     iterations: usize,
     timeout_ms: u64,
     budget_warnings: Vec<String>,
+    policy: RunPolicy,
 ) -> Result<(Vec<u8>, Telemetry), String> {
-    let policy = RunPolicy::for_gate2(language);
     let run_once = || match shared_in {
         Some(tf) => run_binary_once_from_file_with_policy(binary, tf, timeout_ms, policy),
         None => run_binary_once_with_policy(binary, wire_input, timeout_ms, policy),
@@ -720,9 +373,11 @@ impl BaselineOracle {
             iterations,
             timeout_ms,
             Vec::new(),
+            base_policy,
         )?;
 
         let expected_bench_sha256 = sha256_hex(&bench_raw);
+        let expected_bench_len = bench_raw.len();
         let expected_raw = expected_raw.unwrap_or(bench_raw);
         let expected_frames = decode_frames(&expected_raw)?;
         if expected_frames.len() != corpus.frames.len() {
@@ -745,6 +400,8 @@ impl BaselineOracle {
             gate1_wire,
             bench_wire,
             expected_bench_sha256,
+            expected_bench_len,
+            baseline_policy: base_policy,
             shared_gate1_in,
             shared_bench_in,
         })
@@ -763,7 +420,8 @@ impl BaselineOracle {
         language: Language,
         strict: bool,
     ) -> Gate1Result {
-        let policy = RunPolicy::for_gate1(language, strict);
+        let policy =
+            RunPolicy::for_gate1(language, strict).expecting_stdout(self.expected_raw.len());
         let cap = match &self.shared_gate1_in {
             Some(tf) => {
                 run_binary_once_from_file_with_policy(candidate_bin, tf, self.timeout_ms, policy)
@@ -790,7 +448,7 @@ impl BaselineOracle {
 
         let actual_sha = sha256_hex(&cap.stdout);
         if cap.stdout != self.expected_raw {
-            let shrunk = self.find_and_shrink_mismatch(candidate_bin, corpus, &cap.stdout);
+            let shrunk = self.find_and_shrink_mismatch(candidate_bin, corpus, &cap.stdout, policy);
             return Gate1Result {
                 passed: false,
                 output_sha256: actual_sha.clone(),
@@ -884,6 +542,7 @@ impl BaselineOracle {
             iterations,
             self.timeout_ms,
             budget_warnings,
+            RunPolicy::for_gate2(language).expecting_stdout(self.expected_bench_len),
         ) {
             Ok((bench_out, mut telemetry)) => {
                 if sha256_hex(&bench_out) != self.expected_bench_sha256 {
@@ -964,11 +623,30 @@ impl BaselineOracle {
         )
     }
 
+    /// Whether the candidate answers `wire` differently from the baseline. Both run under the
+    /// policy of their own language: under the plain one an ASan build cannot even start, which
+    /// would make every input look like a counterexample.
+    fn diverges_on(&self, candidate_bin: &Path, wire: &[u8], policy: RunPolicy) -> bool {
+        let Ok(exp) = run_binary_once_with_policy(
+            &self.binary_path,
+            wire,
+            self.timeout_ms,
+            self.baseline_policy,
+        ) else {
+            return false;
+        };
+        match run_binary_once_with_policy(candidate_bin, wire, self.timeout_ms, policy) {
+            Ok(act) => act.stdout != exp.stdout,
+            Err(_) => true,
+        }
+    }
+
     fn find_and_shrink_mismatch(
         &self,
         candidate_bin: &Path,
         corpus: &Corpus,
         actual_raw: &[u8],
+        policy: RunPolicy,
     ) -> Option<Vec<u8>> {
         if corpus.frames.is_empty() {
             return None;
@@ -988,7 +666,7 @@ impl BaselineOracle {
                     Some(actual_frames.len())
                 } else if actual_frames.len() > self.expected_frames.len() {
                     // Candidate emitted extra frames: probe single frames, fallback to last
-                    self.find_first_diverging_single_frame(candidate_bin, corpus)
+                    self.find_first_diverging_single_frame(candidate_bin, corpus, policy)
                         .or_else(|| Some(corpus.frames.len().saturating_sub(1)))
                 } else {
                     None
@@ -996,7 +674,7 @@ impl BaselineOracle {
             }
             Err(_) => {
                 // Corrupt framing on candidate stdout: locate first single frame that diverges or corrupts
-                self.find_first_diverging_single_frame(candidate_bin, corpus)
+                self.find_first_diverging_single_frame(candidate_bin, corpus, policy)
                     .or(Some(0))
             }
         }?;
@@ -1008,13 +686,7 @@ impl BaselineOracle {
             single_wire.clear();
             single_wire.extend_from_slice(&(payload.len() as u32).to_le_bytes());
             single_wire.extend_from_slice(payload);
-            let Ok(exp) = run_binary_once(&self.binary_path, &single_wire, self.timeout_ms) else {
-                return false;
-            };
-            match run_binary_once(candidate_bin, &single_wire, self.timeout_ms) {
-                Ok(act) => act.stdout != exp.stdout,
-                Err(_) => true,
-            }
+            self.diverges_on(candidate_bin, &single_wire, policy)
         });
         Some(shrunk)
     }
@@ -1023,17 +695,11 @@ impl BaselineOracle {
         &self,
         candidate_bin: &Path,
         corpus: &Corpus,
+        policy: RunPolicy,
     ) -> Option<usize> {
         for (idx, frame) in corpus.frames.iter().enumerate() {
             let single_wire = encode_frames(std::slice::from_ref(frame));
-            let Ok(exp) = run_binary_once(&self.binary_path, &single_wire, self.timeout_ms) else {
-                continue;
-            };
-            let diverges = match run_binary_once(candidate_bin, &single_wire, self.timeout_ms) {
-                Ok(act) => act.stdout != exp.stdout,
-                Err(_) => true,
-            };
-            if diverges {
+            if self.diverges_on(candidate_bin, &single_wire, policy) {
                 return Some(idx);
             }
         }

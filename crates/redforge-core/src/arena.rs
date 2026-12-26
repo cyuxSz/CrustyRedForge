@@ -86,6 +86,27 @@ pub struct ArenaReport {
 }
 
 impl ArenaReport {
+    /// Entries that did not produce a verified result, with the reason. Empty when every
+    /// language compiled, ran and matched the oracle.
+    pub fn failures(&self) -> Vec<String> {
+        if self.entries.is_empty() {
+            return vec!["the arena had no entries to verify".into()];
+        }
+        self.entries
+            .iter()
+            .filter(|e| !e.gate1_passed)
+            .map(|e| {
+                format!(
+                    "{} ({}/{}): {}",
+                    e.id,
+                    e.language.as_str(),
+                    e.backend.as_str(),
+                    e.error.as_deref().unwrap_or("failed without a reason")
+                )
+            })
+            .collect()
+    }
+
     /// Renders a reproducible Markdown comparison table (latency, RSS, binary, tokens, safety).
     pub fn to_markdown(&self) -> String {
         let mut md = String::new();
@@ -98,12 +119,13 @@ impl ArenaReport {
             self.bench_scale
         ));
         md.push_str(&format!(
-            "- **Oracle SHA-256:** `{}`\n- **Baseline ({}):** `{:.3} ms` · `{} KB` RSS · `{} B`\n\n",
+            "- **Oracle SHA-256:** `{}`\n- **Baseline ({}):** `{:.3} ms` · `{} KB` RSS · `{} B`\n- **Sandbox:** `{}`\n\n",
             &self.baseline_sha256[..16.min(self.baseline_sha256.len())],
             self.baseline_language.as_str(),
             self.baseline_ms,
             self.baseline_rss_kb,
-            self.baseline_bytes
+            self.baseline_bytes,
+            self.toolchain.sandbox
         ));
         md.push_str(
             "| ID | Lang | Backend | Safety | Gate 1 | Median | Speedup | Peak RSS | Binary | Tokens (rep) | Score |\n",
@@ -151,6 +173,20 @@ impl ArenaReport {
                 tok_str,
                 e.score_delta
             ));
+        }
+        let failures = self.failures();
+        if !failures.is_empty() {
+            md.push_str("\nNot verified:\n\n");
+            for failure in failures {
+                // One line each: compiler output spans many lines and would break the list.
+                let line = failure
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .replace('`', "'");
+                let line: String = line.chars().take(400).collect();
+                md.push_str(&format!("- {line}\n"));
+            }
         }
         md
     }
