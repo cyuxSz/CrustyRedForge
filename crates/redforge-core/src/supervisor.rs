@@ -190,7 +190,9 @@ pub(crate) fn run_supervised(
             .changed
             .wait_timeout_while(guard, budget, |s| s.phase == Phase::Running)
             .unwrap_or_else(|e| e.into_inner());
-        if state.phase == Phase::Running {
+        // Once the process has ended, the caller is only draining its output, against a deadline of
+        // its own: calling that a timeout would hide what is holding the pipe.
+        if state.phase == Phase::Running && !state.reaped {
             state.phase = Phase::TimedOut;
         }
         if state.phase != Phase::Finished && !state.reaped {
@@ -297,11 +299,28 @@ mod tests {
 
     #[test]
     fn a_grandchild_holding_the_pipe_cannot_hang_the_caller() {
-        let t0 = Instant::now();
-        let err = run_supervised(sh("sleep 20 &"), StdinSource::Null, true, &limits(500, 64))
-            .err()
-            .expect("the pipe never closes in time");
-        assert!(err.contains("left a process behind"), "{err}");
-        assert!(t0.elapsed() < Duration::from_secs(10));
+        // With the shortest budget, the watchdog's deadline always passes while the output is read.
+        for timeout_ms in [250, 500] {
+            let t0 = Instant::now();
+            let limits = limits(timeout_ms, 64);
+            let err = run_supervised(sh("sleep 20 &"), StdinSource::Null, true, &limits)
+                .err()
+                .expect("the pipe never closes in time");
+            assert!(err.contains("left a process behind"), "{err}");
+            assert!(t0.elapsed() < Duration::from_secs(10));
+        }
+    }
+
+    #[test]
+    fn a_process_that_outlives_its_deadline_is_reported_as_a_timeout() {
+        let err = run_supervised(
+            sh("exec sleep 20"),
+            StdinSource::Null,
+            true,
+            &limits(300, 64),
+        )
+        .err()
+        .expect("it must be killed");
+        assert!(err.contains("timeout exceeded (300 ms)"), "{err}");
     }
 }
