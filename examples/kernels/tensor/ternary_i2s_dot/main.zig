@@ -34,6 +34,16 @@ fn ternaryI2sDot(frame: []const u8) i32 {
     return (a0 +% a1) +% (a2 +% a3);
 }
 
+fn readFrame(reader: anytype, payload: *std.ArrayList(u8)) !bool {
+    var hdr: [4]u8 = undefined;
+    const n = try reader.readAll(&hdr);
+    if (n == 0) return false;
+    if (n < hdr.len) return error.EndOfStream;
+    try payload.resize(std.mem.readInt(u32, &hdr, .little));
+    try reader.readNoEof(payload.items);
+    return true;
+}
+
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     defer _ = gpa.deinit();
@@ -48,17 +58,12 @@ pub fn main() !void {
     var payload = std.ArrayList(u8).init(alloc);
     defer payload.deinit();
 
-    var hdr: [4]u8 = undefined;
     while (true) {
-        const n = try reader.readAll(&hdr);
-        if (n == 0) break;
-        if (n < 4) return;
-        const len = std.mem.readInt(u32, &hdr, .little);
-        try payload.resize(len);
-        if (len > 0) {
-            const got = try reader.readAll(payload.items);
-            if (got < len) return;
-        }
+        const more = readFrame(reader, &payload) catch |err| {
+            try bw.flush();
+            return err;
+        };
+        if (!more) break;
         const dot = ternaryI2sDot(payload.items);
         var out: [8]u8 = undefined;
         std.mem.writeInt(u32, out[0..4], 4, .little);

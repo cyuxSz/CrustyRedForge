@@ -168,7 +168,7 @@ fn run(
     let b = CpuSwarBackend;
     let mut ids = tok.encode(text).unwrap();
     let np = ids.len();
-    let mut cache = m.new_cache(np + n_new);
+    let mut cache = m.new_cache(np + n_new).unwrap();
     let mut hs = Vec::new();
     let head = m.resident_head().unwrap();
     let mut p = 0;
@@ -702,7 +702,7 @@ fn real_exact_extras() {
         let text = f.next().unwrap().replace("\\n", "\n");
         let mut ids = tok.encode(&text).unwrap();
         let np = ids.len();
-        let mut cache = m.new_cache(np + n);
+        let mut cache = m.new_cache(np + n).unwrap();
         for p in 0..np + n - 1 {
             let mut mid: Vec<Vec<f32>> = Vec::new();
             let h = m
@@ -779,7 +779,7 @@ fn real_exact_extras() {
         let (mut nl_sum, mut same, mut at) = (0f64, 0usize, 0usize);
         let (mut zero, mut cells) = (0u64, 0u64);
         for (ids, _) in &seqs {
-            let mut cache = m.new_cache(ids.len());
+            let mut cache = m.new_cache(ids.len()).unwrap();
             let mut before = vec![0f32; m.cfg.dim];
             for p in 0..ids.len() - 1 {
                 let h = m
@@ -837,7 +837,7 @@ fn real_exact_extras() {
     // The sketch alone, without checking any row.
     let (mut hit, mut n) = (0usize, 0usize);
     for (ids, _) in seqs.iter().step_by(2) {
-        let mut cache = m.new_cache(ids.len());
+        let mut cache = m.new_cache(ids.len()).unwrap();
         for id in &ids[..ids.len() - 1] {
             let h = m.forward_hidden(*id, &mut cache, path, None, None).unwrap();
             let mut l = vec![0f32; m.cfg.vocab];

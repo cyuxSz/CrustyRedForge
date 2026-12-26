@@ -61,9 +61,11 @@ int main(void) {
             (uint8_t)((dot >> 16) & 0xFFu),
             (uint8_t)((dot >> 24) & 0xFFu)
         };
-        fwrite(out, 1, 8, stdout);
+        if (fwrite(out, 1, sizeof(out), stdout) != sizeof(out)) {
+            free(payload);
+            return 1;
+        }
     }
-    fflush(stdout);
     free(payload);
-    return 0;
+    return fflush(stdout) == 0 && !ferror(stdout) ? 0 : 1;
 }

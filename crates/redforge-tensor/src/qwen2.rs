@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 mod exact_study;
 pub mod lean_head;
+mod letters;
 
 /// Which matmul path a forward pass uses.
 #[derive(Clone, Copy)]
@@ -597,11 +598,11 @@ type SharedSource = Arc<Mutex<Box<dyn ReadSeek>>>;
 /// What [`Qwen2Model::load_streaming`] leaves in the file instead of loading into RAM.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Streaming {
-    /// The token embedding (one row read per token). Needs an untied LM head.
+    /// The token embedding (one row read per token). A tied head must also stream.
     pub embedding: bool,
     /// The seven matrices of every layer (each read whole by its matmul).
     pub layers: bool,
-    /// An untied LM head, read in blocks of rows per token, so it is never whole in RAM.
+    /// The LM head, read in blocks of rows per token, so it is never whole in RAM.
     pub head: bool,
 }
 
@@ -883,7 +884,7 @@ pub struct Qwen2Model {
     embd: Embedding,
     layers: Vec<Layer>,
     out_norm: Vec<f32>,
-    /// `None` when the LM head is tied to the embedding, or evicted.
+    /// `None` for a resident tied head or an evicted head.
     output: Option<Weight>,
     /// The file has its own head, and it was left on disk ([`Self::load_without_head`]).
     head_evicted: bool,
@@ -1019,7 +1020,7 @@ pub fn f32_to_f16_rne(x: f32) -> u16 {
 }
 
 impl KvCache {
-    /// Upper bound on positions for [`KvCache::fork`], so a caller-supplied length can't ask for
+    /// Upper bound on cache positions, so a caller-supplied length can't ask for
     /// an unbounded allocation (1 Mi positions is far past Qwen2.5's 32k context).
     pub const MAX_POSITIONS: usize = 1 << 20;
 
@@ -1027,11 +1028,24 @@ impl KvCache {
     /// has room for `extra` positions of its own. Lossless: attention reads the same values in
     /// the same order as from a private copy, so logits are bit-identical.
     pub fn fork(prefix: &Arc<KvCache>, extra: usize) -> Result<KvCache, String> {
-        let kv_dim = prefix.kv_dim;
-        let max_len = prefix
-            .len
-            .checked_add(extra)
-            .ok_or("cache length overflow")?;
+        Self::allocate(
+            prefix.kv_dim,
+            prefix.k.len(),
+            prefix.format,
+            extra,
+            Some(Arc::clone(prefix)),
+        )
+    }
+
+    fn allocate(
+        kv_dim: usize,
+        layers: usize,
+        format: KvFormat,
+        extra: usize,
+        prefix: Option<Arc<Self>>,
+    ) -> Result<Self, String> {
+        let base = prefix.as_ref().map_or(0, |p| p.len);
+        let max_len = base.checked_add(extra).ok_or("cache length overflow")?;
         if max_len > Self::MAX_POSITIONS {
             return Err(format!(
                 "cache of {max_len} positions exceeds {}",
@@ -1039,17 +1053,22 @@ impl KvCache {
             ));
         }
         let per_layer = kv_dim.checked_mul(extra).ok_or("cache size overflow")?;
-        let layers = prefix.k.len();
-        let format = prefix.format;
+        let width = if format == KvFormat::F32 { 4 } else { 2 };
+        per_layer
+            .checked_mul(width)
+            .and_then(|bytes| bytes.checked_mul(layers))
+            .and_then(|bytes| bytes.checked_mul(2))
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .ok_or("cache size overflow")?;
         Ok(KvCache {
             k: (0..layers).map(|_| KvBuf::new(format, per_layer)).collect(),
             v: (0..layers).map(|_| KvBuf::new(format, per_layer)).collect(),
             format,
-            prefix: Some(Arc::clone(prefix)),
+            prefix,
             kv_dim,
-            base: prefix.len,
+            base,
             max_len,
-            len: prefix.len,
+            len: base,
         })
     }
 
@@ -1188,7 +1207,7 @@ impl Qwen2Model {
             .map_err(|e| e.to_string())?;
         let embd = match disk {
             Some((src, st)) if st.embedding => {
-                if g.tensor("output.weight").is_none() {
+                if !st.head && g.tensor("output.weight").is_none() {
                     return Err("the LM head is tied to the embedding; it must stay in RAM".into());
                 }
                 let d = disk_matrix(g, src, "token_embd.weight", vocab, dim)?;
@@ -1242,20 +1261,18 @@ impl Qwen2Model {
             });
         }
         let has_head = g.tensor("output.weight").is_some();
-        let output = match (g.tensor("output.weight"), disk) {
+        let output = match disk {
             _ if !keep_head => None,
-            (Some(_), Some((src, st))) if st.head => Some(Weight::OnDisk(disk_matrix(
-                g,
-                src,
-                "output.weight",
-                vocab,
-                dim,
-            )?)),
-            (Some(_), _) => Some(Weight::Resident(mat("output.weight", vocab, dim)?)),
-            (None, Some((_, st))) if st.head => {
-                return Err("the LM head is tied to the embedding; it can't be streamed".into());
+            Some((src, st)) if st.head => {
+                let name = if has_head {
+                    "output.weight"
+                } else {
+                    "token_embd.weight"
+                };
+                Some(Weight::OnDisk(disk_matrix(g, src, name, vocab, dim)?))
             }
-            (None, _) => None,
+            _ if has_head => Some(Weight::Resident(mat("output.weight", vocab, dim)?)),
+            _ => None,
         };
         let mut vecf = |name: &str, len: usize, required: bool| -> Result<Vec<f32>, String> {
             match g.tensor(name) {
@@ -1792,7 +1809,7 @@ impl Qwen2Model {
         g: &GgufFile,
         src: R,
     ) -> Result<usize, String> {
-        if self.output.is_none() {
+        if self.output.is_none() && !self.head_evicted {
             return Err("the LM head is tied to the embedding; it must stay in RAM".into());
         }
         let Embedding::Resident(m) = &self.embd else {
@@ -1868,27 +1885,19 @@ impl Qwen2Model {
         ]
     }
 
-    pub fn new_cache(&self, max_len: usize) -> KvCache {
+    /// Reserve up to [`KvCache::MAX_POSITIONS`] positions with checked buffer sizes.
+    pub fn new_cache(&self, max_len: usize) -> Result<KvCache, String> {
         self.new_cache_with(max_len, KvFormat::F32)
     }
 
-    /// A cache that stores K and V as `format` ([`KvFormat::F16`] is lossy; see there).
-    pub fn new_cache_with(&self, max_len: usize, format: KvFormat) -> KvCache {
-        let kv = self.cfg.n_kv_head * self.cfg.head_dim * max_len;
-        KvCache {
-            k: (0..self.cfg.n_layer)
-                .map(|_| KvBuf::new(format, kv))
-                .collect(),
-            v: (0..self.cfg.n_layer)
-                .map(|_| KvBuf::new(format, kv))
-                .collect(),
-            format,
-            prefix: None,
-            kv_dim: self.cfg.n_kv_head * self.cfg.head_dim,
-            base: 0,
-            max_len,
-            len: 0,
-        }
+    /// A cache that stores K and V as `format` ([`KvFormat::F16`] is lossy).
+    pub fn new_cache_with(&self, max_len: usize, format: KvFormat) -> Result<KvCache, String> {
+        let kv_dim = self
+            .cfg
+            .n_kv_head
+            .checked_mul(self.cfg.head_dim)
+            .ok_or("KV dimension overflow")?;
+        KvCache::allocate(kv_dim, self.cfg.n_layer, format, max_len, None)
     }
 
     fn rope(&self, v: &mut [f32], n_heads: usize, pos: usize) {
@@ -1934,7 +1943,9 @@ impl Qwen2Model {
         pool: Option<&Pool<'s>>,
         observe: Option<&mut Observer<'_>>,
     ) -> Result<Vec<f32>, String> {
-        self.hidden_impl(token, cache, path, &mut None, pool, observe)
+        let x = self.hidden_impl(token, cache, path, &mut None, pool, observe)?;
+        cache.len += 1;
+        Ok(x)
     }
 
     /// [`Self::forward`] with matmul rows split over a persistent [`Pool`] instead of threads
@@ -1985,10 +1996,7 @@ impl Qwen2Model {
             return Err("the LM head is not in RAM; use lean_head".into());
         }
         let x = self.hidden_impl(token, cache, path, &mut probe, pool, None)?;
-        let logits = self
-            .head_logits(&x, path, pool)
-            // The layers already advanced the cache; a pass that fails must not.
-            .inspect_err(|_| cache.len -= 1)?;
+        let logits = self.head_logits(&x, path, pool)?;
         if let Some(p) = probe {
             let whole;
             let head = match (self.resident_head(), &self.output) {
@@ -2001,6 +2009,7 @@ impl Qwen2Model {
             };
             Self::probe_site(head, &x, 7, p);
         }
+        cache.len += 1;
         Ok(logits)
     }
 
@@ -2143,7 +2152,6 @@ impl Qwen2Model {
             Ok(())
         })?;
         rmsnorm(&x.clone(), &self.out_norm, c.rms_eps, &mut x);
-        cache.len += 1;
         Ok(x)
     }
 }
@@ -2244,7 +2252,7 @@ fn pre_tokenize(text: &str) -> Vec<String> {
     const CONTRACTIONS: [&str; 7] = ["s", "t", "re", "ve", "m", "ll", "d"];
     let ch: Vec<char> = text.chars().collect();
     let n = ch.len();
-    let letter = |c: char| c.is_alphabetic();
+    let letter = letters::is_letter;
     let digit = |c: char| c.is_numeric();
     let newline = |c: char| c == '\n' || c == '\r';
     let space = |c: char| c.is_whitespace();
@@ -2497,10 +2505,10 @@ fn greedy_parity_pooled<'s>(
     paths: &[Path<'s>],
     pool: &Pool<'s>,
 ) -> Result<(Vec<usize>, Vec<PathRun>), String> {
-    let total = prompt.len() + n_new;
+    let total = prompt.len().checked_add(n_new).ok_or("length overflow")?;
+    let mut cache = model.new_cache(total)?;
     let mut seq = prompt.to_vec();
     let mut ref_logits = Vec::with_capacity(total);
-    let mut cache = model.new_cache(total);
     let t0 = std::time::Instant::now();
     for pos in 0..total - 1 {
         let l = model.forward_pooled(seq[pos], &mut cache, Path::Reference, pool)?;
@@ -2512,7 +2520,7 @@ fn greedy_parity_pooled<'s>(
     let ref_secs = t0.elapsed().as_secs_f64();
     let mut runs = Vec::with_capacity(paths.len());
     for path in paths {
-        let mut cache = model.new_cache(total);
+        let mut cache = model.new_cache(total)?;
         let mut p = SequenceParity {
             positions: 0,
             argmax_matches: 0,
@@ -2806,7 +2814,7 @@ mod tests {
         );
         assert_eq!((cont.len(), p.positions), (6, 8));
         assert!(p.nll_ref.is_finite() && p.nll_opt.is_finite());
-        let mut c = m.new_cache(1);
+        let mut c = m.new_cache(1).unwrap();
         let scale = m
             .forward(3, &mut c, Path::Reference)
             .unwrap()
@@ -2856,7 +2864,7 @@ mod tests {
             with_pool(threads, |pool| {
                 assert_eq!(pool.threads(), threads);
                 for path in [Path::Reference, Path::Optimized(&b), Path::Mixed(&b)] {
-                    let (mut c1, mut c2) = (m.new_cache(4), m.new_cache(4));
+                    let (mut c1, mut c2) = (m.new_cache(4).unwrap(), m.new_cache(4).unwrap());
                     for t in [3usize, 4, 5, 6] {
                         let a = m.forward(t, &mut c1, path).unwrap();
                         let p = m.forward_pooled(t, &mut c2, path, pool).unwrap();
@@ -2877,7 +2885,7 @@ mod tests {
         let toks = [3usize, 4, 5, 6, 7, 1, 2];
         for path in [Path::Reference, Path::Optimized(&b), Path::Mixed(&b)] {
             // Token by token.
-            let mut c1 = m.new_cache(10);
+            let mut c1 = m.new_cache(10).unwrap();
             let mut last = Vec::new();
             for t in toks {
                 last = m.forward(t, &mut c1, path).unwrap();
@@ -2885,7 +2893,7 @@ mod tests {
             let next1 = m.forward(2, &mut c1, path).unwrap();
             let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
             // One batch, spawned threads and pool; also split in two batches.
-            let mut c2 = m.new_cache(10);
+            let mut c2 = m.new_cache(10).unwrap();
             let pre = m.prefill(&toks, &mut c2, path, None).unwrap();
             assert_eq!(bits(&pre), bits(&last));
             assert_eq!(c2.len, toks.len());
@@ -2899,7 +2907,7 @@ mod tests {
             }
             assert_eq!(bits(&m.forward(2, &mut c2, path).unwrap()), bits(&next1));
             with_pool(3, |pool| {
-                let mut c3 = m.new_cache(10);
+                let mut c3 = m.new_cache(10).unwrap();
                 m.prefill(&toks[..3], &mut c3, path, Some(pool)).unwrap();
                 let pre3 = m.prefill(&toks[3..], &mut c3, path, Some(pool)).unwrap();
                 assert_eq!(bits(&pre3), bits(&last));
@@ -2910,7 +2918,7 @@ mod tests {
     #[test]
     fn prefill_rejects_bad_batches() {
         let (m, _) = load_tiny();
-        let mut c = m.new_cache(4);
+        let mut c = m.new_cache(4).unwrap();
         assert!(m.prefill(&[], &mut c, Path::Reference, None).is_err());
         assert!(m.prefill(&[1, 96], &mut c, Path::Reference, None).is_err());
         assert!(
@@ -3007,7 +3015,7 @@ mod tests {
         let (m, _) = load_tiny();
         let backend = CpuSwarBackend;
         let mut probe = Probe::new(&backend);
-        let (mut c1, mut c2) = (m.new_cache(3), m.new_cache(3));
+        let (mut c1, mut c2) = (m.new_cache(3).unwrap(), m.new_cache(3).unwrap());
         for t in [3usize, 4, 5] {
             let plain = m.forward(t, &mut c1, Path::Reference).unwrap();
             let probed = m
@@ -3039,12 +3047,15 @@ mod tests {
         let b = CpuSwarBackend;
         let path = Path::Optimized(&b);
         // The evicted model must refuse to use the embedding as if the head were tied.
-        assert!(lean.forward(3, &mut lean.new_cache(1), path).is_err());
+        assert!(
+            lean.forward(3, &mut lean.new_cache(1).unwrap(), path)
+                .is_err()
+        );
         let dirs = directions(&states(&lean, &[3, 4, 5, 6], path).unwrap(), 2);
         let (src, rows, cols) = FileRows::open(&g, std::fs::File::open(&file).unwrap()).unwrap();
         let head = LeanHead::build(src, rows, cols, lean.embedding().unwrap(), dirs).unwrap();
         for first in 0..rows {
-            let (mut c1, mut c2) = (ram.new_cache(12), lean.new_cache(12));
+            let (mut c1, mut c2) = (ram.new_cache(12).unwrap(), lean.new_cache(12).unwrap());
             let (mut a, mut t) = (first, first);
             for _ in 0..12 {
                 a = argmax(&ram.forward(a, &mut c1, path).unwrap());
@@ -3061,7 +3072,7 @@ mod tests {
         let (m, _) = load_tiny();
         let ids: Vec<usize> = (0..11).map(|i| (i * 7 + 3) % 96).collect();
         let (swar, wide) = (CpuSwarBackend, crate::rows8::CpuRows8Backend);
-        let mut c = m.new_cache(ids.len());
+        let mut c = m.new_cache(ids.len()).unwrap();
         let mut one = Vec::new();
         for t in &ids {
             one.extend(
@@ -3070,7 +3081,7 @@ mod tests {
             );
         }
         for split in [1usize, 4, 11] {
-            let mut c = m.new_cache(ids.len());
+            let mut c = m.new_cache(ids.len()).unwrap();
             let mut all = Vec::new();
             for part in ids.chunks(split) {
                 all.extend(
@@ -3090,8 +3101,8 @@ mod tests {
     #[test]
     fn reference_forward_is_deterministic_and_uses_the_cache() {
         let (m, _) = load_tiny();
-        let mut c1 = m.new_cache(4);
-        let mut c2 = m.new_cache(4);
+        let mut c1 = m.new_cache(4).unwrap();
+        let mut c2 = m.new_cache(4).unwrap();
         let a0 = m.forward(3, &mut c1, Path::Reference).unwrap();
         let b0 = m.forward(3, &mut c2, Path::Reference).unwrap();
         assert_eq!(a0, b0);
@@ -3100,7 +3111,7 @@ mod tests {
         assert_ne!(a0, a1);
         assert_eq!(c1.len, 2);
         assert!(m.forward(96, &mut c1, Path::Reference).is_err());
-        let mut full = m.new_cache(1);
+        let mut full = m.new_cache(1).unwrap();
         m.forward(1, &mut full, Path::Reference).unwrap();
         assert!(m.forward(1, &mut full, Path::Reference).is_err());
     }
@@ -3132,6 +3143,8 @@ mod tests {
             pre_tokenize("The capital  is 42!\n"),
             vec!["The", " capital", " ", " is", " ", "4", "2", "!\n"]
         );
+        assert_eq!(pre_tokenize("a\u{0345}b"), vec!["a", "\u{0345}b"]);
+        assert_eq!(pre_tokenize("a\u{2160}b"), vec!["a", "\u{2160}", "b"]);
         assert_eq!(pre_tokenize("man's"), vec!["man", "'s"]);
         assert_eq!(pre_tokenize("I'LL go"), vec!["I", "'LL", " go"]);
         assert_eq!(
@@ -3175,7 +3188,7 @@ mod tests {
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         let be = CpuSwarBackend;
         for path in [Path::Reference, Path::Optimized(&be)] {
-            let (mut c1, mut c2) = (resident.new_cache(8), disk.new_cache(8));
+            let (mut c1, mut c2) = (resident.new_cache(8).unwrap(), disk.new_cache(8).unwrap());
             for t in [3usize, 95, 0, 41] {
                 let a = resident.forward(t, &mut c1, path).unwrap();
                 let b = disk.forward(t, &mut c2, path).unwrap();
@@ -3187,13 +3200,52 @@ mod tests {
         }
         // Out of range and a second call.
         assert!(
-            disk.forward(96, &mut disk.new_cache(2), Path::Reference)
+            disk.forward(96, &mut disk.new_cache(2).unwrap(), Path::Reference)
                 .is_err()
         );
         assert_eq!(
             disk.stream_embedding(&g, Cursor::new(Vec::new())).unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn evicted_head_allows_streaming_the_embedding() {
+        let lim = GgufLimits::default();
+        let mut r = Cursor::new(tiny_model());
+        let g = GgufFile::read_header(&mut r, &lim).unwrap();
+        let mut m = Qwen2Model::load_without_head(&g, &mut r, &lim).unwrap();
+        assert!(m.stream_embedding(&g, r).unwrap() > 0);
+        assert!(m.embedding_on_disk());
+        assert!(m.resident_head().is_none());
+    }
+
+    #[test]
+    fn tied_q8_embedding_and_head_can_share_disk_rows() {
+        let lim = GgufLimits::default();
+        let mut r = Cursor::new(tiny_model());
+        let mut g = GgufFile::read_header(&mut r, &lim).unwrap();
+        g.tensors.retain(|t| t.name != "token_embd.weight");
+        let head = g
+            .tensors
+            .iter_mut()
+            .find(|t| t.name == "output.weight")
+            .unwrap();
+        head.name = "token_embd.weight".into();
+        let ram = Qwen2Model::load(&g, &mut r, &lim).unwrap();
+        let st = Streaming {
+            embedding: true,
+            head: true,
+            layers: false,
+        };
+        let disk = Qwen2Model::load_streaming(&g, r, &lim, st).unwrap();
+        assert!(disk.embedding_on_disk());
+        assert!(disk.resident_bytes() < ram.resident_bytes());
+        let logits = |m: &Qwen2Model| {
+            m.forward(3, &mut m.new_cache(1).unwrap(), Path::Reference)
+                .unwrap()
+        };
+        assert_eq!(logits(&ram), logits(&disk));
     }
 
     #[test]
@@ -3209,9 +3261,18 @@ mod tests {
         m.output = head;
         // A source that is too short gives an error, not a panic or garbage.
         m.stream_embedding(&g, Cursor::new(vec![0u8; 16])).unwrap();
-        let mut c = m.new_cache(2);
+        let mut c = m.new_cache(2).unwrap();
         assert!(m.forward(1, &mut c, Path::Reference).is_err());
         assert!(m.prefill(&[1], &mut c, Path::Reference, None).is_err());
+    }
+
+    #[test]
+    fn cache_rejects_oversized_lengths_and_dimensions() {
+        let (mut m, _) = load_tiny();
+        assert!(m.new_cache(KvCache::MAX_POSITIONS + 1).is_err());
+        assert!(m.new_cache_with(usize::MAX, KvFormat::F16).is_err());
+        m.cfg.head_dim = usize::MAX;
+        assert!(m.new_cache(2).is_err());
     }
 
     #[test]
@@ -3222,11 +3283,11 @@ mod tests {
         let prompt = [5usize, 17, 33, 2, 64, 90, 11];
         let tails: [&[usize]; 3] = [&[1, 2, 3], &[40], &[95, 0, 7, 8]];
         for path in [Path::Reference, Path::Optimized(&be)] {
-            let mut shared = m.new_cache(prompt.len());
+            let mut shared = m.new_cache(prompt.len()).unwrap();
             m.prefill(&prompt, &mut shared, path, None).unwrap();
             let shared = Arc::new(shared);
             for tail in tails {
-                let mut private = m.new_cache(prompt.len() + tail.len());
+                let mut private = m.new_cache(prompt.len() + tail.len()).unwrap();
                 m.prefill(&prompt, &mut private, path, None).unwrap();
                 let mut forked = KvCache::fork(&shared, tail.len()).unwrap();
                 assert_eq!(forked.len, prompt.len());
@@ -3245,7 +3306,7 @@ mod tests {
             }
             // Batched prefill on a fork, and a fork of a fork.
             let mut f1 = KvCache::fork(&shared, 3).unwrap();
-            let mut p1 = m.new_cache(prompt.len() + 3);
+            let mut p1 = m.new_cache(prompt.len() + 3).unwrap();
             m.prefill(&prompt, &mut p1, path, None).unwrap();
             let a = m.prefill(&[9, 10], &mut p1, path, None).unwrap();
             let b = m.prefill(&[9, 10], &mut f1, path, None).unwrap();
@@ -3257,9 +3318,9 @@ mod tests {
             assert_eq!(bits(&a), bits(&b));
         }
         // An empty prefix and a zero-length fork.
-        let empty = Arc::new(m.new_cache(0));
+        let empty = Arc::new(m.new_cache(0).unwrap());
         let mut f = KvCache::fork(&empty, 2).unwrap();
-        let mut p = m.new_cache(2);
+        let mut p = m.new_cache(2).unwrap();
         assert_eq!(
             bits(&m.forward(3, &mut f, Path::Reference).unwrap()),
             bits(&m.forward(3, &mut p, Path::Reference).unwrap())
@@ -3292,7 +3353,7 @@ mod tests {
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         let be = CpuSwarBackend;
         for path in [Path::Reference, Path::Optimized(&be), Path::Mixed(&be)] {
-            let (mut c1, mut c2) = (resident.new_cache(9), disk.new_cache(9));
+            let (mut c1, mut c2) = (resident.new_cache(9).unwrap(), disk.new_cache(9).unwrap());
             for t in [3usize, 95, 0] {
                 let a = resident.forward(t, &mut c1, path).unwrap();
                 let b = disk.forward(t, &mut c2, path).unwrap();
@@ -3322,7 +3383,7 @@ mod tests {
         let g = GgufFile::read_header(&mut r, &lim).unwrap();
         let mut m = Qwen2Model::load(&g, &mut r, &lim).unwrap();
         m.stream_weights(&g, Cursor::new(vec![0u8; 64])).unwrap();
-        let mut c = m.new_cache(2);
+        let mut c = m.new_cache(2).unwrap();
         assert!(m.forward(1, &mut c, Path::Reference).is_err());
         assert!(m.prefill(&[1], &mut c, Path::Reference, None).is_err());
         // A header whose shapes differ from the loaded model is refused before anything moves.
@@ -3387,9 +3448,9 @@ mod tests {
         let be = CpuSwarBackend;
         let ids = [5usize, 17, 33, 2, 64, 90, 11, 40];
         for path in [Path::Reference, Path::Optimized(&be)] {
-            let mut c32 = m.new_cache_with(ids.len(), KvFormat::F32);
-            let mut c16 = m.new_cache_with(ids.len(), KvFormat::F16);
-            let mut d = m.new_cache(ids.len());
+            let mut c32 = m.new_cache_with(ids.len(), KvFormat::F32).unwrap();
+            let mut c16 = m.new_cache_with(ids.len(), KvFormat::F16).unwrap();
+            let mut d = m.new_cache(ids.len()).unwrap();
             assert_eq!(c16.format(), KvFormat::F16);
             assert_eq!(c16.own_bytes() * 2, c32.own_bytes());
             for t in ids {
@@ -3447,7 +3508,7 @@ mod tests {
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         let be = CpuSwarBackend;
         for path in [Path::Reference, Path::Optimized(&be)] {
-            let mut cs: Vec<KvCache> = (0..4).map(|_| resident.new_cache(6)).collect();
+            let mut cs: Vec<KvCache> = (0..4).map(|_| resident.new_cache(6).unwrap()).collect();
             for t in [3usize, 95, 0] {
                 let a = resident.forward(t, &mut cs[0], path).unwrap();
                 for (mdl, c) in [&disk, &half, &none].into_iter().zip(&mut cs[1..]) {
@@ -3459,7 +3520,7 @@ mod tests {
             assert_eq!(bits(&a), bits(&b));
             // Several heads at once through the blocked head, with and without the pool.
             let (r, d) = cs.split_at_mut(1);
-            let (mut x, mut y) = (resident.new_cache(2), disk.new_cache(2));
+            let (mut x, mut y) = (resident.new_cache(2).unwrap(), disk.new_cache(2).unwrap());
             let a = resident
                 .decode_batch(&[5, 6], &mut [&mut r[0], &mut x], path, None)
                 .unwrap();
@@ -3480,16 +3541,18 @@ mod tests {
 
     #[test]
     fn a_read_error_in_the_middle_of_a_pass_is_returned() {
-        /// Fails every read that starts at or after `from` once `armed`.
+        /// Fail selected reads once armed.
         struct Breaks {
             inner: Cursor<Vec<u8>>,
             from: u64,
+            min_bytes: usize,
             armed: Arc<std::sync::atomic::AtomicBool>,
         }
         impl Read for Breaks {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
                 if self.armed.load(std::sync::atomic::Ordering::SeqCst)
                     && self.inner.position() >= self.from
+                    && buf.len() >= self.min_bytes
                 {
                     return Err(std::io::Error::other("disk gone"));
                 }
@@ -3518,10 +3581,11 @@ mod tests {
             let src = Breaks {
                 inner: Cursor::new(bytes.clone()),
                 from: g.data_offset + g.tensor(name).unwrap().offset,
+                min_bytes: 0,
                 armed: Arc::clone(&armed),
             };
             let m = Qwen2Model::load_streaming(&g, src, &lim, all).unwrap();
-            let mut c = m.new_cache(4);
+            let mut c = m.new_cache(4).unwrap();
             m.forward(3, &mut c, Path::Reference).unwrap();
             armed.store(true, std::sync::atomic::Ordering::SeqCst);
             assert!(m.forward(4, &mut c, Path::Reference).is_err(), "{name}");
@@ -3531,6 +3595,25 @@ mod tests {
             );
             assert_eq!(c.len, 1, "a failed pass must not advance the cache");
         }
+
+        // Block reads for logits succeed, but the probe reads the entire head.
+        let head = g.tensor("output.weight").unwrap();
+        let src = Breaks {
+            inner: Cursor::new(bytes),
+            from: g.data_offset + head.offset,
+            min_bytes: head.n_bytes.unwrap() as usize,
+            armed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        };
+        let m = Qwen2Model::load_streaming(&g, src, &lim, all).unwrap();
+        let mut c = m.new_cache(2).unwrap();
+        m.forward(3, &mut c, Path::Reference).unwrap();
+        let mut probe = Probe::new(&CpuSwarBackend);
+        assert!(
+            m.forward_probed(4, &mut c, Path::Reference, &mut probe)
+                .is_err()
+        );
+        assert_eq!(c.len, 1);
+        m.forward(4, &mut c, Path::Reference).unwrap();
     }
 
     #[test]
@@ -3544,7 +3627,7 @@ mod tests {
         assert_eq!(m.resident_bytes(), plain.resident_bytes());
         let swar = CpuSwarBackend;
         for path in [Path::Reference, Path::Optimized(&swar), Path::Mixed(&swar)] {
-            let (mut a, mut b) = (plain.new_cache(8), m.new_cache(8));
+            let (mut a, mut b) = (plain.new_cache(8).unwrap(), m.new_cache(8).unwrap());
             for t in [3, 1, 7] {
                 assert_eq!(
                     plain.forward(t, &mut a, path).unwrap(),
@@ -3605,7 +3688,7 @@ mod tests {
         let n_new = 16;
         let (out, tps) = with_pool(0, |pool| {
             let path = Path::Optimized(&backend);
-            let mut c = m.new_cache(ids.len() + n_new);
+            let mut c = m.new_cache(ids.len() + n_new).unwrap();
             let t0 = std::time::Instant::now();
             let mut l = m.prefill(&ids, &mut c, path, Some(pool)).unwrap();
             let mut out = Vec::new();
@@ -3683,8 +3766,8 @@ mod tests {
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         let prompts: [&[usize]; 3] = [&[5, 17, 33], &[2], &[64, 90, 11, 40, 1]];
         for path in [Path::Reference, Path::Optimized(&be), Path::Mixed(&be)] {
-            let mut alone: Vec<KvCache> = prompts.iter().map(|_| m.new_cache(9)).collect();
-            let mut batch: Vec<KvCache> = prompts.iter().map(|_| m.new_cache(9)).collect();
+            let mut alone: Vec<KvCache> = prompts.iter().map(|_| m.new_cache(9).unwrap()).collect();
+            let mut batch: Vec<KvCache> = prompts.iter().map(|_| m.new_cache(9).unwrap()).collect();
             for (i, pr) in prompts.iter().enumerate() {
                 m.prefill(pr, &mut alone[i], path, None).unwrap();
                 m.prefill(pr, &mut batch[i], path, None).unwrap();
@@ -3709,14 +3792,14 @@ mod tests {
             }
             // Forks of one shared prefix decode together too.
             let shared = Arc::new({
-                let mut c = m.new_cache(3);
+                let mut c = m.new_cache(3).unwrap();
                 m.prefill(&[8, 9, 10], &mut c, path, None).unwrap();
                 c
             });
             let mut f: Vec<KvCache> = (0..2).map(|_| KvCache::fork(&shared, 1).unwrap()).collect();
             let mut refs: Vec<&mut KvCache> = f.iter_mut().collect();
             let got = m.decode_batch(&[1, 2], &mut refs, path, None).unwrap();
-            let mut solo = m.new_cache(4);
+            let mut solo = m.new_cache(4).unwrap();
             m.prefill(&[8, 9, 10], &mut solo, path, None).unwrap();
             assert_eq!(bits(&got[1]), bits(&m.forward(2, &mut solo, path).unwrap()));
             // Full caches and mismatched lengths are errors.
@@ -3876,7 +3959,10 @@ mod tests {
                 .map(|t| t.parse().unwrap())
                 .collect();
             let mut probe_opt = Probe::new(&backend);
-            let (mut cr, mut co) = (m.new_cache(ids.len()), m.new_cache(ids.len()));
+            let (mut cr, mut co) = (
+                m.new_cache(ids.len()).unwrap(),
+                m.new_cache(ids.len()).unwrap(),
+            );
             let start = probe_ref.residuals.len();
             for t in &ids {
                 m.forward_probed(*t, &mut cr, Path::Reference, &mut probe_ref)
@@ -3921,7 +4007,7 @@ mod tests {
         let ab_tokens: usize = ab_seqs.iter().map(Vec::len).sum();
         let t_spawn = std::time::Instant::now();
         for ids in &ab_seqs {
-            let mut c = m.new_cache(ids.len());
+            let mut c = m.new_cache(ids.len()).unwrap();
             for t in ids {
                 m.forward(*t, &mut c, Path::Optimized(&backend)).unwrap();
             }
@@ -3930,7 +4016,7 @@ mod tests {
         let pool_tps = with_pool(0, |pool| {
             let t_pool = std::time::Instant::now();
             for ids in &ab_seqs {
-                let mut c = m.new_cache(ids.len());
+                let mut c = m.new_cache(ids.len()).unwrap();
                 for t in ids {
                     m.forward_pooled(*t, &mut c, Path::Optimized(&backend), pool)
                         .unwrap();
@@ -3952,14 +4038,14 @@ mod tests {
         let long_ids = tok.encode(&prompts.join(" ")).unwrap();
         let (step_tps, batch_tps, same_logits) = with_pool(0, |pool| {
             let path = Path::Optimized(&backend);
-            let mut c1 = m.new_cache(long_ids.len());
+            let mut c1 = m.new_cache(long_ids.len()).unwrap();
             let t1 = std::time::Instant::now();
             let mut last1 = Vec::new();
             for t in &long_ids {
                 last1 = m.forward_pooled(*t, &mut c1, path, pool).unwrap();
             }
             let step_tps = long_ids.len() as f64 / t1.elapsed().as_secs_f64();
-            let mut c2 = m.new_cache(long_ids.len());
+            let mut c2 = m.new_cache(long_ids.len()).unwrap();
             let t2 = std::time::Instant::now();
             let mut last2 = Vec::new();
             for chunk in long_ids.chunks(64) {
@@ -4078,7 +4164,7 @@ mod tests {
                 let mut hash = 0xcbf2_9ce4_8422_2325u64;
                 let t0 = std::time::Instant::now();
                 for ids in &ab_seqs {
-                    let mut c = m.new_cache(ids.len());
+                    let mut c = m.new_cache(ids.len()).unwrap();
                     for t in ids {
                         for v in m.forward_pooled(*t, &mut c, path, pool).unwrap() {
                             hash = (hash ^ u64::from(v.to_bits())).wrapping_mul(0x0100_0000_01b3);
@@ -4148,7 +4234,7 @@ mod tests {
                 let t0 = std::time::Instant::now();
                 let (mut ph, mut pb) = (vec![seed; tails.len()], 0usize);
                 for (i, tail) in tails.iter().enumerate() {
-                    let mut c = m.new_cache(plen + tl);
+                    let mut c = m.new_cache(plen + tl).unwrap();
                     for chunk in prefix_ids.chunks(64) {
                         m.prefill(chunk, &mut c, path, Some(pool)).unwrap();
                     }
@@ -4162,7 +4248,7 @@ mod tests {
                 }
                 let ps = t0.elapsed().as_secs_f64();
                 let t1 = std::time::Instant::now();
-                let mut shared = m.new_cache(plen);
+                let mut shared = m.new_cache(plen).unwrap();
                 for chunk in prefix_ids.chunks(64) {
                     m.prefill(chunk, &mut shared, path, Some(pool)).unwrap();
                 }
@@ -4230,7 +4316,7 @@ mod tests {
             let (mut hits, mut same, mut nll_sum, mut n) = (0usize, 0usize, 0f64, 0usize);
             let t0 = std::time::Instant::now();
             for (seq, steps) in &kept {
-                let mut c = m.new_cache_with(seq.len(), KvFormat::F16);
+                let mut c = m.new_cache_with(seq.len(), KvFormat::F16).unwrap();
                 for (k, st) in steps.iter().enumerate() {
                     let l = m.forward_pooled(seq[k], &mut c, path, pool).unwrap();
                     let a = argmax(&l);
@@ -4288,7 +4374,7 @@ mod tests {
             "weights on disk must give bit-identical logits"
         );
         let batch_w_tps = with_pool(0, |pool| {
-            let mut c = m.new_cache(long_ids.len());
+            let mut c = m.new_cache(long_ids.len()).unwrap();
             let t0 = std::time::Instant::now();
             for chunk in long_ids.chunks(64) {
                 m.prefill(chunk, &mut c, Path::Optimized(&backend), Some(pool))

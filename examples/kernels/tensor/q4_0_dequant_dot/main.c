@@ -34,7 +34,7 @@ static float f16_to_f32(uint16_t bits) {
 
 static float q4_0_dot(const uint8_t *frame, size_t len) {
     size_t n_blocks = len / 52;
-    float total = 0.0f;
+    double total = 0.0;
     for (size_t b = 0; b < n_blocks; b++) {
         const uint8_t *blk = frame + b * 52;
         uint16_t bw = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
@@ -51,9 +51,9 @@ static float q4_0_dot(const uint8_t *frame, size_t len) {
             int32_t x_hi = (int32_t)(int8_t)blk[36 + j];
             isum += w_lo * x_lo + w_hi * x_hi;
         }
-        total += (d_w * d_x) * (float)isum;
+        total += (double)(d_w * d_x) * (double)isum;
     }
-    return total;
+    return (float)total;
 }
 
 int main(void) {
@@ -88,9 +88,11 @@ int main(void) {
             (uint8_t)((bits >> 16) & 0xFFu),
             (uint8_t)((bits >> 24) & 0xFFu)
         };
-        fwrite(out, 1, 8, stdout);
+        if (fwrite(out, 1, sizeof(out), stdout) != sizeof(out)) {
+            free(payload);
+            return 1;
+        }
     }
-    fflush(stdout);
     free(payload);
-    return 0;
+    return fflush(stdout) == 0 && !ferror(stdout) ? 0 : 1;
 }

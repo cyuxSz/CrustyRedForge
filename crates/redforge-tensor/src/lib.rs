@@ -83,8 +83,12 @@ pub fn f32_to_f16(val: f32) -> u16 {
     if h_exp >= 31 {
         return sign | 0x7C00;
     }
-    if h_exp <= 0 {
+    if h_exp < -9 {
         return sign;
+    }
+    if h_exp <= 0 {
+        // Restore the implicit bit and truncate as for normal values.
+        return sign | ((mant | 0x0080_0000) >> (14 - h_exp)) as u16;
     }
     sign | ((h_exp as u16) << 10) | ((mant >> 13) as u16)
 }
@@ -243,7 +247,9 @@ impl ComputeBackend for ScalarReferenceBackend {
             .iter()
             .enumerate()
             .map(|(i, &raw)| {
-                let v = if raw.is_finite() {
+                let v = if raw == 0.0 {
+                    0.0
+                } else if raw.is_finite() {
                     raw.clamp(-80.0, 80.0)
                 } else {
                     -80.0
@@ -773,6 +779,32 @@ pub fn run_greedy_parity_suite(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary16_subnormals_round_trip_with_sign() {
+        for mant in 1..=0x03ff {
+            for bits in [mant, mant | 0x8000] {
+                assert_eq!(f32_to_f16(f16_to_f32(bits)), bits);
+            }
+        }
+    }
+
+    #[test]
+    fn quantization_keeps_a_subnormal_q8_scale() {
+        let x = [127.0 * f16_to_f32(0x0200); 32];
+        let blocks = gguf::quantize_row_q8_0(&x);
+        assert_eq!(blocks[0].d_bits, 0x0200);
+        assert_eq!(blocks[0].qs, [127; 32]);
+    }
+
+    #[test]
+    fn signed_zeros_tie_by_expert_index() {
+        for logits in [[-0.0, 0.0], [0.0, -0.0], [1.0, 1.0]] {
+            let expected = vec![(0, 1.0)];
+            assert_eq!(ScalarReferenceBackend.moe_topk_router(&logits, 1), expected);
+            assert_eq!(CpuSwarBackend.moe_topk_router(&logits, 1), expected);
+        }
+    }
 
     #[test]
     fn cpu_swar_backend_matches_scalar_reference_on_all_three_kernels() {

@@ -1,9 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::contract::Language;
-use crate::corpus::{
-    Corpus, decode_frame_slices, decode_frames, encode_frames, shrink_failing_input,
-};
+use crate::corpus::{Corpus, decode_frame_slices, decode_frames, shrink_failing_input};
 use crate::profiler::{
     HardwareProfile, TempInputFile, collect_hardware_profile, collect_hardware_profile_with_file,
     kill_process_by_pid,
@@ -57,8 +55,8 @@ pub enum OracleMode {
 /// Worst-case numerical error telemetry captured under `OracleMode::BoundedFloatTolerance`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FloatToleranceTelemetry {
-    pub max_abs_err: f32,
-    pub max_rel_err: f32,
+    pub max_abs_err: f64,
+    pub max_rel_err: f64,
     pub max_ulp_diff: u32,
     pub elements_checked: usize,
 }
@@ -108,7 +106,6 @@ pub struct BaselineOracle {
     pub bench_scale: usize,
     gate1_wire: Vec<u8>,
     bench_wire: Vec<u8>,
-    expected_bench_sha256: String,
     expected_bench_raw: Option<Vec<u8>>,
     shared_gate1_in: Option<TempInputFile>,
     shared_bench_in: Option<TempInputFile>,
@@ -751,7 +748,6 @@ impl BaselineOracle {
             Vec::new(),
         )?;
 
-        let expected_bench_sha256 = sha256_hex(&bench_raw);
         let (expected_raw, expected_bench_raw) = match expected_raw {
             Some(g1) => (g1, Some(bench_raw)),
             None => (bench_raw, None),
@@ -776,7 +772,6 @@ impl BaselineOracle {
             bench_scale: scale,
             gate1_wire,
             bench_wire,
-            expected_bench_sha256,
             expected_bench_raw,
             shared_gate1_in,
             shared_bench_in,
@@ -841,63 +836,13 @@ impl BaselineOracle {
             }
         };
 
-        let actual_sha = sha256_hex(&cap.stdout);
-        match mode {
-            OracleMode::BitExactSha256 => {
-                if cap.stdout != self.expected_raw {
-                    let shrunk = self.find_and_shrink_mismatch(candidate_bin, corpus, &cap.stdout);
-                    return Gate1Result {
-                        passed: false,
-                        output_sha256: actual_sha.clone(),
-                        frames_checked: corpus.frames.len(),
-                        failure_reason: Some(format!(
-                            "bit-for-bit divergence (expected {}, got {})",
-                            &self.expected_sha256[..12],
-                            &actual_sha[..12]
-                        )),
-                        shrunk_counterexample_hex: shrunk.map(hex::encode),
-                        float_telemetry: None,
-                    };
-                }
-                Gate1Result {
-                    passed: true,
-                    output_sha256: actual_sha,
-                    frames_checked: corpus.frames.len(),
-                    failure_reason: None,
-                    shrunk_counterexample_hex: None,
-                    float_telemetry: None,
-                }
-            }
-            OracleMode::BoundedFloatTolerance {
-                max_rel_err,
-                max_abs_err,
-            } => match verify_f32_stream_tolerance(
-                &self.expected_raw,
-                &cap.stdout,
-                max_rel_err,
-                max_abs_err,
-            ) {
-                Ok(ft) => Gate1Result {
-                    passed: true,
-                    output_sha256: actual_sha,
-                    frames_checked: corpus.frames.len(),
-                    failure_reason: None,
-                    shrunk_counterexample_hex: None,
-                    float_telemetry: Some(ft),
-                },
-                Err(reason) => {
-                    let shrunk = self.find_and_shrink_mismatch(candidate_bin, corpus, &cap.stdout);
-                    Gate1Result {
-                        passed: false,
-                        output_sha256: actual_sha,
-                        frames_checked: corpus.frames.len(),
-                        failure_reason: Some(reason),
-                        shrunk_counterexample_hex: shrunk.map(hex::encode),
-                        float_telemetry: None,
-                    }
-                }
-            },
+        let mut result = mode.compare(&self.expected_raw, &cap.stdout, corpus.frames.len());
+        if !result.passed {
+            result.shrunk_counterexample_hex = self
+                .find_and_shrink_mismatch(candidate_bin, corpus, &cap.stdout, mode)
+                .map(hex::encode);
         }
+        result
     }
 
     /// Gate 2 only (MUST run sequentially so hardware counters & latency do not contend).
@@ -1006,61 +951,22 @@ impl BaselineOracle {
             budget_warnings,
         ) {
             Ok((bench_out, mut telemetry)) => {
-                match mode {
-                    OracleMode::BitExactSha256 => {
-                        if sha256_hex(&bench_out) != self.expected_bench_sha256 {
-                            return EvalReport {
-                                gate1: Gate1Result {
-                                    passed: false,
-                                    output_sha256: sha256_hex(&bench_out),
-                                    frames_checked: corpus.frames.len(),
-                                    failure_reason: Some(
-                                        "non-deterministic output during benchmark".into(),
-                                    ),
-                                    shrunk_counterexample_hex: None,
-                                    float_telemetry: None,
-                                },
-                                telemetry: None,
-                                score_delta: -100.0,
-                            };
-                        }
-                    }
-                    OracleMode::BoundedFloatTolerance {
-                        max_rel_err,
-                        max_abs_err,
-                    } => {
-                        let exp_ref = self
-                            .expected_bench_raw
-                            .as_deref()
-                            .unwrap_or(&self.expected_raw);
-                        match verify_f32_stream_tolerance(
-                            exp_ref,
-                            &bench_out,
-                            max_rel_err,
-                            max_abs_err,
-                        ) {
-                            Ok(ft) => {
-                                gate1.float_telemetry = Some(ft);
-                            }
-                            Err(reason) => {
-                                return EvalReport {
-                                    gate1: Gate1Result {
-                                        passed: false,
-                                        output_sha256: sha256_hex(&bench_out),
-                                        frames_checked: corpus.frames.len(),
-                                        failure_reason: Some(format!(
-                                            "Gate 2 float tolerance failure: {reason}"
-                                        )),
-                                        shrunk_counterexample_hex: None,
-                                        float_telemetry: None,
-                                    },
-                                    telemetry: None,
-                                    score_delta: -100.0,
-                                };
-                            }
-                        }
-                    }
+                let expected = self
+                    .expected_bench_raw
+                    .as_deref()
+                    .unwrap_or(&self.expected_raw);
+                let mut check = mode.compare(expected, &bench_out, corpus.frames.len());
+                if !check.passed {
+                    check.failure_reason = check.failure_reason.map(|reason| {
+                        format!("non-deterministic output during benchmark: {reason}")
+                    });
+                    return EvalReport {
+                        gate1: check,
+                        telemetry: None,
+                        score_delta: -100.0,
+                    };
                 }
+                gate1.float_telemetry = check.float_telemetry;
                 telemetry.warning_count = warning_count;
                 let base_rss = self.baseline_telemetry.hw.peak_rss_kb;
                 let cand_rss = telemetry.hw.peak_rss_kb;
@@ -1130,42 +1036,10 @@ impl BaselineOracle {
         candidate_bin: &Path,
         corpus: &Corpus,
         actual_raw: &[u8],
+        mode: OracleMode,
     ) -> Option<Vec<u8>> {
-        if corpus.frames.is_empty() {
-            return None;
-        }
-
-        let failing_idx = match decode_frame_slices(actual_raw) {
-            Ok(actual_frames) => {
-                if let Some(idx) = self
-                    .expected_frames
-                    .iter()
-                    .zip(actual_frames.iter())
-                    .position(|(exp, act)| exp.as_slice() != *act)
-                {
-                    Some(idx)
-                } else if actual_frames.len() < self.expected_frames.len() {
-                    // Candidate dropped trailing frames: first missing frame index
-                    Some(actual_frames.len())
-                } else if actual_frames.len() > self.expected_frames.len() {
-                    // Candidate emitted extra frames: probe single frames, fallback to last
-                    self.find_first_diverging_single_frame(candidate_bin, corpus)
-                        .or_else(|| Some(corpus.frames.len().saturating_sub(1)))
-                } else {
-                    None
-                }
-            }
-            Err(_) => {
-                // Corrupt framing on candidate stdout: locate first single frame that diverges or corrupts
-                self.find_first_diverging_single_frame(candidate_bin, corpus)
-                    .or(Some(0))
-            }
-        }?;
-
-        let initial_input = corpus.frames.get(failing_idx)?.clone();
-
-        let mut single_wire = Vec::with_capacity(4 + initial_input.len());
-        let shrunk = shrink_failing_input(initial_input, |payload| {
+        let mut single_wire = Vec::new();
+        let mut fails = |payload: &[u8]| {
             single_wire.clear();
             single_wire.extend_from_slice(&(payload.len() as u32).to_le_bytes());
             single_wire.extend_from_slice(payload);
@@ -1173,32 +1047,82 @@ impl BaselineOracle {
                 return false;
             };
             match run_binary_once(candidate_bin, &single_wire, self.timeout_ms) {
-                Ok(act) => act.stdout != exp.stdout,
+                Ok(act) => mode.diverges(&exp.stdout, &act.stdout),
                 Err(_) => true,
             }
-        });
-        Some(shrunk)
+        };
+        let idx = decode_frame_slices(actual_raw)
+            .ok()
+            .and_then(|frames| mode.first_mismatch(&self.expected_frames, &frames));
+        let initial = idx
+            .and_then(|i| corpus.frames.get(i))
+            .filter(|frame| mode == OracleMode::BitExactSha256 || fails(frame))
+            .or_else(|| corpus.frames.iter().find(|frame| fails(frame)))?;
+        Some(shrink_failing_input(initial.to_vec(), fails))
+    }
+}
+
+impl OracleMode {
+    fn compare(self, expected: &[u8], actual: &[u8], frames_checked: usize) -> Gate1Result {
+        let output_sha256 = sha256_hex(actual);
+        let diagnostic = self.diagnose(expected, actual);
+        let passed = match &diagnostic {
+            Ok(None) => expected == actual,
+            within => within.is_ok(),
+        };
+        let failure_reason = match &diagnostic {
+            Err(reason) => Some(reason.clone()),
+            Ok(_) => (!passed).then(|| {
+                format!(
+                    "bit-for-bit divergence (expected {}, got {})",
+                    &sha256_hex(expected)[..12],
+                    &output_sha256[..12]
+                )
+            }),
+        };
+        Gate1Result {
+            passed,
+            output_sha256,
+            frames_checked,
+            failure_reason,
+            shrunk_counterexample_hex: None,
+            float_telemetry: diagnostic.ok().flatten(),
+        }
     }
 
-    fn find_first_diverging_single_frame(
-        &self,
-        candidate_bin: &Path,
-        corpus: &Corpus,
-    ) -> Option<usize> {
-        for (idx, frame) in corpus.frames.iter().enumerate() {
-            let single_wire = encode_frames(std::slice::from_ref(frame));
-            let Ok(exp) = run_binary_once(&self.binary_path, &single_wire, self.timeout_ms) else {
-                continue;
-            };
-            let diverges = match run_binary_once(candidate_bin, &single_wire, self.timeout_ms) {
-                Ok(act) => act.stdout != exp.stdout,
-                Err(_) => true,
-            };
-            if diverges {
-                return Some(idx);
-            }
+    fn diagnose(
+        self,
+        expected: &[u8],
+        actual: &[u8],
+    ) -> Result<Option<FloatToleranceTelemetry>, String> {
+        match self {
+            Self::BitExactSha256 => Ok(None),
+            Self::BoundedFloatTolerance {
+                max_rel_err,
+                max_abs_err,
+            } => verify_f32_stream_tolerance(expected, actual, max_rel_err, max_abs_err).map(Some),
         }
-        None
+    }
+
+    fn diverges(self, expected: &[u8], actual: &[u8]) -> bool {
+        expected != actual
+            && (self == Self::BitExactSha256 || self.diagnose(expected, actual).is_err())
+    }
+
+    fn first_mismatch(self, expected: &[Vec<u8>], actual: &[&[u8]]) -> Option<usize> {
+        let mismatch = expected.iter().zip(actual).position(|(exp, &act)| {
+            if exp.as_slice() == act {
+                return false;
+            }
+            match self {
+                Self::BitExactSha256 => true,
+                Self::BoundedFloatTolerance {
+                    max_rel_err,
+                    max_abs_err,
+                } => verify_f32_frames(&[exp], &[act], max_rel_err, max_abs_err).is_err(),
+            }
+        });
+        mismatch.or((actual.len() < expected.len()).then_some(actual.len()))
     }
 }
 
@@ -1321,6 +1245,15 @@ pub fn verify_f32_stream_tolerance(
         decode_frame_slices(expected_raw).map_err(|e| format!("expected stream framing: {e}"))?;
     let act_frames =
         decode_frame_slices(actual_raw).map_err(|e| format!("candidate stream framing: {e}"))?;
+    verify_f32_frames(&exp_frames, &act_frames, max_rel_err, max_abs_err)
+}
+
+fn verify_f32_frames(
+    exp_frames: &[&[u8]],
+    act_frames: &[&[u8]],
+    max_rel_err: f32,
+    max_abs_err: f32,
+) -> Result<FloatToleranceTelemetry, String> {
     if exp_frames.len() != act_frames.len() {
         return Err(format!(
             "frame count mismatch (expected {}, got {})",
@@ -1329,8 +1262,8 @@ pub fn verify_f32_stream_tolerance(
         ));
     }
 
-    let mut worst_abs: f32 = 0.0;
-    let mut worst_rel: f32 = 0.0;
+    let mut worst_abs: f64 = 0.0;
+    let mut worst_rel: f64 = 0.0;
     let mut worst_ulp: u32 = 0;
     let mut elements_checked: usize = 0;
 
@@ -1370,14 +1303,14 @@ pub fn verify_f32_stream_tolerance(
                     "frame {fi}[{ei}] Inf mismatch (expected {ev}, got {av})"
                 ));
             }
-            let abs_err = (ev - av).abs();
-            let denom = ev.abs().max(av.abs());
+            let abs_err = (f64::from(ev) - f64::from(av)).abs();
+            let denom = f64::from(ev.abs().max(av.abs()));
             let rel_err = if denom > 0.0 { abs_err / denom } else { 0.0 };
             let ulp = f32_ulp_distance(ev, av);
             worst_abs = worst_abs.max(abs_err);
             worst_rel = worst_rel.max(rel_err);
             worst_ulp = worst_ulp.max(ulp);
-            if abs_err > max_abs_err && rel_err > max_rel_err {
+            if abs_err > f64::from(max_abs_err) && rel_err > f64::from(max_rel_err) {
                 return Err(format!(
                     "frame {fi}[{ei}] float tolerance exceeded: expected={ev}, actual={av}, abs_err={abs_err:.3e} (> {max_abs_err:.3e}), rel_err={rel_err:.3e} (> {max_rel_err:.3e}), ulp={ulp}"
                 ));
@@ -1396,6 +1329,7 @@ pub fn verify_f32_stream_tolerance(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::corpus::encode_frames;
 
     #[test]
     fn score_delta_rewards_faster_smaller_candidate() {
@@ -1503,6 +1437,45 @@ mod tests {
             s_bomb < -50.0,
             "4x RSS blowup must trigger strong anti-DoS penalty, got {s_bomb}"
         );
+    }
+
+    #[test]
+    fn counterexamples_fail_the_selected_mode() {
+        let mode = OracleMode::BoundedFloatTolerance {
+            max_rel_err: 1e-4,
+            max_abs_err: 1e-5,
+        };
+        let expected = vec![1.0_f32.to_le_bytes().to_vec(); 2];
+        let small = 1.000001_f32.to_le_bytes();
+        let large = 1.05_f32.to_le_bytes();
+        let exp = encode_frames(&expected);
+        let act = encode_frames(&[small.to_vec(), small.to_vec()]);
+        assert!(mode.compare(&exp, &exp, 2).passed);
+        assert!(!OracleMode::BitExactSha256.compare(&exp, &act, 2).passed);
+        let result = mode.compare(&exp, &act, 2);
+        assert!(result.passed);
+        assert!(result.float_telemetry.is_some());
+        assert!(!mode.diverges(&exp, &act));
+        assert_eq!(mode.first_mismatch(&expected, &[&small, &large]), Some(1));
+        let shrunk = shrink_failing_input(b"AB".to_vec(), |payload| {
+            let value = if payload.contains(&b'B') {
+                large
+            } else {
+                small
+            };
+            let actual = encode_frames(&[small.to_vec(), value.to_vec()]);
+            mode.diverges(&exp, &actual)
+        });
+        assert_eq!(shrunk, b"B");
+    }
+
+    #[test]
+    fn opposite_finite_extremes_have_relative_error_two() {
+        let exp = encode_frames(&[f32::MAX.to_le_bytes().to_vec()]);
+        let act = encode_frames(&[(-f32::MAX).to_le_bytes().to_vec()]);
+        let ft = verify_f32_stream_tolerance(&exp, &act, 2.0, 0.0).unwrap();
+        assert_eq!(ft.max_abs_err, 2.0 * f64::from(f32::MAX));
+        assert_eq!(ft.max_rel_err, 2.0);
     }
 
     #[test]

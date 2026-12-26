@@ -17,7 +17,9 @@ fn moe_topk_baseline(frame: &[u8]) -> [f32; K * 2] {
     let mut pairs: Vec<(usize, f32)> = Vec::with_capacity(n);
     for (idx, &b) in chunks[..n].iter().enumerate() {
         let raw = f32::from_le_bytes(b);
-        let v = if raw.is_finite() {
+        let v = if raw == 0.0 {
+            0.0
+        } else if raw.is_finite() {
             raw.clamp(-80.0, 80.0)
         } else {
             -80.0
@@ -45,7 +47,7 @@ fn moe_topk_baseline(frame: &[u8]) -> [f32; K * 2] {
     out
 }
 
-fn main() {
+fn main() -> io::Result<()> {
     let mut reader = BufReader::with_capacity(65536, io::stdin().lock());
     let mut writer = BufWriter::with_capacity(65536, io::stdout().lock());
     let mut len_buf = [0u8; 4];
@@ -54,18 +56,16 @@ fn main() {
         match reader.read_exact(&mut len_buf) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(_) => return,
+            Err(e) => return Err(e),
         }
         let len = u32::from_le_bytes(len_buf) as usize;
         payload.resize(len, 0);
-        if reader.read_exact(&mut payload).is_err() {
-            return;
-        }
+        reader.read_exact(&mut payload)?;
         let res = moe_topk_baseline(&payload);
-        let _ = writer.write_all(&((K * 8) as u32).to_le_bytes());
+        writer.write_all(&((K * 8) as u32).to_le_bytes())?;
         for v in res {
-            let _ = writer.write_all(&v.to_le_bytes());
+            writer.write_all(&v.to_le_bytes())?;
         }
     }
-    let _ = writer.flush();
+    writer.flush()
 }

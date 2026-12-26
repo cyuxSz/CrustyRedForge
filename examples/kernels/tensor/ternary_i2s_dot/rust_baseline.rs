@@ -27,7 +27,7 @@ fn ternary_i2s_dot(frame: &[u8]) -> i32 {
     acc
 }
 
-fn main() {
+fn main() -> io::Result<()> {
     let mut reader = BufReader::with_capacity(65536, io::stdin().lock());
     let mut writer = BufWriter::with_capacity(65536, io::stdout().lock());
     let mut len_buf = [0u8; 4];
@@ -36,16 +36,14 @@ fn main() {
         match reader.read_exact(&mut len_buf) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(_) => return,
+            Err(e) => return Err(e),
         }
         let len = u32::from_le_bytes(len_buf) as usize;
         payload.resize(len, 0);
-        if reader.read_exact(&mut payload).is_err() {
-            return;
-        }
+        reader.read_exact(&mut payload)?;
         let dot = ternary_i2s_dot(&payload);
-        let _ = writer.write_all(&4u32.to_le_bytes());
-        let _ = writer.write_all(&dot.to_le_bytes());
+        writer.write_all(&4u32.to_le_bytes())?;
+        writer.write_all(&dot.to_le_bytes())?;
     }
-    let _ = writer.flush();
+    writer.flush()
 }

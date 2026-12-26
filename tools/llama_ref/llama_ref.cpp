@@ -115,10 +115,11 @@ static int bench(int argc, char ** argv) {
         printf(i ? " %d" : "%d", out[i]);
     }
     printf("\n");
+    const bool failed = fflush(stdout) != 0 || ferror(stdout);
     llama_batch_ext_free(batch);
     llama_free(ctx);
     llama_model_free(model);
-    return 0;
+    return failed ? 1 : 0;
 }
 
 int main(int argc, char ** argv) {
@@ -257,10 +258,11 @@ int main(int argc, char ** argv) {
         }
     }
 
-    fclose(out);
+    const bool write_failed = ferror(out) != 0;
+    const bool failed = fclose(out) != 0 || write_failed;
     llama_batch_ext_free(batch);
     llama_free(ctx);
     llama_model_free(model);
     llama_backend_free();
-    return 0;
+    return failed ? 1 : 0;
 }
