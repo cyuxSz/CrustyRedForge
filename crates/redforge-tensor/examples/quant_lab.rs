@@ -29,6 +29,8 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 type Res<T> = Result<T, String>;
+/// Scored positions of each sequence, as `from..to`.
+type Spans = Vec<(usize, usize)>;
 
 /// Tokens evaluated per batch, in sequences.
 const BATCH_SEQS: usize = 4;
@@ -868,12 +870,13 @@ impl Ctx {
                 })
                 .collect::<Res<_>>()?;
             let w: [Weight; 7] = w.try_into().map_err(|_| "seven sites")?;
-            run_layer(&c, &lv, &w, &mut x, self.seq, self.batch());
+            let seq = seqs[0].len();
+            run_layer(&c, &lv, &w, &mut x, seq, (2048 / seq).max(1) * seq);
         }
         Ok(rmsnorm_rows(&x, &self.orig.out_norm()?, c.rms_eps))
     }
 
-    /// Scores the second half of every sequence (as llama.cpp's perplexity tool does).
+    /// Scores positions `spans[i]` of every sequence: position `p` predicts token `p + 1`.
     fn compare(
         &self,
         seqs: &[Vec<usize>],
@@ -881,21 +884,61 @@ impl Ctx {
         table: &Packed,
         cand: &[f32],
         head: &Weight,
+        spans: &[(usize, usize)],
     ) -> Vec<Score> {
         let c = self.orig.cfg;
-        let (seq, from) = (self.seq, self.seq / 2);
         seqs.iter()
+            .zip(spans)
             .enumerate()
-            .map(|(i, ids)| {
-                let part =
-                    |h: &[f32]| h[(i * seq + from) * c.dim..((i + 1) * seq - 1) * c.dim].to_vec();
-                let mut r = vec![0.0f32; (seq - 1 - from) * c.vocab];
+            .map(|(i, (ids, &(from, to)))| {
+                let at = i * ids.len();
+                let part = |h: &[f32]| h[(at + from) * c.dim..(at + to) * c.dim].to_vec();
+                let mut r = vec![0.0f32; (to - from) * c.vocab];
                 matmul(&part(reference), table, &mut r);
                 let h = part(cand);
                 let l = apply(head, &h, &fake_q8(&h, c.dim));
-                score(&r, &l, &ids[from + 1..], c.vocab)
+                score(&r, &l, &ids[from + 1..to + 1], c.vocab)
             })
             .collect()
+    }
+
+    /// llama.cpp's perplexity convention: the second half of every sequence.
+    fn second_half(&self, n: usize) -> Spans {
+        vec![(self.seq / 2, self.seq - 1); n]
+    }
+
+    /// The original model's greedy continuation of each line of `text`, `n_new` tokens long,
+    /// padded to one length, with every position before the padding scored.
+    fn continuations(
+        &self,
+        tok: &Tokenizer,
+        text: &str,
+        n_new: usize,
+        table: &[f32],
+        packed: &Packed,
+    ) -> Res<(Vec<Vec<usize>>, Spans)> {
+        let c = self.orig.cfg;
+        let mut seqs: Vec<Vec<usize>> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| tok.encode(l))
+            .collect::<Res<_>>()?;
+        let lens: Vec<usize> = seqs.iter().map(Vec::len).collect();
+        let max = lens.iter().max().ok_or("no prompts")? + n_new;
+        for s in &mut seqs {
+            s.resize(max, 0);
+        }
+        for step in 0..n_new {
+            let h = self.hidden(&seqs, table, |_, _| None)?;
+            for (i, s) in seqs.iter_mut().enumerate() {
+                let p = lens[i] + step;
+                let mut l = vec![0.0f32; c.vocab];
+                matmul(&h[(i * max + p - 1) * c.dim..][..c.dim], packed, &mut l);
+                s[p] = argmax(&l);
+            }
+        }
+        let spans = lens.iter().map(|n| (0, n + n_new - 1)).collect();
+        Ok((seqs, spans))
     }
 
     fn write(&self, g: &GgufFile, cand: &Cand, path: &str) -> Res<u64> {
@@ -985,7 +1028,14 @@ impl Ctx {
                 }
                 layers[l].1[s] = kept;
                 let h = rmsnorm_rows(&x, &norm, c.rms_eps);
-                let r = self.compare(seqs, &reference, &id.w, &h, &id);
+                let r = self.compare(
+                    seqs,
+                    &reference,
+                    &id.w,
+                    &h,
+                    &id,
+                    &self.second_half(seqs.len()),
+                );
                 out[l][s] = interval(&r, |s| s.kl / s.n).0;
             }
         }
@@ -1370,16 +1420,22 @@ fn main() -> Res<()> {
     let n_eval = num("--eval-seqs", 24)?;
     for e in opt.get("--eval").into_iter().flatten() {
         let (name, path) = e.split_once('=').ok_or("--eval name=path")?;
-        let seqs = sample(&tok, &text(path)?, n_eval, ctx.seq)?;
         let t = Instant::now();
+        // `prompts=file`: one prompt per line, continued greedily by the original model.
+        let (seqs, spans) = if name == "prompts" {
+            ctx.continuations(&tok, &text(path)?, 16, &table, &ptable)?
+        } else {
+            let s = sample(&tok, &text(path)?, n_eval, ctx.seq)?;
+            (s, ctx.second_half(n_eval))
+        };
         let reference = ctx.hidden(&seqs, &table, |_, _| None)?;
         let mut sec = format!(
-            "### `{name}`: {} positions ({n_eval} sequences of {}, second half scored)\n\n{TABLE_HEAD}",
-            n_eval * (ctx.seq / 2 - 1),
-            ctx.seq
+            "### `{name}`: {} positions in {} sequences\n\n{TABLE_HEAD}",
+            spans.iter().map(|s| s.1 - s.0).sum::<usize>(),
+            seqs.len()
         );
         let id = ctx.head_weight(&table, false);
-        let base = ctx.compare(&seqs, &reference, &ptable, &reference, &id);
+        let base = ctx.compare(&seqs, &reference, &ptable, &reference, &id, &spans);
         let _ = writeln!(sec, "{}", table_row("original", table.len() * 4, &base));
         drop(id);
         print!("{sec}");
@@ -1402,16 +1458,16 @@ fn main() -> Res<()> {
             let id = ctx.head_weight(&table, false);
             for (s, site) in SITES.iter().enumerate() {
                 let h = ctx.hidden(&seqs, &table, |l, k| (k == s).then(|| &c.layers[l][k]))?;
-                let r = ctx.compare(&seqs, &reference, &ptable, &h, &id);
+                let r = ctx.compare(&seqs, &reference, &ptable, &h, &id, &spans);
                 let b = c.layers.iter().map(|l| l[s].bytes()).sum();
                 done(&format!("only {site}"), b, &r, &mut sec);
             }
             let h = ctx.hidden(&seqs, &c.embd.dense(), |_, _| None)?;
-            let r = ctx.compare(&seqs, &reference, &ptable, &h, &id);
+            let r = ctx.compare(&seqs, &reference, &ptable, &h, &id, &spans);
             done("only token_embd", c.embd.bytes(), &r, &mut sec);
             if let Some(hd) = &c.head {
                 let w = ctx.head_weight(&hd.dense(), true);
-                let r = ctx.compare(&seqs, &reference, &ptable, &reference, &w);
+                let r = ctx.compare(&seqs, &reference, &ptable, &reference, &w, &spans);
                 done("only output", hd.bytes(), &r, &mut sec);
             }
         }
@@ -1422,7 +1478,7 @@ fn main() -> Res<()> {
                 w: Packed::new(&c.head.as_ref().map_or(e, Data::dense), cfg.vocab, cfg.dim),
                 q8: true,
             };
-            let r = ctx.compare(&seqs, &reference, &ptable, &h, &head);
+            let r = ctx.compare(&seqs, &reference, &ptable, &h, &head, &spans);
             done(label, c.bytes(), &r, &mut sec);
         }
         eprintln!("{name}: {:.0} s", t.elapsed().as_secs_f64());

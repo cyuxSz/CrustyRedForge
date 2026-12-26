@@ -59,16 +59,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: residual
-            args: --recipes seq4,res4,res4/0.1
-          - name: basis-sort
-            args: --recipes ref,cd4,seq4 --basis sort
-          - name: basis-half
-            args: --recipes ref,cd4,seq4 --basis 0.5
-          - name: basis-both
-            args: --recipes cd4,seq4 --basis sort,0.5
-          - name: mix
-            args: --recipes cd4 --mix cd4 --write cd4=models/cd4.gguf
+          - name: calib-wiki
+            args: --recipes seq4 --calib-seqs 128
+          - name: calib-mixed
+            args: --recipes seq4,cd4 --calib-seqs 128 --calib models/mixed.txt
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -85,14 +79,17 @@ jobs:
           grep -m1 "model name" /proc/cpuinfo
           cargo build --release -p redforge-tensor --example quant_lab
           cat $(git ls-files 'crates/redforge-core/src/*.rs' 'examples/kernels/*.rs') > models/code.txt
-          wc -c models/code.txt
+          # Calibration text of two kinds; none of it is in code.txt or in WikiText-2 test.
+          { head -n 1900 models/wiki.valid.raw; cat $(git ls-files 'crates/redforge-cli/src/*.rs' 'crates/redforge-ui/src/*.rs'); } > models/mixed.txt
+          wc -c models/code.txt models/mixed.txt
 
       - name: Quantize and score
         run: |
           /usr/bin/time -v ./target/release/examples/quant_lab \
             --orig models/orig.safetensors --gguf models/real.gguf \
-            --calib models/wiki.valid.raw --eval wiki=models/wiki.test.raw --eval code=models/code.txt \
-            --calib-seqs 48 --eval-seqs 16 ${{ matrix.args }} \
+            --eval wiki=models/wiki.test.raw --eval code=models/code.txt \
+            --eval prompts=crates/redforge-tensor/examples/prompts.txt \
+            --eval-seqs 16 ${{ matrix.args }} --calib models/wiki.valid.raw --calib-seqs 48 \
             --out quant_lab_${{ matrix.name }}.md --tsv quant_lab_${{ matrix.name }}.tsv
           cat quant_lab_${{ matrix.name }}.md >> "$GITHUB_STEP_SUMMARY"
 
@@ -104,3 +101,96 @@ jobs:
           path: |
             quant_lab_*.md
             quant_lab_*.tsv
+
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo fmt -p redforge-tensor -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test -p redforge-tensor --release
+
+  # Writes a GGUF with our quantizer and puts it through the existing checks: integer kernels,
+  # the 50-prompt parity report and the pinned llama.cpp.
+  verify:
+    needs: inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      RECIPE: seq4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache/restore@v4
+        with:
+          path: models
+          key: ${{ env.LAB_CACHE }}
+          fail-on-cache-miss: true
+
+      - name: Quantize the original weights and replace the official file in this job only
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+          CARGO_TARGET_DIR: target/lab
+        run: |
+          cargo run --release -p redforge-tensor --example quant_lab -- \
+            --orig models/orig.safetensors --gguf models/real.gguf --calib models/wiki.valid.raw \
+            --recipes "$RECIPE" --write "$RECIPE=models/ours.gguf" --out quant_verify.md
+          ls -l models/*.gguf
+          rm models/orig.safetensors
+          mv models/ours.gguf models/real.gguf
+
+      - name: Greedy parity, perplexity and tok/s with the kernels unchanged
+        run: |
+          cargo test -p redforge-tensor --release -- --ignored real_qwen2 --nocapture | tee qwen2_parity.txt
+          grep -q "real_qwen2_greedy_parity_report ... ok" qwen2_parity.txt
+
+      # Independent reference: llama.cpp pinned to an official release tag and commit, built only
+      # here, and cached until the tag or tools/llama_ref changes.
+      - name: Cache the pinned llama.cpp build
+        id: llama-cache
+        uses: actions/cache@v4
+        with:
+          path: llama-ref-bin
+          key: llama-cpp-b13717-e7f360d9-v2-${{ runner.os }}-${{ hashFiles('tools/llama_ref/llama_ref.cpp') }}
+
+      - name: Build llama.cpp b13717 and tools/llama_ref (cache miss only)
+        if: steps.llama-cache.outputs.cache-hit != 'true'
+        run: |
+          git -c advice.detachedHead=false clone -q --depth 1 --branch b13717 https://github.com/ggml-org/llama.cpp /tmp/llama.cpp
+          test "$(git -C /tmp/llama.cpp rev-parse HEAD)" = e7f360d90a42e0fc26b1e0b539f67c044a0a7a71
+          cmake -S /tmp/llama.cpp -B /tmp/llama-build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+            -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_OPENSSL=OFF -DGGML_NATIVE=OFF
+          cmake --build /tmp/llama-build --target llama -j"$(nproc)"
+          mkdir -p llama-ref-bin
+          cp -L /tmp/llama-build/bin/*.so* llama-ref-bin/  # real files: the cache does not keep symlinks
+          g++ -O2 -std=c++17 -Wall -Wextra -Werror tools/llama_ref/llama_ref.cpp \
+            -I/tmp/llama.cpp/include -I/tmp/llama.cpp/ggml/include -Lllama-ref-bin \
+            -lllama -lggml -lggml-base '-Wl,-rpath,$ORIGIN' -o llama-ref-bin/llama_ref
+
+      - name: Score the same token sequences with llama.cpp
+        run: |
+          # libllama's own RUNPATH points at the deleted build directory on a cache hit, and an
+          # executable's rpath does not cover its libraries' dependencies.
+          LD_LIBRARY_PATH="$PWD/llama-ref-bin" ./llama-ref-bin/llama_ref models/real.gguf qwen2_sequences.tsv llama_ref.tsv
+          grep -c "^pos" llama_ref.tsv
+
+      - name: Compare with llama.cpp (appends to tensor_benchmark_report.md)
+        run: |
+          cargo test -p redforge-tensor --release -- --ignored llama_cpp_comparison --nocapture | tee llama_compare.txt
+          grep -q "llama_cpp_comparison_report ... ok" llama_compare.txt
+          grep -q "Independent reference: llama.cpp" tensor_benchmark_report.md
+          cat tensor_benchmark_report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the reports (text only, never a model file)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: quant-verify
+          path: |
+            quant_verify.md
+            qwen2_parity.txt
+            llama_compare.txt
+            tensor_benchmark_report.md
