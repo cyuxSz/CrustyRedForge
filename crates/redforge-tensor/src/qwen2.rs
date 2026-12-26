@@ -463,6 +463,40 @@ impl Qwen2Model {
         cache: &mut KvCache,
         path: Path<'_>,
     ) -> Result<Vec<f32>, String> {
+        self.forward_impl(token, cache, path, None)
+    }
+
+    /// Like [`Self::forward`], and also records the residual stream after every attention and
+    /// FFN block and the quantization error of every matmul site into `probe` (diagnostics only:
+    /// each site is computed twice more).
+    pub fn forward_probed(
+        &self,
+        token: usize,
+        cache: &mut KvCache,
+        path: Path<'_>,
+        probe: &mut Probe<'_>,
+    ) -> Result<Vec<f32>, String> {
+        self.forward_impl(token, cache, path, Some(probe))
+    }
+
+    fn probe_site(m: &Matrix, x: &[f32], site: usize, probe: &mut Probe<'_>) {
+        let mut opt = vec![0.0f32; m.rows()];
+        let mut reference = vec![0.0f32; m.rows()];
+        m.matvec(x, None, Path::Optimized(probe.backend), &mut opt);
+        m.matvec(x, None, Path::Reference, &mut reference);
+        for (a, b) in opt.iter().zip(&reference) {
+            probe.site_err2[site] += (f64::from(*a) - f64::from(*b)).powi(2);
+            probe.site_ref2[site] += f64::from(*b).powi(2);
+        }
+    }
+
+    fn forward_impl(
+        &self,
+        token: usize,
+        cache: &mut KvCache,
+        path: Path<'_>,
+        mut probe: Option<&mut Probe<'_>>,
+    ) -> Result<Vec<f32>, String> {
         let c = &self.cfg;
         if token >= c.vocab {
             return Err(format!("token {token} is outside the vocabulary"));
@@ -495,6 +529,11 @@ impl Qwen2Model {
             l.wq.matvec(&h, hq.as_deref(), path, &mut q);
             l.wk.matvec(&h, hq.as_deref(), path, &mut k);
             l.wv.matvec(&h, hq.as_deref(), path, &mut v);
+            if let Some(p) = probe.as_deref_mut() {
+                Self::probe_site(&l.wq, &h, 0, p);
+                Self::probe_site(&l.wk, &h, 1, p);
+                Self::probe_site(&l.wv, &h, 2, p);
+            }
             for (a, b) in q.iter_mut().zip(&l.bq) {
                 *a += b;
             }
@@ -536,10 +575,18 @@ impl Qwen2Model {
             for (a, b) in x.iter_mut().zip(&o) {
                 *a += b;
             }
+            if let Some(p) = probe.as_deref_mut() {
+                Self::probe_site(&l.wo, &att, 3, p);
+                p.residuals.push(x.clone());
+            }
             rmsnorm(&x, &l.ffn_norm, c.rms_eps, &mut h);
             let hq = quant(&h);
             l.w_gate.matvec(&h, hq.as_deref(), path, &mut gate);
             l.w_up.matvec(&h, hq.as_deref(), path, &mut up);
+            if let Some(p) = probe.as_deref_mut() {
+                Self::probe_site(&l.w_gate, &h, 4, p);
+                Self::probe_site(&l.w_up, &h, 5, p);
+            }
             for (g, u) in gate.iter_mut().zip(&up) {
                 *g = *g / (1.0 + (-*g).exp()) * u;
             }
@@ -548,13 +595,55 @@ impl Qwen2Model {
             for (a, b) in x.iter_mut().zip(&o) {
                 *a += b;
             }
+            if let Some(p) = probe.as_deref_mut() {
+                Self::probe_site(&l.w_down, &gate, 6, p);
+                p.residuals.push(x.clone());
+            }
         }
         rmsnorm(&x.clone(), &self.out_norm, c.rms_eps, &mut x);
         let head = self.output.as_ref().unwrap_or(&self.embd);
         let mut logits = vec![0.0f32; c.vocab];
         head.matvec(&x, quant(&x).as_deref(), path, &mut logits);
+        if let Some(p) = probe {
+            Self::probe_site(head, &x, 7, p);
+        }
         cache.len += 1;
         Ok(logits)
+    }
+}
+
+/// Matmul sites recorded by [`Probe`], in order.
+pub const PROBE_SITES: [&str; 8] = [
+    "attn_q",
+    "attn_k",
+    "attn_v",
+    "attn_output",
+    "ffn_gate",
+    "ffn_up",
+    "ffn_down",
+    "output",
+];
+
+/// Diagnostics collected by [`Qwen2Model::forward_probed`].
+pub struct Probe<'a> {
+    /// Backend for the optimized side of each site comparison.
+    pub backend: &'a dyn ComputeBackend,
+    /// Residual stream after each attention block and each FFN block, in order, per position.
+    pub residuals: Vec<Vec<f32>>,
+    /// Sum of squared (optimized − reference) outputs per site, on the same input.
+    pub site_err2: [f64; 8],
+    /// Sum of squared reference outputs per site.
+    pub site_ref2: [f64; 8],
+}
+
+impl<'a> Probe<'a> {
+    pub fn new(backend: &'a dyn ComputeBackend) -> Self {
+        Self {
+            backend,
+            residuals: Vec::new(),
+            site_err2: [0.0; 8],
+            site_ref2: [0.0; 8],
+        }
     }
 }
 
@@ -1115,6 +1204,28 @@ mod tests {
     }
 
     #[test]
+    fn probe_records_every_block_and_site_without_changing_logits() {
+        let (m, _) = load_tiny();
+        let backend = CpuSwarBackend;
+        let mut probe = Probe::new(&backend);
+        let (mut c1, mut c2) = (m.new_cache(3), m.new_cache(3));
+        for t in [3usize, 4, 5] {
+            let plain = m.forward(t, &mut c1, Path::Reference).unwrap();
+            let probed = m
+                .forward_probed(t, &mut c2, Path::Reference, &mut probe)
+                .unwrap();
+            assert_eq!(plain, probed);
+        }
+        assert_eq!(probe.residuals.len(), 3 * 2 * m.cfg.n_layer);
+        for i in 0..PROBE_SITES.len() {
+            assert!(probe.site_ref2[i] > 0.0 && probe.site_err2[i] >= 0.0);
+            assert!(probe.site_err2[i] < 0.01 * probe.site_ref2[i], "site {i}");
+        }
+        // The Q8_0 head runs the same f64 dot on both paths, so its error is exactly zero.
+        assert_eq!(probe.site_err2[7], 0.0);
+    }
+
+    #[test]
     fn reference_forward_is_deterministic_and_uses_the_cache() {
         let (m, _) = load_tiny();
         let mut c1 = m.new_cache(4);
@@ -1206,8 +1317,48 @@ mod tests {
             "One, two, three, four,",
             "The author of Don Quixote is",
             "Rust is a programming language that",
+            "The capital of Japan is",
+            "The speed of light in a vacuum is about",
+            "Photosynthesis is the process by which",
+            "The Great Wall of China was built to",
+            "A triangle has three sides, and a square has",
+            "The opposite of hot is",
+            "January, February, March,",
+            "The first president of the United States was",
+            "The human heart has four",
+            "An apple a day keeps the",
+            "Python is a programming language created by",
+            "The tallest mountain in the world is",
+            "The currency of the United Kingdom is the",
+            "Ice melts when the temperature rises above",
+            "The Pacific Ocean is the",
+            "Shakespeare wrote the play",
+            "The boiling point of water in Fahrenheit is",
+            "A computer program is a set of",
+            "The moon orbits the",
+            "Two plus two equals",
+            "The main ingredient in guacamole is",
+            "The longest river in Africa is the",
+            "Gravity is the force that",
+            "The red planet is",
+            "In the morning, many people drink",
+            "The Mona Lisa was painted by",
+            "A year has twelve",
+            "The smallest prime number is",
+            "Electric cars are powered by",
+            "The Amazon rainforest is located in",
+            "Bees make honey from",
+            "The freezing point of water is",
+            "The internet allows people to",
+            "Mount Everest is located in the",
+            "A dictionary is a book that",
+            "The sun rises in the",
+            "Dogs are known as man's best",
+            "The periodic table organizes",
+            "Soccer is played with a",
+            "The Eiffel Tower is in",
         ];
-        let n_new = 8usize;
+        let n_new = 16usize;
         let backend = CpuSwarBackend;
         let (mut pos, mut hits, mut err, mut nr, mut no, mut rs, mut os, mut ptoks) =
             (0usize, 0usize, 0f32, 0f64, 0f64, 0f64, 0f64, 0usize);
@@ -1246,6 +1397,72 @@ mod tests {
             rs += p.ref_secs;
             os += p.opt_secs;
         }
+        // Diagnostics on the first five full sequences: per-site quantization error on the
+        // reference activations, and residual-stream drift between the two paths per block.
+        let mut probe_ref = Probe::new(&backend);
+        let mut drift_sum = vec![0f64; 2 * m.cfg.n_layer];
+        let mut drift_max = vec![0f64; 2 * m.cfg.n_layer];
+        let mut drift_n = 0usize;
+        for line in seq_tsv.lines().take(5) {
+            let ids: Vec<usize> = line
+                .split('\t')
+                .nth(2)
+                .unwrap()
+                .split(' ')
+                .map(|t| t.parse().unwrap())
+                .collect();
+            let mut probe_opt = Probe::new(&backend);
+            let (mut cr, mut co) = (m.new_cache(ids.len()), m.new_cache(ids.len()));
+            let start = probe_ref.residuals.len();
+            for t in &ids {
+                m.forward_probed(*t, &mut cr, Path::Reference, &mut probe_ref)
+                    .unwrap();
+                m.forward_probed(*t, &mut co, Path::Optimized(&backend), &mut probe_opt)
+                    .unwrap();
+            }
+            for (k, (a, b)) in probe_ref.residuals[start..]
+                .iter()
+                .zip(&probe_opt.residuals)
+                .enumerate()
+            {
+                let num: f64 = a
+                    .iter()
+                    .zip(b)
+                    .map(|(x, y)| (f64::from(*x) - f64::from(*y)).powi(2))
+                    .sum();
+                let den: f64 = a.iter().map(|x| f64::from(*x).powi(2)).sum();
+                let rel = (num / den.max(1e-30)).sqrt();
+                let block = k % (2 * m.cfg.n_layer);
+                drift_sum[block] += rel;
+                drift_max[block] = drift_max[block].max(rel);
+                if block == 0 {
+                    drift_n += 1;
+                }
+            }
+        }
+        let mut sites = String::new();
+        for (i, name) in PROBE_SITES.iter().enumerate() {
+            let rel = (probe_ref.site_err2[i] / probe_ref.site_ref2[i].max(1e-30)).sqrt();
+            sites.push_str(&format!("| {name} | {:.3}% |\n", rel * 100.0));
+        }
+        let mut drift = String::new();
+        for l in 0..m.cfg.n_layer {
+            drift.push_str(&format!(
+                "| {l} | {:.3}% / {:.3}% | {:.3}% / {:.3}% |\n",
+                100.0 * drift_sum[2 * l] / drift_n.max(1) as f64,
+                100.0 * drift_max[2 * l],
+                100.0 * drift_sum[2 * l + 1] / drift_n.max(1) as f64,
+                100.0 * drift_max[2 * l + 1],
+            ));
+        }
+        let diagnostics = format!(
+            "\n## Where the optimized path drifts (first 5 sequences, {drift_n} positions)\n\n\
+             Relative L2 error of each matmul when it gets the same reference input (optimized `Q8_0` activations vs `f32`):\n\n\
+             | Site | Relative error |\n|---|---|\n{sites}\n\
+             Relative L2 drift of the residual stream between the paths, mean / max over positions:\n\n\
+             | Layer | After attention | After FFN |\n|---|---|---|\n{drift}"
+        );
+        println!("{diagnostics}");
         std::fs::write(root.join("qwen2_sequences.tsv"), &seq_tsv).unwrap();
         std::fs::write(root.join("qwen2_steps.tsv"), &steps_tsv).unwrap();
         let (ppl_ref, ppl_opt) = ((nr / pos as f64).exp(), (no / pos as f64).exp());
@@ -1280,6 +1497,7 @@ mod tests {
             m.resident_bytes() as f64 / (1024.0 * 1024.0),
             std::thread::available_parallelism().map_or(1, |t| t.get()),
         );
+        let report = format!("{report}{diagnostics}");
         std::fs::write(root.join("tensor_benchmark_report.md"), &report).unwrap();
         println!("{report}");
         assert!(
