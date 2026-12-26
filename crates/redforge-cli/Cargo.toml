@@ -10,9 +10,14 @@ repository.workspace = true
 name = "redforge"
 path = "src/main.rs"
 
+[features]
+default = ["ai"]
+# Candidates written by a language model, the evolution loop, its SQLite memory and the MCP server.
+ai = ["dep:redforge-evolve", "dep:ctrlc"]
+
 [dependencies]
 redforge-core = { path = "../redforge-core" }
-redforge-evolve = { path = "../redforge-evolve" }
+redforge-evolve = { path = "../redforge-evolve", optional = true }
 clap.workspace = true
-ctrlc.workspace = true
+ctrlc = { workspace = true, optional = true }
 serde_json.workspace = true
