@@ -183,6 +183,53 @@ jobs:
           grep -q "peak_rss_streamed_real ... ok" peak_streamed.txt
           grep -q "Peak RSS of a whole process" tensor_benchmark_report.md
 
+      # How much RAM buys how much speed: each mode alone in its own process, first with the
+      # file in the page cache (warm), then with the page cache dropped and a memory cgroup of
+      # that mode's warm peak + 48 MiB (cold), so streamed reads go to the disk as on a machine
+      # short of RAM. Every mode must decode the same 16 greedy tokens.
+      - name: RAM against tok/s, warm and with the file outside the page cache
+        run: |
+          set -o pipefail
+          BIN=$(cargo test -p redforge-tensor --release --no-run --message-format=json 2>/dev/null \
+            | jq -r 'select(.profile.test == true and .target.name == "redforge_tensor") | .executable' | head -1)
+          test -x "$BIN"
+          rm -f ram_curve_rows.tsv
+          modes="all_file:1:1:1:0 head_ram:1:1:0:0 head_half_layers_ram:1:1:0:12 embedding_file:1:0:0:0 all_ram:0:0:0:0"
+          for m in $modes; do
+            IFS=: read -r label e l h k <<< "$m"
+            echo "${label}_warm $e $l $h $k" > ram_curve_mode.txt
+            cat models/real.gguf > /dev/null
+            "$BIN" --ignored --exact qwen2::tests::ram_curve_real --nocapture --test-threads=1 | tee -a ram_curve.txt
+            peak=$(awk -F'\t' -v L="${label}_warm" '$1 == L { print $2 }' ram_curve_rows.tsv)
+            limit=$(( peak / 1024 + 48 ))
+            echo "${label}_cold $e $l $h $k" > ram_curve_mode.txt
+            sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
+            sudo systemd-run --scope --quiet -p MemoryMax=${limit}M -p MemorySwapMax=0 \
+              sudo -u "$USER" "$BIN" --ignored --exact qwen2::tests::ram_curve_real --nocapture --test-threads=1 | tee -a ram_curve.txt
+          done
+          rm -f ram_curve_mode.txt
+          {
+            echo
+            echo "## RAM against speed (each mode in its own process; cold = page cache dropped and a memory cgroup of the warm peak + 48 MiB)"
+            echo
+            echo "Decodes \"The capital of France is\" + 16 greedy tokens (optimized path, pool). Same tokens in every row."
+            echo
+            echo "| What stays in the file | Peak RSS (MiB) | tok/s, file in page cache | tok/s, file not cached |"
+            echo "|---|---|---|---|"
+            awk -F'\t' '
+              { k = split($1, a, "_"); kind = a[k]; base = substr($1, 1, length($1) - length(kind) - 1)
+                if (kind == "warm") { peak[base] = $2; warm[base] = $3; order[++n] = base } else { cold[base] = $3 } }
+              END {
+                d["all_file"] = "Embedding, all 24 layers and the head"
+                d["head_ram"] = "Embedding and all 24 layers (head in RAM)"
+                d["head_half_layers_ram"] = "Embedding and layers 12-23 (head and layers 0-11 in RAM)"
+                d["embedding_file"] = "Embedding only"
+                d["all_ram"] = "Nothing (all in RAM)"
+                for (i = 1; i <= n; i++) { b = order[i]; printf "| %s | %.0f | %.2f | %.2f |\n", d[b], peak[b] / 1024, warm[b], cold[b] }
+              }' ram_curve_rows.tsv
+          } | tee -a tensor_benchmark_report.md
+          test "$(wc -l < ram_curve_rows.tsv)" -eq 10
+
       # Independent reference: llama.cpp pinned to an official release tag and commit, built only
       # here, and cached until the tag or tools/llama_ref changes.
       - name: Cache the pinned llama.cpp build
@@ -230,6 +277,8 @@ jobs:
             gguf_stream_report.txt
             qwen2_parity.txt
             peak_resident.txt
+            ram_curve.txt
+            ram_curve_rows.tsv
             peak_streamed.txt
             qwen2_steps.tsv
             llama_ref.tsv

@@ -548,6 +548,9 @@ pub struct Streaming {
     pub layers: bool,
     /// An untied LM head, read in blocks of rows per token, so it is never whole in RAM.
     pub head: bool,
+    /// With `layers`, the first this many layers still load into RAM and only the rest stay
+    /// in the file: a knob between memory and speed.
+    pub resident_layers: usize,
 }
 
 /// Describes tensor `name` in the file as a [`DiskMatrix`], checking that it is a supported
@@ -1135,15 +1138,17 @@ impl Qwen2Model {
             }
             _ => Embedding::Resident(mat("token_embd.weight", vocab, dim)?),
         };
-        let layer_src = match disk {
-            Some((src, st)) if st.layers => Some(src),
-            _ => None,
+        let (layer_src, keep_layers) = match disk {
+            Some((src, st)) if st.layers => (Some(src), st.resident_layers),
+            _ => (None, 0),
         };
         macro_rules! weight {
-            ($name:expr, $rows:expr, $cols:expr) => {
+            ($i:expr, $name:expr, $rows:expr, $cols:expr) => {
                 match layer_src {
-                    Some(src) => Weight::OnDisk(disk_matrix(g, src, &$name, $rows, $cols)?),
-                    None => Weight::Resident(mat(&$name, $rows, $cols)?),
+                    Some(src) if $i >= keep_layers => {
+                        Weight::OnDisk(disk_matrix(g, src, &$name, $rows, $cols)?)
+                    }
+                    _ => Weight::Resident(mat(&$name, $rows, $cols)?),
                 }
             };
         }
@@ -1160,17 +1165,17 @@ impl Qwen2Model {
             let p = format!("blk.{i}");
             layers.push(Layer {
                 attn_norm: Vec::new(),
-                wq: weight!(format!("{p}.attn_q.weight"), dim, dim),
-                wk: weight!(format!("{p}.attn_k.weight"), kv_dim, dim),
-                wv: weight!(format!("{p}.attn_v.weight"), kv_dim, dim),
+                wq: weight!(i, format!("{p}.attn_q.weight"), dim, dim),
+                wk: weight!(i, format!("{p}.attn_k.weight"), kv_dim, dim),
+                wv: weight!(i, format!("{p}.attn_v.weight"), kv_dim, dim),
                 bq: Vec::new(),
                 bk: Vec::new(),
                 bv: Vec::new(),
-                wo: weight!(format!("{p}.attn_output.weight"), dim, dim),
+                wo: weight!(i, format!("{p}.attn_output.weight"), dim, dim),
                 ffn_norm: Vec::new(),
-                w_gate: weight!(format!("{p}.ffn_gate.weight"), ffn_dim, dim),
-                w_up: weight!(format!("{p}.ffn_up.weight"), ffn_dim, dim),
-                w_down: weight!(format!("{p}.ffn_down.weight"), dim, ffn_dim),
+                w_gate: weight!(i, format!("{p}.ffn_gate.weight"), ffn_dim, dim),
+                w_up: weight!(i, format!("{p}.ffn_up.weight"), ffn_dim, dim),
+                w_down: weight!(i, format!("{p}.ffn_down.weight"), dim, ffn_dim),
             });
         }
         let output = match (g.tensor("output.weight"), disk) {
@@ -3131,6 +3136,7 @@ mod tests {
             embedding: true,
             layers: true,
             head: true,
+            resident_layers: 0,
         };
         let disk = Qwen2Model::load_streaming(&g, Cursor::new(bytes.clone()), &lim, all).unwrap();
         assert!(disk.embedding_on_disk());
@@ -3143,10 +3149,36 @@ mod tests {
             embedding: false,
             layers: true,
             head: false,
+            resident_layers: 0,
         };
         let half =
             Qwen2Model::load_streaming(&g, Cursor::new(bytes.clone()), &lim, only_layers).unwrap();
         assert!(!half.embedding_on_disk());
+        // The first layer stays in RAM, the second in the file.
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let one_kept = Streaming {
+            layers: true,
+            resident_layers: 1,
+            ..Streaming::default()
+        };
+        let part =
+            Qwen2Model::load_streaming(&g, Cursor::new(tiny_model()), &lim, one_kept).unwrap();
+        assert_eq!(
+            part.resident_bytes(),
+            resident.resident_bytes() - layer_bytes / 2
+        );
+        assert!(matches!(part.layers[0].wq, Weight::Resident(_)));
+        assert!(matches!(part.layers[1].wq, Weight::OnDisk(_)));
+        let be2 = CpuSwarBackend;
+        for path in [Path::Reference, Path::Optimized(&be2)] {
+            let (mut a, mut b) = (resident.new_cache(4), part.new_cache(4));
+            for t in [3usize, 40, 95] {
+                assert_eq!(
+                    bits(&resident.forward(t, &mut a, path).unwrap()),
+                    bits(&part.forward(t, &mut b, path).unwrap())
+                );
+            }
+        }
         let none =
             Qwen2Model::load_streaming(&g, Cursor::new(bytes), &lim, Streaming::default()).unwrap();
         assert_eq!(none.resident_bytes(), resident.resident_bytes());
@@ -3214,6 +3246,7 @@ mod tests {
             embedding: true,
             layers: true,
             head: true,
+            resident_layers: 0,
         };
         for name in [
             "blk.0.attn_k.weight",
@@ -3258,6 +3291,17 @@ mod tests {
     /// returns (tokens, tok/s, VmHWM KiB). Meant to run alone in its own process, so VmHWM is the
     /// peak of this mode only.
     fn peak_rss_run(streamed: bool) -> Option<(Vec<usize>, f64, Option<u64>)> {
+        let all = Streaming {
+            embedding: true,
+            layers: true,
+            head: true,
+            resident_layers: 0,
+        };
+        peak_rss_run_with(streamed.then_some(all))
+    }
+
+    /// [`peak_rss_run`] with any [`Streaming`] choice (`None`: plain [`Qwen2Model::load`]).
+    fn peak_rss_run_with(st: Option<Streaming>) -> Option<(Vec<usize>, f64, Option<u64>)> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let path = root.join("models/real.gguf");
         let file = std::fs::File::open(&path).ok()?;
@@ -3265,15 +3309,12 @@ mod tests {
         let mut r = std::io::BufReader::new(file);
         let g = GgufFile::read_header(&mut r, &lim).unwrap();
         let tok = Tokenizer::from_gguf(&g).unwrap();
-        let m = if streamed {
-            let all = Streaming {
-                embedding: true,
-                layers: true,
-                head: true,
-            };
-            Qwen2Model::load_streaming(&g, std::fs::File::open(&path).unwrap(), &lim, all).unwrap()
-        } else {
-            Qwen2Model::load(&g, &mut r, &lim).unwrap()
+        let m = match st {
+            Some(st) => {
+                Qwen2Model::load_streaming(&g, std::fs::File::open(&path).unwrap(), &lim, st)
+                    .unwrap()
+            }
+            None => Qwen2Model::load(&g, &mut r, &lim).unwrap(),
         };
         // Neither the model nor the tokenizer borrows the header: free its metadata arrays
         // (the vocabulary and merges as GGUF values) before measuring.
@@ -3298,6 +3339,53 @@ mod tests {
             (out, (ids.len() + n_new) as f64 / t0.elapsed().as_secs_f64())
         });
         Some((out, tps, vm_hwm_kib()))
+    }
+
+    /// One row of the RAM-vs-speed table, run alone in its own process. The mode comes from
+    /// `ram_curve_mode.txt` in the workspace root: `label embedding layers head resident_layers`
+    /// (0 or 1 for the flags). Appends `label, VmHWM KiB, tok/s` to `ram_curve_rows.tsv` and
+    /// asserts the same 16 greedy tokens as `peak_rss_resident.tsv`.
+    #[test]
+    #[ignore = "needs models/real.gguf and ram_curve_mode.txt; run in its own process"]
+    fn ram_curve_real() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let Ok(mode) = std::fs::read_to_string(root.join("ram_curve_mode.txt")) else {
+            println!("ram_curve_mode.txt not found; skipping");
+            return;
+        };
+        let f: Vec<&str> = mode.split_whitespace().collect();
+        assert_eq!(
+            f.len(),
+            5,
+            "mode: label embedding layers head resident_layers"
+        );
+        let flag = |s: &str| s == "1";
+        let st = Streaming {
+            embedding: flag(f[1]),
+            layers: flag(f[2]),
+            head: flag(f[3]),
+            resident_layers: f[4].parse().unwrap(),
+        };
+        let st = (st != Streaming::default()).then_some(st);
+        let Some((out, tps, hwm)) = peak_rss_run_with(st) else {
+            println!("models/real.gguf not found; skipping");
+            return;
+        };
+        let saved = std::fs::read_to_string(root.join("peak_rss_resident.tsv")).unwrap();
+        let expect: Vec<usize> = saved
+            .trim_end()
+            .split('\t')
+            .nth(2)
+            .unwrap()
+            .split(' ')
+            .map(|t| t.parse().unwrap())
+            .collect();
+        assert_eq!(expect, out, "every mode must decode the same tokens");
+        let line = format!("{}\t{}\t{tps:.3}\n", f[0], hwm.unwrap_or(0));
+        let mut rows = std::fs::read_to_string(root.join("ram_curve_rows.tsv")).unwrap_or_default();
+        rows.push_str(&line);
+        std::fs::write(root.join("ram_curve_rows.tsv"), rows).unwrap();
+        println!("RAMCURVE {}", line.trim_end());
     }
 
     /// Run alone: `cargo test --release -- --ignored --exact qwen2::tests::peak_rss_resident_real`.

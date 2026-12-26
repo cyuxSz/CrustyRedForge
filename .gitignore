@@ -20,3 +20,5 @@ exported_champion.*
 /llama_ref.tsv
 /llama-ref-bin/
 /peak_rss_resident.tsv
+/ram_curve_rows.tsv
+/ram_curve_mode.txt
