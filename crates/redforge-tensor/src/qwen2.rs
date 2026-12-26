@@ -546,6 +546,8 @@ pub struct Streaming {
     pub embedding: bool,
     /// The seven matrices of every layer (each read whole by its matmul).
     pub layers: bool,
+    /// An untied LM head, read in blocks of rows per token, so it is never whole in RAM.
+    pub head: bool,
 }
 
 /// Describes tensor `name` in the file as a [`DiskMatrix`], checking that it is a supported
@@ -591,17 +593,29 @@ struct DiskMatrix {
 
 impl DiskMatrix {
     fn read(&self) -> Result<Matrix, String> {
-        let mut raw = vec![0u8; self.bytes];
+        self.read_rows(0, self.rows)
+    }
+
+    /// Rows `r0..r1` as a matrix of `r1 - r0` rows.
+    fn read_rows(&self, r0: usize, r1: usize) -> Result<Matrix, String> {
+        if r0 > r1 || r1 > self.rows {
+            return Err("row range outside the matrix".into());
+        }
+        let row_bytes = self.bytes / self.rows.max(1);
+        let mut raw = vec![0u8; (r1 - r0) * row_bytes];
         {
             let mut f = self
                 .src
                 .lock()
                 .map_err(|_| "weight reader poisoned".to_string())?;
-            f.seek(SeekFrom::Start(self.start))
-                .map_err(|e| e.to_string())?;
+            let at = self
+                .start
+                .checked_add((r0 * row_bytes) as u64)
+                .ok_or("weight offset overflow")?;
+            f.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
             f.read_exact(&mut raw).map_err(|e| e.to_string())?;
         }
-        let (rows, cols) = (self.rows, self.cols);
+        let (rows, cols) = (r1 - r0, self.cols);
         Ok(match self.ty {
             GgmlType::Q4_0 => {
                 let mut blocks = Vec::with_capacity(rows * cols / 32);
@@ -778,7 +792,7 @@ pub struct Qwen2Model {
     layers: Vec<Layer>,
     out_norm: Vec<f32>,
     /// `None` when the LM head is tied to the embedding.
-    output: Option<Matrix>,
+    output: Option<Weight>,
 }
 
 /// Per-sequence KV cache. It can sit on top of a frozen, shared prefix ([`KvCache::fork`]):
@@ -1115,9 +1129,19 @@ impl Qwen2Model {
                 w_down: weight!(format!("{p}.ffn_down.weight"), dim, ffn_dim),
             });
         }
-        let output = match g.tensor("output.weight") {
-            Some(_) => Some(mat("output.weight", vocab, dim)?),
-            None => None,
+        let output = match (g.tensor("output.weight"), disk) {
+            (Some(_), Some((src, st))) if st.head => Some(Weight::OnDisk(disk_matrix(
+                g,
+                src,
+                "output.weight",
+                vocab,
+                dim,
+            )?)),
+            (Some(_), _) => Some(Weight::Resident(mat("output.weight", vocab, dim)?)),
+            (None, Some((_, st))) if st.head => {
+                return Err("the LM head is tied to the embedding; it can't be streamed".into());
+            }
+            (None, _) => None,
         };
         let mut vecf = |name: &str, len: usize, required: bool| -> Result<Vec<f32>, String> {
             match g.tensor(name) {
@@ -1434,23 +1458,15 @@ impl Qwen2Model {
                 &mut xl[j * dim..(j + 1) * dim],
             );
         }
-        let head = self.head();
         let mut logits = vec![0.0f32; nh * c.vocab];
-        mm(
-            MatRef::Borrowed(head),
-            &xl,
-            quant(&xl).as_deref(),
-            nh,
-            path,
-            &mut logits,
-        );
+        self.head_matmul(&xl, quant(&xl).as_deref(), nh, path, pool, &mut logits)?;
         Ok(logits.chunks(c.vocab).map(<[f32]>::to_vec).collect())
     }
 
     /// Weight bytes held in RAM.
     pub fn resident_bytes(&self) -> usize {
         let mut n = self.embd.resident_bytes() + self.out_norm.len() * 4;
-        n += self.output.as_ref().map_or(0, Matrix::resident_bytes);
+        n += self.output.as_ref().map_or(0, Weight::resident_bytes);
         for l in &self.layers {
             n += [&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down]
                 .iter()
@@ -1461,16 +1477,58 @@ impl Qwen2Model {
         n
     }
 
-    /// The LM head: `output.weight`, or the embedding when they are tied.
-    fn head(&self) -> &Matrix {
+    /// The LM head when it is in RAM: `output.weight`, or the embedding when they are tied.
+    fn resident_head(&self) -> Option<&Matrix> {
         match (&self.output, &self.embd) {
-            (Some(m), _) | (None, Embedding::Resident(m)) => m,
-            (None, Embedding::OnDisk { .. }) => {
-                unreachable!(
-                    "stream_embedding refuses a tied head, so the embedding stays resident"
-                )
-            }
+            (Some(Weight::Resident(m)), _) | (None, Embedding::Resident(m)) => Some(m),
+            _ => None,
         }
+    }
+
+    /// Rows of the head read per block when it stays in the file (3.3 MiB for Qwen2.5-0.5B's
+    /// Q8_0 head). Small in tests so the tiny model's 96-row head spans several blocks.
+    #[cfg(not(test))]
+    const HEAD_BLOCK_ROWS: usize = 4096;
+    #[cfg(test)]
+    const HEAD_BLOCK_ROWS: usize = 40;
+
+    /// `out[p * vocab + r] = head[r] · xs[p]` for `n` inputs. A head left in the file is read
+    /// `HEAD_BLOCK_ROWS` rows at a time, so only one block is ever in RAM; each row's dot is the
+    /// same code either way, so the logits are bit-identical.
+    fn head_matmul<'s>(
+        &'s self,
+        xs: &[f32],
+        xq: Option<&[Q8Block]>,
+        n: usize,
+        path: Path<'s>,
+        pool: Option<&Pool<'s>>,
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        let run = |m: MatRef<'s>, out: &mut [f32]| match pool {
+            Some(pl) => pl.matmul_ref(m, xs, xq, n, path, out),
+            None => m.get().matmul(xs, xq, n, path, out),
+        };
+        if let Some(m) = self.resident_head() {
+            run(MatRef::Borrowed(m), out);
+            return Ok(());
+        }
+        let Some(Weight::OnDisk(d)) = &self.output else {
+            return Err("the LM head is tied to an embedding that is not in RAM".into());
+        };
+        let mut part = Vec::new();
+        let mut r0 = 0;
+        while r0 < d.rows {
+            let r1 = (r0 + Self::HEAD_BLOCK_ROWS).min(d.rows);
+            let block = d.read_rows(r0, r1)?;
+            part.resize(n * (r1 - r0), 0.0);
+            run(MatRef::Shared(Arc::new(block)), &mut part);
+            for p in 0..n {
+                out[p * d.rows + r0..p * d.rows + r1]
+                    .copy_from_slice(&part[p * (r1 - r0)..(p + 1) * (r1 - r0)]);
+            }
+            r0 = r1;
+        }
+        Ok(())
     }
 
     /// Whether the token embedding is read from the file per token.
@@ -1737,16 +1795,18 @@ impl Qwen2Model {
             }
         }
         rmsnorm(&x.clone(), &self.out_norm, c.rms_eps, &mut x);
-        let head = self.head();
         let mut logits = vec![0.0f32; c.vocab];
-        mv(
-            MatRef::Borrowed(head),
-            &x,
-            quant(&x).as_deref(),
-            path,
-            &mut logits,
-        );
+        self.head_matmul(&x, quant(&x).as_deref(), 1, path, pool, &mut logits)?;
         if let Some(p) = probe {
+            let whole;
+            let head = match (self.resident_head(), &self.output) {
+                (Some(m), _) => m,
+                (None, Some(Weight::OnDisk(d))) => {
+                    whole = d.read()?;
+                    &whole
+                }
+                _ => return Err("the LM head is not readable".into()),
+            };
             Self::probe_site(head, &x, 7, p);
         }
         cache.len += 1;
@@ -2964,17 +3024,19 @@ mod tests {
         let all = Streaming {
             embedding: true,
             layers: true,
+            head: true,
         };
         let disk = Qwen2Model::load_streaming(&g, Cursor::new(bytes.clone()), &lim, all).unwrap();
         assert!(disk.embedding_on_disk());
         let layer_bytes = 2 * (64 * 64 * 2 + 32 * 64 * 2 + 128 * 64 * 3) / 32 * 18;
         assert_eq!(
             disk.resident_bytes(),
-            resident.resident_bytes() - layer_bytes - 96 * 64 / 32 * 18
+            resident.resident_bytes() - layer_bytes - 96 * 64 / 32 * 18 - 96 * 64 / 32 * 34
         );
         let only_layers = Streaming {
             embedding: false,
             layers: true,
+            head: false,
         };
         let half =
             Qwen2Model::load_streaming(&g, Cursor::new(bytes.clone()), &lim, only_layers).unwrap();
@@ -2995,6 +3057,18 @@ mod tests {
             let a = resident.prefill(&[7, 8], &mut cs[0], path, None).unwrap();
             let b = disk.prefill(&[7, 8], &mut cs[1], path, None).unwrap();
             assert_eq!(bits(&a), bits(&b));
+            // Several heads at once through the blocked head, with and without the pool.
+            let (r, d) = cs.split_at_mut(1);
+            let (mut x, mut y) = (resident.new_cache(2), disk.new_cache(2));
+            let a = resident
+                .decode_batch(&[5, 6], &mut [&mut r[0], &mut x], path, None)
+                .unwrap();
+            let b = with_pool(2, |pool| {
+                disk.decode_batch(&[5, 6], &mut [&mut d[0], &mut y], path, Some(pool))
+            })
+            .unwrap();
+            assert_eq!(bits(&a[0]), bits(&b[0]));
+            assert_eq!(bits(&a[1]), bits(&b[1]));
         }
         // A source too short for the tensors fails at use, not at load.
         let mut r = Cursor::new(tiny_model());
@@ -3020,6 +3094,7 @@ mod tests {
             let all = Streaming {
                 embedding: true,
                 layers: true,
+                head: true,
             };
             Qwen2Model::load_streaming(&g, std::fs::File::open(&path).unwrap(), &lim, all).unwrap()
         } else {
