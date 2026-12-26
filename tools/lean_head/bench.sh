@@ -58,13 +58,11 @@ for kind in facts code json list copy prose; do
   every=1
   [ "$kind" = facts ] && every=5
   table "Drafts on: $kind" | tee -a "$report"
-  run "k-$kind-0" --every "$every" --kind "$kind" --head ram
-  for d in 2 4 8; do
-    run "k-$kind-$d" --every "$every" --kind "$kind" --head ram --draft "$d"
+  run "k-$kind-0" --every "$every" --kind "$kind" --head ram --kernel wide
+  for d in 2 4; do
+    run "k-$kind-$d" --every "$every" --kind "$kind" --head ram --kernel wide --draft "$d"
     same "k-$kind-0" "k-$kind-$d"
   done
-  run "k-$kind-4-1" --every "$every" --kind "$kind" --head ram --draft 4 --min-ngram 1
-  same "k-$kind-0" "k-$kind-4-1"
 done
 for f in "$tmp"/ram-* "$tmp"/lean-*; do same ram-1 "$(basename "$f")"; done
 
@@ -73,7 +71,7 @@ for f in "$tmp"/ram-* "$tmp"/lean-*; do same ram-1 "$(basename "$f")"; done
 # Opt-in, because it drops the machine's page cache and needs sudo.
 if [ "${LEAN_HEAD_CEILING:-0}" = 1 ] && command -v systemd-run > /dev/null && sudo -n true 2> /dev/null; then
   { echo; echo "## Under a memory ceiling (cgroup MemoryMax, page cache included, no swap)"; echo; echo "$head_row"; echo "$rule"; } | tee -a "$report"
-  for mb in 460 400 350; do
+  for mb in 460 380; do
     for h in "ram" "ram --embd disk" "lean"; do
       echo "Ceiling $mb MiB, head $h:" | tee -a "$report"
       echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null

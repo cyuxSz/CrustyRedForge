@@ -94,7 +94,7 @@ fn par_rows(out: &mut [f32], f: impl Fn(usize) -> f32 + Sync) {
     });
 }
 
-/// Like [`par_rows`], for `n` outputs per row stored together: `f(r, &mut buf[r*n..(r+1)*n])`.
+/// Like [`par_rows`], for `n` outputs per row stored together: `f(first_row, run_of_rows)`.
 fn par_chunks(buf: &mut [f32], n: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
     let rows = buf.len() / n;
     let threads = std::thread::available_parallelism()
@@ -102,20 +102,14 @@ fn par_chunks(buf: &mut [f32], n: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
         .unwrap_or(1)
         .min(16);
     if threads <= 1 || rows < 512 {
-        for (r, dst) in buf.chunks_mut(n).enumerate() {
-            f(r, dst);
-        }
+        f(0, buf);
         return;
     }
     let chunk_rows = rows.div_ceil(threads);
     std::thread::scope(|s| {
         for (ci, part) in buf.chunks_mut(chunk_rows * n).enumerate() {
             let f = &f;
-            s.spawn(move || {
-                for (j, dst) in part.chunks_mut(n).enumerate() {
-                    f(ci * chunk_rows + j, dst);
-                }
-            });
+            s.spawn(move || f(ci * chunk_rows, part));
         }
     });
 }
@@ -283,25 +277,34 @@ impl Matrix {
         }
     }
 
-    /// `n` dot products of row `r`, one per input; the row stays in cache for all of them.
-    fn row_dots(
+    /// `out[i * n + p] = row (start + i) · xs[p]`: [`Self::rows_dot`] for `n` inputs, in runs of
+    /// rows small enough to stay in cache while every input goes over them.
+    fn rows_dots(
         &self,
-        r: usize,
+        start: usize,
         xs: &[f32],
         xqs: &[Q8Block],
         n: usize,
         path: Path<'_>,
-        dst: &mut [f32],
+        out: &mut [f32],
     ) {
-        let cols = self.cols();
-        let bpr = cols / 32;
-        for (p, d) in dst.iter_mut().enumerate().take(n) {
-            let xq = if xqs.is_empty() {
-                xqs
-            } else {
-                &xqs[p * bpr..(p + 1) * bpr]
-            };
-            *d = self.row_dot(r, &xs[p * cols..(p + 1) * cols], xq, path);
+        const RUN: usize = 32;
+        let (cols, bpr) = (self.cols(), self.cols() / 32);
+        let mut one = [0.0f32; RUN];
+        for (ci, run) in out.chunks_mut(RUN * n).enumerate() {
+            let one = &mut one[..run.len() / n];
+            for p in 0..n {
+                let xq = if xqs.is_empty() {
+                    xqs
+                } else {
+                    &xqs[p * bpr..(p + 1) * bpr]
+                };
+                let x = &xs[p * cols..(p + 1) * cols];
+                self.rows_dot(start + ci * RUN, one, x, xq, path);
+                for (dst, v) in run.chunks_mut(n).zip(&*one) {
+                    dst[p] = *v;
+                }
+            }
         }
     }
 
@@ -331,8 +334,8 @@ impl Matrix {
             return;
         }
         let mut by_row = vec![0.0f32; rows * n];
-        par_chunks(&mut by_row, n, |r, dst| {
-            self.row_dots(r, xs, xqs, n, path, dst)
+        par_chunks(&mut by_row, n, |start, run| {
+            self.rows_dots(start, xs, xqs, n, path, run)
         });
         transpose_into(&by_row, rows, n, out);
     }
@@ -434,9 +437,7 @@ impl<'s> Pool<'s> {
         let rows = m.rows();
         let mut by_row = vec![0.0f32; rows * n];
         if rows < 512 || self.jobs.len() <= 1 {
-            for (r, dst) in by_row.chunks_mut(n).enumerate() {
-                m.row_dots(r, xs, xqs, n, path, dst);
-            }
+            m.rows_dots(0, xs, xqs, n, path, &mut by_row);
         } else {
             let x: Arc<[f32]> = Arc::from(xs);
             let xq: Arc<[Q8Block]> = Arc::from(xqs);
@@ -469,9 +470,7 @@ impl<'s> Pool<'s> {
             }
             // A worker can only be gone if it panicked; finish its rows here rather than return holes.
             if filled != rows * n {
-                for (r, dst) in by_row.chunks_mut(n).enumerate() {
-                    m.row_dots(r, &x, &xq, n, path, dst);
-                }
+                m.rows_dots(0, &x, &xq, n, path, &mut by_row);
             }
         }
         if n == 1 {
@@ -505,10 +504,8 @@ pub fn with_pool<'s, R>(threads: usize, f: impl FnOnce(&Pool<'s>) -> R) -> R {
                         job.m
                             .rows_dot(job.start, &mut vals, &job.x, &job.xq, job.path);
                     } else {
-                        for (k, dst) in vals.chunks_mut(job.n).enumerate() {
-                            job.m
-                                .row_dots(job.start + k, &job.x, &job.xq, job.n, job.path, dst);
-                        }
+                        job.m
+                            .rows_dots(job.start, &job.x, &job.xq, job.n, job.path, &mut vals);
                     }
                     if done_tx.send((job.start, vals)).is_err() {
                         break;
@@ -2254,6 +2251,37 @@ mod tests {
             }
         }
         std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn wide_kernel_gives_the_same_bits_token_by_token_and_in_batches() {
+        let (m, _) = load_tiny();
+        let ids: Vec<usize> = (0..11).map(|i| (i * 7 + 3) % 96).collect();
+        let (swar, wide) = (CpuSwarBackend, crate::wide::CpuWideBackend);
+        let mut c = m.new_cache(ids.len());
+        let mut one = Vec::new();
+        for t in &ids {
+            one.extend(
+                m.forward_hidden(*t, &mut c, Path::Optimized(&swar), None, None)
+                    .unwrap(),
+            );
+        }
+        for split in [1usize, 4, 11] {
+            let mut c = m.new_cache(ids.len());
+            let mut all = Vec::new();
+            for part in ids.chunks(split) {
+                all.extend(
+                    m.hidden_batch(part, &mut c, Path::Optimized(&wide), None)
+                        .unwrap(),
+                );
+            }
+            assert!(
+                one.iter()
+                    .zip(&all)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+            assert_eq!(one.len(), all.len());
+        }
     }
 
     #[test]

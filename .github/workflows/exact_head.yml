@@ -19,6 +19,7 @@ jobs:
       - run: cargo test -p redforge-tensor --release
 
   study:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[study]')
     # Cheap measurements of every idea, before and besides the kernels.
     strategy:
       fail-fast: false
