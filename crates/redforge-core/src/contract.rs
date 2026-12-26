@@ -130,6 +130,32 @@ impl Backend {
     }
 }
 
+/// Controls security boundaries during evolutionary optimization.
+/// - `Strict` (default): enforces `#![forbid(unsafe_code)]`, `-F unsafe-code`, C/C++ ASan+UBSan,
+///   Zig ReleaseSafe, Rattle proved-only, and all security invariants.
+/// - `Relaxed`: permits `unsafe` Rust / SIMD intrinsics / direct `-O3` / `ReleaseFast` for maximum
+///   throughput while still requiring 100% bit-for-bit Gate 1 SHA-256 equivalence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecurityProfile {
+    #[default]
+    Strict,
+    Relaxed,
+}
+
+impl SecurityProfile {
+    pub fn allow_unsafe_rust(self) -> bool {
+        matches!(self, Self::Relaxed)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Relaxed => "relaxed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CandidateProposal {
     pub id: String,
@@ -826,6 +852,29 @@ pub fn validate_source(
         }
     }
     crate::source_guard::check_source(source_code, language, allow_unsafe)
+}
+
+/// Validates that a repaired candidate preserves exact `(id, language, backend)` identity
+/// so the LLM cannot silently drift from Blood to Rust or switch backends mid-repair.
+pub fn validate_repair_identity(
+    original: &CandidateProposal,
+    repaired: &CandidateProposal,
+) -> Result<(), String> {
+    if repaired.id != original.id
+        || repaired.language != original.language
+        || repaired.backend != original.backend
+    {
+        return Err(format!(
+            "repair drifted identity: expected ({}, {:?}, {:?}), got ({}, {:?}, {:?})",
+            original.id,
+            original.language,
+            original.backend,
+            repaired.id,
+            repaired.language,
+            repaired.backend
+        ));
+    }
+    Ok(())
 }
 
 /// Extracts the first balanced JSON object from raw LLM output, stripping optional

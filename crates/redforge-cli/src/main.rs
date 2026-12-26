@@ -2,19 +2,20 @@
 
 use clap::{Parser, Subcommand};
 use redforge_core::adapters::adapter_for;
-use redforge_core::ai_client::AiConfig;
-use redforge_core::arena::{ArenaConfig, run_arena, save_arena_json, save_arena_markdown};
+use redforge_core::arena::{ArenaConfig, save_arena_json, save_arena_markdown};
 use redforge_core::compiler::{ToolchainStatus, clean_workspace, compile_candidate_with_toolchain};
 use redforge_core::contract::{Backend, Language, validate_source};
 use redforge_core::corpus::{Corpus, CorpusConfig, CorpusProfile};
-use redforge_core::loop_engine::{
+use redforge_core::oracle::{BaselineOracle, ScoreWeights};
+use redforge_core::sandbox::sandbox_status;
+use redforge_evolve::ai_client::AiConfig;
+use redforge_evolve::arena::run_arena;
+use redforge_evolve::loop_engine::{
     LoopConfig, OutputLanguage, ProgressEvent, SecurityProfile, run_evolution_loop_cancellable,
     save_outcome_json,
 };
-use redforge_core::mcp::run_mcp_stdio_server;
-use redforge_core::memory::EvolutionaryMemory;
-use redforge_core::oracle::{BaselineOracle, ScoreWeights};
-use redforge_core::sandbox::sandbox_status;
+use redforge_evolve::mcp::run_mcp_stdio_server;
+use redforge_evolve::memory::EvolutionaryMemory;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -757,9 +758,9 @@ fn main() {
         } => {
             let anonymize = !no_anonymize;
             let res = if let Some(path) = file {
-                redforge_core::review_ingest::ingest_reviews_file(&path, &db, &target, anonymize)
+                redforge_evolve::review_ingest::ingest_reviews_file(&path, &db, &target, anonymize)
             } else if let (Some(r), Some(num)) = (repo, pr) {
-                redforge_core::review_ingest::ingest_github_pr_reviews(
+                redforge_evolve::review_ingest::ingest_github_pr_reviews(
                     &r, num, &db, &target, anonymize,
                 )
             } else {

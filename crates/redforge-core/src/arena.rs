@@ -8,16 +8,14 @@
 //! and AI token cost (`prompt`, `completion`, `repair`, `speedup / 1k tokens`).
 
 use crate::adapters::adapter_for;
-use crate::ai_client::{
-    AiConfig, RunTokenTracker, TokenUsage, generate_single_for_language, repair_candidate_tracked,
-};
 use crate::compiler::{ToolchainStatus, compile_candidate_with_toolchain};
 use crate::contract::{
-    Backend, CandidateProposal, Language, parse_and_validate_batch, validate_candidate,
+    Backend, CandidateProposal, Language, SecurityProfile, parse_and_validate_batch,
+    validate_candidate, validate_repair_identity,
 };
 use crate::corpus::{Corpus, CorpusConfig};
-use crate::loop_engine::{SecurityProfile, validate_repair_identity};
 use crate::oracle::{BaselineOracle, ScoreWeights};
+use crate::proposer::{Challenge, Proposer, Repair, RunTokenTracker, TokenUsage};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -194,13 +192,14 @@ impl ArenaReport {
 
 /// Runs a multi-language empirical benchmark & tokenomics arena against a single immutable baseline oracle.
 ///
-/// Candidates can be supplied via `ai_cfg.candidates_file` (offline/deterministic or hand-crafted multi-lang),
-/// generated via live LLM (one dedicated prompt per language for clean token attribution), or tested with
-/// explicit `(Language, Backend, PathBuf)` source overrides.
+/// Candidates come from `source_files`, else from `candidates_file` (a JSON batch), else from
+/// `proposer` (one request per language, so tokens can be attributed), else from the baseline
+/// itself. `proposer` also gets the chance to repair what fails.
 pub fn run_arena(
     cfg: &ArenaConfig,
-    ai_cfg: &AiConfig,
     source_files: &[(Language, Option<Backend>, PathBuf)],
+    candidates_file: Option<&Path>,
+    proposer: Option<&dyn Proposer>,
 ) -> Result<ArenaReport, String> {
     let tc = ToolchainStatus::detect();
     fs::create_dir_all(&cfg.workspace_dir).map_err(|e| e.to_string())?;
@@ -273,7 +272,7 @@ pub fn run_arena(
 
     // 2. Optional candidates JSON file
     if proposals.is_empty()
-        && let Some(cfile) = &ai_cfg.candidates_file
+        && let Some(cfile) = candidates_file
     {
         let raw = fs::read_to_string(cfile)
             .map_err(|e| format!("failed reading candidates file {}: {e}", cfile.display()))?;
@@ -282,7 +281,9 @@ pub fn run_arena(
     }
 
     // 3. Live LLM generation: one isolated call per requested `(Language, Backend)` for clean token attribution
-    if proposals.is_empty() && ai_cfg.has_live_llm() {
+    if proposals.is_empty()
+        && let Some(proposer) = proposer
+    {
         let mut idx = 1usize;
         for &lang in &cfg.languages {
             let ad = adapter_for(lang);
@@ -299,15 +300,16 @@ pub fn run_arena(
                 .get(&lang_key)
                 .cloned()
                 .unwrap_or_default();
-            if let Ok(prop) = generate_single_for_language(
-                ai_cfg,
-                &id,
-                lang,
-                backend,
-                cfg.baseline_language,
-                &baseline_code,
-                allow_unsafe,
-                Some(&tracker),
+            if let Ok(prop) = proposer.rewrite(
+                &Challenge {
+                    id: &id,
+                    language: lang,
+                    backend,
+                    baseline_language: cfg.baseline_language,
+                    baseline_code: &baseline_code,
+                    allow_unsafe,
+                },
+                &tracker,
             ) {
                 let after_gen = tracker
                     .snapshot()
@@ -429,6 +431,7 @@ pub fn run_arena(
             continue;
         }
 
+        let repairer = |attempt: u32| proposer.filter(|_| attempt < cfg.max_repair_attempts);
         let mut attempt = 0u32;
         let eval_res = loop {
             let work_dir = cfg.workspace_dir.join(format!(
@@ -457,25 +460,25 @@ pub fn run_arena(
                         proposal.language,
                         !allow_unsafe,
                     );
-                    if gate1.passed || attempt >= cfg.max_repair_attempts || !ai_cfg.has_live_llm()
-                    {
+                    let Some(proposer) = repairer(attempt).filter(|_| !gate1.passed) else {
                         break Ok((art, gate1, attempt));
-                    }
+                    };
                     let reason = gate1
                         .failure_reason
                         .clone()
                         .unwrap_or_else(|| "bit-for-bit divergence".into());
                     attempt += 1;
-                    match repair_candidate_tracked(
-                        ai_cfg,
-                        &proposal,
-                        attempt,
-                        "GATE_1_BIT_MISMATCH",
-                        &reason,
-                        gate1.shrunk_counterexample_hex.as_deref(),
-                        &baseline_code,
-                        allow_unsafe,
-                        Some(&tracker),
+                    match proposer.repair(
+                        &Repair {
+                            failing: &proposal,
+                            attempt,
+                            error_kind: "GATE_1_BIT_MISMATCH",
+                            diagnostic: &reason,
+                            counterexample_hex: gate1.shrunk_counterexample_hex.as_deref(),
+                            baseline_code: &baseline_code,
+                            allow_unsafe,
+                        },
+                        &tracker,
                     ) {
                         Ok(fixed) if validate_repair_identity(&proposal, &fixed).is_ok() => {
                             proposal = fixed;
@@ -485,20 +488,21 @@ pub fn run_arena(
                 }
                 Err(err) => {
                     let err_str = err.to_string();
-                    if attempt >= cfg.max_repair_attempts || !ai_cfg.has_live_llm() {
+                    let Some(proposer) = repairer(attempt) else {
                         break Err((err_str, attempt));
-                    }
+                    };
                     attempt += 1;
-                    match repair_candidate_tracked(
-                        ai_cfg,
-                        &proposal,
-                        attempt,
-                        "COMPILE_ERROR",
-                        &err_str,
-                        None,
-                        &baseline_code,
-                        allow_unsafe,
-                        Some(&tracker),
+                    match proposer.repair(
+                        &Repair {
+                            failing: &proposal,
+                            attempt,
+                            error_kind: "COMPILE_ERROR",
+                            diagnostic: &err_str,
+                            counterexample_hex: None,
+                            baseline_code: &baseline_code,
+                            allow_unsafe,
+                        },
+                        &tracker,
                     ) {
                         Ok(fixed) if validate_repair_identity(&proposal, &fixed).is_ok() => {
                             proposal = fixed;

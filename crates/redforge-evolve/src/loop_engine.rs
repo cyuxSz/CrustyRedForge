@@ -1,17 +1,18 @@
 #![forbid(unsafe_code)]
 
-use crate::adapters::adapter_for;
 use crate::ai_client::{
     AiConfig, RunTokenTracker, TokenUsage, generate_candidates_tracked, repair_candidate_tracked,
 };
-use crate::compiler::{
+use crate::memory::EvolutionaryMemory;
+use redforge_core::adapters::adapter_for;
+use redforge_core::compiler::{
     CompileArtifact, ToolchainStatus, cleanup_losing_candidates, compile_candidate_with_toolchain,
     gc_stale_workspace_artifacts,
 };
-use crate::contract::{CandidateProposal, Language};
-use crate::corpus::{Corpus, CorpusConfig};
-use crate::memory::EvolutionaryMemory;
-use crate::oracle::{BaselineOracle, EvalReport, Gate1Result, ScoreWeights};
+pub use redforge_core::contract::SecurityProfile;
+use redforge_core::contract::{CandidateProposal, Language, validate_repair_identity};
+use redforge_core::corpus::{Corpus, CorpusConfig};
+use redforge_core::oracle::{BaselineOracle, EvalReport, Gate1Result, ScoreWeights};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,32 +26,6 @@ fn default_bench_scale() -> usize {
 
 fn default_gc_keep_window() -> u32 {
     2
-}
-
-/// Controls security boundaries during evolutionary optimization.
-/// - `Strict` (default): enforces `#![forbid(unsafe_code)]`, `-F unsafe-code`, C/C++ ASan+UBSan,
-///   Zig ReleaseSafe, Rattle proved-only, and all security invariants.
-/// - `Relaxed`: permits `unsafe` Rust / SIMD intrinsics / direct `-O3` / `ReleaseFast` for maximum
-///   throughput while still requiring 100% bit-for-bit Gate 1 SHA-256 equivalence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SecurityProfile {
-    #[default]
-    Strict,
-    Relaxed,
-}
-
-impl SecurityProfile {
-    pub fn allow_unsafe_rust(self) -> bool {
-        matches!(self, Self::Relaxed)
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Strict => "strict",
-            Self::Relaxed => "relaxed",
-        }
-    }
 }
 
 /// Controls the desired final output language after multi-language exploration.
@@ -233,29 +208,6 @@ struct PreparedCandidate {
     gate1: Gate1Result,
     repair_attempts: u32,
     created_dirs: Vec<PathBuf>,
-}
-
-/// Validates that a repaired candidate preserves exact `(id, language, backend)` identity
-/// so the LLM cannot silently drift from Blood to Rust or switch backends mid-repair.
-pub fn validate_repair_identity(
-    original: &CandidateProposal,
-    repaired: &CandidateProposal,
-) -> Result<(), String> {
-    if repaired.id != original.id
-        || repaired.language != original.language
-        || repaired.backend != original.backend
-    {
-        return Err(format!(
-            "repair drifted identity: expected ({}, {:?}, {:?}), got ({}, {:?}, {:?})",
-            original.id,
-            original.language,
-            original.backend,
-            repaired.id,
-            repaired.language,
-            repaired.backend
-        ));
-    }
-    Ok(())
 }
 
 pub fn run_evolution_loop(cfg: &LoopConfig, ai_cfg: &AiConfig) -> Result<LoopOutcome, String> {

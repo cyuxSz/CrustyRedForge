@@ -3,12 +3,10 @@
 //! Checks that a result can be believed: every installed language really competes, and a
 //! candidate cannot flood, exhaust or touch the host in any of the ways it gets executed.
 
-use redforge_core::ai_client::AiConfig;
 use redforge_core::arena::{ArenaConfig, run_arena};
 use redforge_core::compiler::{CompileArtifact, ToolchainStatus, compile_candidate_with_toolchain};
-use redforge_core::contract::{Backend, Language};
+use redforge_core::contract::{Backend, Language, SecurityProfile};
 use redforge_core::corpus::{Corpus, CorpusConfig, encode_frames};
-use redforge_core::loop_engine::SecurityProfile;
 use redforge_core::oracle::{BaselineOracle, Gate1Result, RunPolicy, ScoreWeights};
 use redforge_core::oracle::{run_binary_once, run_binary_once_with_policy};
 use redforge_core::profiler::collect_hardware_profile;
@@ -205,8 +203,9 @@ fn arena_with_a_relative_workspace_verifies_every_installed_language() {
             },
             weights: ScoreWeights::default(),
         },
-        &AiConfig::from_env(true, None),
         &entries,
+        None,
+        None,
     )
     .expect("arena");
     let _ = std::fs::remove_dir_all(&workspace);
@@ -236,8 +235,9 @@ fn arena_report_says_why_an_entry_was_not_verified() {
             corpus: CorpusConfig::default(),
             weights: ScoreWeights::default(),
         },
-        &AiConfig::from_env(true, None),
         &[(Language::Rust, Some(Backend::Llvm), broken)],
+        None,
+        None,
     )
     .expect("arena");
     assert_eq!(report.failures().len(), 1);
