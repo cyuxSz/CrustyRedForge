@@ -28,8 +28,18 @@ fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
 }
 
+const IDENT_BYTE: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        table[b] = (b as u8).is_ascii_alphanumeric() || b as u8 == b'_' || b >= 0x80;
+        b += 1;
+    }
+    table
+};
+
 fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+    IDENT_BYTE[b as usize]
 }
 
 fn run_end(bytes: &[u8], from: usize, keep: impl Fn(u8) -> bool) -> usize {
@@ -107,7 +117,7 @@ fn tokenize(src: &str, lang: Language) -> Vec<Tok<'_>> {
     let n = bytes.len();
     let rust_like = matches!(lang, Language::Rust | Language::Rattle);
     let text = |from: usize, to: usize| src.get(from..to).unwrap_or("");
-    let mut toks = Vec::new();
+    let mut toks = Vec::with_capacity(n / 4);
     let mut i = 0usize;
     while i < n {
         let b = bytes[i];
@@ -217,24 +227,24 @@ fn forbidden(what: impl std::fmt::Display) -> String {
     format!("non-deterministic or ambient I/O token forbidden: {what}")
 }
 
-const RUST_STD_BANNED: [&str; 7] = ["fs", "net", "process", "env", "os", "time", "thread"];
-const RUST_MACROS_BANNED: [&str; 7] = [
-    "env",
-    "option_env",
-    "include",
-    "include_bytes",
-    "include_str",
-    "asm",
-    "global_asm",
-];
-const RUST_ATTRS_BANNED: [&str; 6] = [
-    "link",
-    "link_name",
-    "link_section",
-    "no_mangle",
-    "export_name",
-    "path",
-];
+fn is_banned_rust_module(name: &str) -> bool {
+    matches!(
+        name,
+        "fs" | "net" | "process" | "env" | "os" | "time" | "thread"
+    )
+}
+fn is_banned_rust_macro(name: &str) -> bool {
+    matches!(
+        name,
+        "env" | "option_env" | "include" | "include_bytes" | "include_str" | "asm" | "global_asm"
+    )
+}
+fn is_banned_rust_attribute(name: &str) -> bool {
+    matches!(
+        name,
+        "link" | "link_name" | "link_section" | "no_mangle" | "export_name" | "path"
+    )
+}
 const MAX_USE_DEPTH: usize = 32;
 
 /// Walks one `use` tree starting at `i` and checks every path it brings into scope. Returns the
@@ -258,7 +268,7 @@ fn check_use_tree<'a>(
                 path.push(name);
                 i += 1;
                 if path.first() == Some(&"std")
-                    && path.get(1).is_some_and(|m| RUST_STD_BANNED.contains(m))
+                    && path.get(1).is_some_and(|m| is_banned_rust_module(m))
                 {
                     return Err(forbidden(format!("std::{}", path[1])));
                 }
@@ -327,7 +337,7 @@ fn check_rust(toks: &[Tok<'_>]) -> Result<(), String> {
                 );
             }
             Tok::Ident("std") if toks.get(i + 1) == Some(&Tok::PathSep) => match toks.get(i + 2) {
-                Some(Tok::Ident(m)) if RUST_STD_BANNED.contains(m) => {
+                Some(Tok::Ident(m)) if is_banned_rust_module(m) => {
                     return Err(forbidden(format!("std::{m}")));
                 }
                 Some(Tok::Punct(b'$')) => {
@@ -336,8 +346,7 @@ fn check_rust(toks: &[Tok<'_>]) -> Result<(), String> {
                 _ => {}
             },
             Tok::Ident(name)
-                if RUST_MACROS_BANNED.contains(&name)
-                    && toks.get(i + 1) == Some(&Tok::Punct(b'!')) =>
+                if is_banned_rust_macro(name) && toks.get(i + 1) == Some(&Tok::Punct(b'!')) =>
             {
                 return Err(forbidden(format!("{name}!")));
             }
@@ -358,7 +367,7 @@ fn check_rust(toks: &[Tok<'_>]) -> Result<(), String> {
                                     break;
                                 }
                             }
-                            Tok::Ident(name) if RUST_ATTRS_BANNED.contains(name) => {
+                            Tok::Ident(name) if is_banned_rust_attribute(name) => {
                                 return Err(forbidden(format!("#[{name}]")));
                             }
                             _ => {}
@@ -373,7 +382,12 @@ fn check_rust(toks: &[Tok<'_>]) -> Result<(), String> {
     Ok(())
 }
 
-const BLOOD_STD_BANNED: [&str; 7] = ["perf", "os", "fs_ops", "time", "rand", "ffi", "Unsafe"];
+fn is_banned_blood_module(name: &str) -> bool {
+    matches!(
+        name,
+        "perf" | "os" | "fs_ops" | "time" | "rand" | "ffi" | "Unsafe"
+    )
+}
 
 fn check_blood(toks: &[Tok<'_>]) -> Result<(), String> {
     for (i, tok) in toks.iter().enumerate() {
@@ -383,7 +397,7 @@ fn check_blood(toks: &[Tok<'_>]) -> Result<(), String> {
         let Some(Tok::Ident(module)) = toks.get(i + 2) else {
             continue;
         };
-        if BLOOD_STD_BANNED.contains(module) {
+        if is_banned_blood_module(module) {
             return Err(forbidden(format!("std.{module}")));
         }
         if *module == "sys" {
@@ -401,7 +415,12 @@ fn check_blood(toks: &[Tok<'_>]) -> Result<(), String> {
     Ok(())
 }
 
-const ZIG_STD_BANNED: [&str; 8] = ["fs", "process", "net", "http", "os", "c", "DynLib", "Build"];
+fn is_banned_zig_module(name: &str) -> bool {
+    matches!(
+        name,
+        "fs" | "process" | "net" | "http" | "os" | "c" | "DynLib" | "Build"
+    )
+}
 /// `std.posix` names that reach files, processes, the network or clocks. Reading and writing the
 /// standard streams stays allowed.
 const ZIG_POSIX_BANNED_PREFIXES: [&str; 22] = [
@@ -482,7 +501,7 @@ fn check_zig(toks: &[Tok<'_>], allow_unsafe: bool) -> Result<(), String> {
                     .into(),
             );
         };
-        if ZIG_STD_BANNED.contains(module) {
+        if is_banned_zig_module(module) {
             return Err(forbidden(format!("std.{module}")));
         }
         if *module == "posix" {
@@ -502,51 +521,57 @@ fn check_zig(toks: &[Tok<'_>], allow_unsafe: bool) -> Result<(), String> {
     Ok(())
 }
 
-const C_BANNED: [&str; 32] = [
-    "system",
-    "popen",
-    "execl",
-    "execle",
-    "execlp",
-    "execv",
-    "execve",
-    "execveat",
-    "execvp",
-    "execvpe",
-    "fexecve",
-    "fork",
-    "vfork",
-    "posix_spawn",
-    "posix_spawnp",
-    "syscall",
-    "socket",
-    "connect",
-    "fopen",
-    "fopen64",
-    "freopen",
-    "freopen64",
-    "tmpfile",
-    "open64",
-    "openat",
-    "creat",
-    "getenv",
-    "secure_getenv",
-    "dlopen",
-    "dlmopen",
-    "dlsym",
-    "dlvsym",
-];
-const CPP_BANNED: [&str; 9] = [
-    "filesystem",
-    "fstream",
-    "ifstream",
-    "ofstream",
-    "basic_fstream",
-    "basic_ifstream",
-    "basic_ofstream",
-    "filebuf",
-    "basic_filebuf",
-];
+fn is_banned_c_name(name: &str) -> bool {
+    matches!(
+        name,
+        "system"
+            | "popen"
+            | "execl"
+            | "execle"
+            | "execlp"
+            | "execv"
+            | "execve"
+            | "execveat"
+            | "execvp"
+            | "execvpe"
+            | "fexecve"
+            | "fork"
+            | "vfork"
+            | "posix_spawn"
+            | "posix_spawnp"
+            | "syscall"
+            | "socket"
+            | "connect"
+            | "fopen"
+            | "fopen64"
+            | "freopen"
+            | "freopen64"
+            | "tmpfile"
+            | "open64"
+            | "openat"
+            | "creat"
+            | "getenv"
+            | "secure_getenv"
+            | "dlopen"
+            | "dlmopen"
+            | "dlsym"
+            | "dlvsym"
+    )
+}
+fn is_banned_cpp_name(name: &str) -> bool {
+    matches!(
+        name,
+        "filesystem"
+            | "fstream"
+            | "ifstream"
+            | "ofstream"
+            | "basic_fstream"
+            | "basic_ifstream"
+            | "basic_ofstream"
+            | "filebuf"
+            | "basic_filebuf"
+    )
+}
 
 /// Joins lines ended by a backslash, as C and C++ do before anything else. Compilers also accept
 /// blanks between the backslash and the line break.
@@ -615,8 +640,8 @@ fn check_c_family(src: &str, lang: Language, allow_unsafe: bool) -> Result<(), S
         let next = toks.get(i + 1);
         match *tok {
             Tok::Ident(name)
-                if C_BANNED.contains(&name)
-                    || (lang == Language::Cpp && CPP_BANNED.contains(&name))
+                if is_banned_c_name(name)
+                    || (lang == Language::Cpp && is_banned_cpp_name(name))
                     || (name == "open" && next == Some(&Tok::Punct(b'('))) =>
             {
                 return Err(forbidden(name));
