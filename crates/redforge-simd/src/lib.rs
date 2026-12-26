@@ -96,6 +96,22 @@ impl ComputeBackend for CpuAvx2Backend {
         safe(0, out);
     }
 
+    fn q4_0_packed_rows(&self, cells: &[Q4Block], xqs: &[Q8Block], n: usize, out: &mut [f32]) {
+        let bpr = xqs.len() / n.max(1);
+        #[cfg(target_arch = "x86_64")]
+        if let Some(k) = avx2::Kernel::new(xqs, n, 8) {
+            for (g, out) in out.chunks_mut(LANES * n).enumerate() {
+                let group = &cells[g * LANES * bpr..];
+                // SAFETY: `self` exists only if `detect` found AVX2 and F16C.
+                if out.len() < LANES * n || !unsafe { k.packed_group(avx2::cells(group), out) } {
+                    CpuRows8Backend.q4_0_packed_rows(group, xqs, n, out);
+                }
+            }
+            return;
+        }
+        CpuRows8Backend.q4_0_packed_rows(cells, xqs, n, out);
+    }
+
     fn q8_0_rows(&self, raw: &[u8], xqs: &[Q8Block], n: usize, out: &mut [f32]) {
         let rb = xqs.len() / n.max(1) * Q8_BYTES;
         let safe = |r: usize, out: &mut [f32]| {

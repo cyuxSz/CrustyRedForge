@@ -12,6 +12,7 @@
 //!   Q4_0 transformer block parity & throughput harness runnable inside headless CPU CI.
 
 pub mod gguf;
+pub mod packed;
 pub mod qwen2;
 pub mod rows8;
 
@@ -20,7 +21,10 @@ use std::time::Instant;
 
 /// 32-element `Q4_0` block: IEEE-754 `f16` scale (`d_bits`) + 16 packed 4-bit nibble bytes
 /// (zero-point 8 -> signed weights in `-8..=+7`, low nibble `0..16`, high nibble `16..32`).
+///
+/// `repr(C)`: 18 bytes with the scale first, so a kernel can read [`packed`] cells as bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
 pub struct Q4Block {
     pub d_bits: u16,
     pub qs: [u8; 16],
@@ -108,6 +112,16 @@ pub trait ComputeBackend: Send + Sync {
                     &xqs[p * bpr..(p + 1) * bpr],
                 );
             }
+        }
+    }
+
+    /// [`Self::q4_0_rows`] for rows stored by [`packed::pack`]. `cells` starts at a whole group;
+    /// rows after the last whole group are plain.
+    fn q4_0_packed_rows(&self, cells: &[Q4Block], xqs: &[Q8Block], n: usize, out: &mut [f32]) {
+        let bpr = xqs.len() / n.max(1);
+        for (g, part) in out.chunks_mut((packed::ROWS * n).max(1)).enumerate() {
+            let rows = packed::unpacked(cells, bpr, g * packed::ROWS, part.len() / n.max(1));
+            self.q4_0_rows(&rows, xqs, n, part);
         }
     }
 

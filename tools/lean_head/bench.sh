@@ -8,8 +8,8 @@ prompts=tools/lean_head/prompts.tsv
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 report=lean_head_report.md
-head_row='| tables | kernel | draft | weights + index MiB | anonymous RSS MiB | peak RSS MiB | prefill ms/token | layers ms/token | head ms/token | decode ms/token | decode tok/s | tokens per pass | rows read: mean / p50 / p95 / max | full scans | disk MiB read | load / build s |'
-rule='|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|'
+head_row='| tables | kernel | draft | weights + index MiB | anonymous RSS MiB | peak RSS MiB | prefill ms/token | layers ms/token | head ms/token | decode ms/token | decode tok/s | tokens per pass | rows read: mean / p50 / p95 / max | full scans | disk MiB read | load / build s | whole tok/s |'
+rule='|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|'
 {
   echo "# LM head on disk, same tokens"
   echo

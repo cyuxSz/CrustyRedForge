@@ -17,7 +17,7 @@ use crate::gguf::{
     GgmlType, GgufFile, GgufLimits, GgufValue, Q4_0_BLOCK_BYTES, Q8_0_BLOCK_BYTES, TensorInfo,
     decode_q4_0, quantize_row_q8_0,
 };
-use crate::{ComputeBackend, Q4Block, Q8Block, f16_to_f32, q8_0_row_dot};
+use crate::{ComputeBackend, Q4Block, Q8Block, f16_to_f32, packed, q8_0_row_dot};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex, mpsc};
@@ -58,6 +58,12 @@ pub enum Matrix {
         cols: usize,
         blocks: Vec<Q4Block>,
     },
+    /// [`Self::Q4_0`] after [`Self::pack`]: the same bytes in another order.
+    Q4_0Packed {
+        rows: usize,
+        cols: usize,
+        blocks: Vec<Q4Block>,
+    },
     Q8_0 {
         rows: usize,
         cols: usize,
@@ -82,7 +88,7 @@ fn par_chunks(buf: &mut [f32], n: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
         f(0, buf);
         return;
     }
-    let chunk_rows = rows.div_ceil(threads);
+    let chunk_rows = rows.div_ceil(threads).next_multiple_of(packed::ROWS);
     std::thread::scope(|s| {
         for (ci, part) in buf.chunks_mut(chunk_rows * n).enumerate() {
             let f = &f;
@@ -132,22 +138,43 @@ fn q4_row_dot_f64(blocks: &[Q4Block], x: &[f32]) -> f64 {
 impl Matrix {
     pub fn rows(&self) -> usize {
         match self {
-            Self::Q4_0 { rows, .. } | Self::Q8_0 { rows, .. } | Self::F32 { rows, .. } => *rows,
+            Self::Q4_0 { rows, .. }
+            | Self::Q4_0Packed { rows, .. }
+            | Self::Q8_0 { rows, .. }
+            | Self::F32 { rows, .. } => *rows,
         }
     }
 
     pub fn cols(&self) -> usize {
         match self {
-            Self::Q4_0 { cols, .. } | Self::Q8_0 { cols, .. } | Self::F32 { cols, .. } => *cols,
+            Self::Q4_0 { cols, .. }
+            | Self::Q4_0Packed { cols, .. }
+            | Self::Q8_0 { cols, .. }
+            | Self::F32 { cols, .. } => *cols,
         }
     }
 
     /// Bytes held in RAM.
     pub fn resident_bytes(&self) -> usize {
         match self {
-            Self::Q4_0 { blocks, .. } => blocks.len() * 18,
+            Self::Q4_0 { blocks, .. } | Self::Q4_0Packed { blocks, .. } => blocks.len() * 18,
             Self::Q8_0 { raw, .. } => raw.len(),
             Self::F32 { data, .. } => data.len() * 4,
+        }
+    }
+
+    /// Reorders a `Q4_0` matrix for the kernels that read eight rows at once
+    /// ([`crate::ComputeBackend::q4_0_packed_rows`]). Same bytes, same RAM, same results; the
+    /// other kinds stay as they are.
+    pub fn pack(&mut self) {
+        if let Self::Q4_0 { rows, cols, blocks } = self {
+            let mut blocks = std::mem::take(blocks);
+            packed::pack(&mut blocks, *cols / 32);
+            *self = Self::Q4_0Packed {
+                rows: *rows,
+                cols: *cols,
+                blocks,
+            };
         }
     }
 
@@ -193,7 +220,7 @@ impl Matrix {
         matches!(
             (self, path),
             (
-                Self::Q4_0 { .. } | Self::Q8_0 { .. },
+                Self::Q4_0 { .. } | Self::Q4_0Packed { .. } | Self::Q8_0 { .. },
                 Path::Optimized(_) | Path::Mixed(_)
             )
         )
@@ -211,6 +238,14 @@ impl Matrix {
             (Self::Q4_0 { blocks, .. }, Path::Reference) => {
                 let bpr = cols / 32;
                 q4_row_dot_f64(&blocks[r * bpr..(r + 1) * bpr], x) as f32
+            }
+            (Self::Q4_0Packed { blocks, .. }, _) => {
+                let row = Self::Q4_0 {
+                    rows: 1,
+                    cols,
+                    blocks: packed::unpacked(blocks, cols / 32, r, 1),
+                };
+                row.row_dot(0, x, xq, path)
             }
             // Integer Q8_0 x Q8_0, as ggml does on CPU: one i32 sum per block, one scale multiply.
             (Self::Q8_0 { raw, .. }, Path::Optimized(_) | Path::Mixed(_)) => {
@@ -246,6 +281,11 @@ impl Matrix {
                 Self::Q4_0 { blocks, .. } => {
                     return b.q4_0_rows(&blocks[start * bpr..end * bpr], xqs, n, out);
                 }
+                // Whole groups only; the callers split the rows that way, or one row at a time.
+                Self::Q4_0Packed { blocks, .. } if start.is_multiple_of(packed::ROWS) => {
+                    return b.q4_0_packed_rows(&blocks[start * bpr..], xqs, n, out);
+                }
+                Self::Q4_0Packed { .. } => {}
                 Self::Q8_0 { raw, .. } => {
                     let rb = bpr * Q8_0_BLOCK_BYTES as usize;
                     return b.q8_0_rows(&raw[start * rb..end * rb], xqs, n, out);
@@ -318,6 +358,12 @@ impl Matrix {
                     }
                 }
             }
+            Self::Q4_0Packed { blocks, .. } => Self::Q4_0 {
+                rows: 1,
+                cols,
+                blocks: packed::unpacked(blocks, cols / 32, r, 1),
+            }
+            .row(0, out),
             Self::Q8_0 { raw, .. } => {
                 let rb = cols / 32 * Q8_0_BLOCK_BYTES as usize;
                 for (bi, b) in raw[r * rb..(r + 1) * rb]
@@ -442,7 +488,7 @@ impl<'s> Pool<'s> {
         } else {
             let x: Arc<[f32]> = Arc::from(xs);
             let xq: Arc<[Q8Block]> = Arc::from(xqs);
-            let chunk = rows.div_ceil(self.threads());
+            let chunk = rows.div_ceil(self.threads()).next_multiple_of(packed::ROWS);
             let mut sent = 0;
             for (i, tx) in self.jobs.iter().enumerate() {
                 let start = i * chunk;
@@ -1706,6 +1752,30 @@ impl Qwen2Model {
                 Err("the weight reader stopped".into())
             }
         })
+    }
+
+    /// [`Matrix::pack`] for every matrix in RAM. Worth it with a kernel that has its own
+    /// [`crate::ComputeBackend::q4_0_packed_rows`]; the others undo it row by row, which is slow.
+    pub fn pack(&mut self) {
+        if let Embedding::Resident(m) = &mut self.embd {
+            m.pack();
+        }
+        let layers = self.layers.iter_mut().flat_map(|l| {
+            [
+                &mut l.wq,
+                &mut l.wk,
+                &mut l.wv,
+                &mut l.wo,
+                &mut l.w_gate,
+                &mut l.w_up,
+                &mut l.w_down,
+            ]
+        });
+        for w in layers.chain(&mut self.output) {
+            if let Weight::Resident(m) = w {
+                m.pack();
+            }
+        }
     }
 
     /// Whether the token embedding is read from the file per token.
@@ -3460,6 +3530,33 @@ mod tests {
                 "{name}"
             );
             assert_eq!(c.len, 1, "a failed pass must not advance the cache");
+        }
+    }
+
+    #[test]
+    fn a_packed_model_gives_the_same_logits() {
+        let lim = GgufLimits::default();
+        let mut r = Cursor::new(tiny_model());
+        let g = GgufFile::read_header(&mut r, &lim).unwrap();
+        let plain = Qwen2Model::load(&g, &mut r, &lim).unwrap();
+        let mut m = Qwen2Model::load(&g, &mut r, &lim).unwrap();
+        m.pack();
+        assert_eq!(m.resident_bytes(), plain.resident_bytes());
+        let swar = CpuSwarBackend;
+        for path in [Path::Reference, Path::Optimized(&swar), Path::Mixed(&swar)] {
+            let (mut a, mut b) = (plain.new_cache(8), m.new_cache(8));
+            for t in [3, 1, 7] {
+                assert_eq!(
+                    plain.forward(t, &mut a, path).unwrap(),
+                    m.forward(t, &mut b, path).unwrap()
+                );
+            }
+            with_pool(3, |pool| {
+                assert_eq!(
+                    plain.prefill(&[2, 5, 4], &mut a, path, Some(pool)).unwrap(),
+                    m.prefill(&[2, 5, 4], &mut b, path, Some(pool)).unwrap()
+                );
+            });
         }
     }
 

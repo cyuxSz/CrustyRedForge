@@ -29,6 +29,7 @@
 
 use super::{Matrix, Path};
 use crate::gguf::{GgmlType, GgufFile, Q8_0_BLOCK_BYTES, quantize_row_q8_0};
+use crate::packed;
 use crate::rows8::CpuRows8Backend;
 use crate::{ComputeBackend, Q4Block, Q8Block, f16_to_f32, f32_to_f16, q8_0_row_dot};
 use std::borrow::Cow;
@@ -143,6 +144,8 @@ pub struct LeanHead<'a, S> {
     rows: usize,
     cols: usize,
     sketch: Cow<'a, [Q4Block]>,
+    /// The sketch went through [`packed::pack`].
+    packed: bool,
     dirs: Vec<Vec<f32>>,
     /// `rows × k` residual projections, in units of `unit[i]`.
     proj: Vec<i8>,
@@ -163,8 +166,8 @@ fn threads() -> usize {
 
 /// Splits `out` into one run of rows per core and calls `f(first_row, run)` on each.
 fn par_runs(out: &mut [f32], f: impl Fn(usize, &mut [f32]) + Sync) {
-    let chunk = out.len().div_ceil(threads());
-    if out.len() < 512 || chunk == out.len() {
+    let chunk = out.len().div_ceil(threads()).next_multiple_of(packed::ROWS);
+    if out.len() < 512 || chunk >= out.len() {
         f(0, out);
         return;
     }
@@ -330,7 +333,12 @@ impl<'a, S: RowSource> LeanHead<'a, S> {
                 rows: r,
                 cols: c,
                 blocks,
-            }) if (*r, *c) == (rows, cols) => Some(blocks.as_slice()),
+            }) if (*r, *c) == (rows, cols) => Some((blocks.as_slice(), false)),
+            Some(Matrix::Q4_0Packed {
+                rows: r,
+                cols: c,
+                blocks,
+            }) if (*r, *c) == (rows, cols) => Some((blocks.as_slice(), true)),
             _ => None,
         };
         const CHUNK: usize = 256;
@@ -349,6 +357,7 @@ impl<'a, S: RowSource> LeanHead<'a, S> {
                 source
                     .read_at((first * bpr * RB) as u64, buf)
                     .map_err(|e| e.to_string())?;
+                let unpacked;
                 let own: Vec<Q4Block> = match twin {
                     Some(_) => Vec::new(),
                     None => buf
@@ -358,7 +367,14 @@ impl<'a, S: RowSource> LeanHead<'a, S> {
                         .map(|b| sketch_block(b))
                         .collect(),
                 };
-                let sk = twin.map_or(&own[..], |t| &t[first * bpr..(first + n) * bpr]);
+                let sk = match twin {
+                    None => &own[..],
+                    Some((t, false)) => &t[first * bpr..(first + n) * bpr],
+                    Some((t, true)) => {
+                        unpacked = packed::unpacked(t, bpr, first, n);
+                        &unpacked[..]
+                    }
+                };
                 let info = buf
                     .chunks(bpr * RB)
                     .zip(sk.chunks(bpr))
@@ -381,7 +397,8 @@ impl<'a, S: RowSource> LeanHead<'a, S> {
             kernel: &CpuRows8Backend,
             rows,
             cols,
-            sketch: Cow::Borrowed(twin.unwrap_or(&[])),
+            sketch: Cow::Borrowed(twin.map_or(&[], |t| t.0)),
+            packed: twin.is_some_and(|t| t.1),
             proj: Vec::with_capacity(rows * dirs.len()),
             unit: Vec::with_capacity(rows),
             rest: Vec::with_capacity(rows),
@@ -447,8 +464,12 @@ impl<'a, S: RowSource> LeanHead<'a, S> {
         let mut ub = vec![0f32; self.rows];
         par_runs(&mut ub, |start, part| {
             let end = start + part.len();
-            self.kernel
-                .q4_0_rows(&self.sketch[start * bpr..end * bpr], xq, 1, part);
+            let rows = &self.sketch[start * bpr..end * bpr];
+            if self.packed {
+                self.kernel.q4_0_packed_rows(rows, xq, 1, part);
+            } else {
+                self.kernel.q4_0_rows(rows, xq, 1, part);
+            }
             for (o, i) in part.iter_mut().zip(start..) {
                 let coarse = *o;
                 let mut p = 0f64;
