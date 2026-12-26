@@ -52,8 +52,8 @@ pub struct Duel {
     /// Time of the original divided by time of the candidate, whole process included.
     pub speedup: Interval,
     pub verdict: Verdict,
-    /// The same ratio without the time each process takes to start. Missing when the work is too
-    /// short to tell them apart.
+    /// The same ratio without the time each process takes to start. Missing in a tie, and when the
+    /// work is too short to tell them apart.
     pub compute_speedup: Option<f64>,
 }
 
@@ -252,10 +252,10 @@ impl DuelGround {
             rounds: self.rounds,
             verdict: verdict(&speedup),
             speedup,
-            compute_speedup: if two_sizes {
-                compute_speedup(&small, &large)
-            } else {
-                Some(speedup.median)
+            compute_speedup: match verdict(&speedup) {
+                Verdict::Tie => None,
+                _ if two_sizes => compute_speedup(&small, &large),
+                _ => Some(speedup.median),
             },
         })
     }

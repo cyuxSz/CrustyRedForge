@@ -275,7 +275,8 @@ fn arena_between(dir: &TempDir, baseline: &str, candidate: &str) -> ArenaReport 
             corpus: CorpusConfig::default(),
             weights: ScoreWeights::default(),
         },
-        &[(Language::Rust, Some(Backend::Llvm), cand)],
+        // The default backend, like the baseline: another one changes the size of the binary.
+        &[(Language::Rust, None, cand)],
         None,
         None,
     )
