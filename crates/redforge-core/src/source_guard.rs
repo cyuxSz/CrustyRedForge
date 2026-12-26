@@ -330,6 +330,7 @@ fn check_use_tree<'a>(
 }
 
 fn check_rust(toks: &[Tok<'_>]) -> Result<(), String> {
+    let mut attribute_end = 0;
     let mut i = 0usize;
     while i < toks.len() {
         match toks[i] {
@@ -362,7 +363,8 @@ fn check_rust(toks: &[Tok<'_>]) -> Result<(), String> {
             {
                 return Err(forbidden(format!("{name}!")));
             }
-            Tok::Punct(b'#') => {
+            // The outer attribute scan already checks every nested attribute name.
+            Tok::Punct(b'#') if i >= attribute_end => {
                 let open = if toks.get(i + 1) == Some(&Tok::Punct(b'!')) {
                     i + 2
                 } else {
@@ -370,12 +372,13 @@ fn check_rust(toks: &[Tok<'_>]) -> Result<(), String> {
                 };
                 if toks.get(open) == Some(&Tok::Punct(b'[')) {
                     let mut depth = 0usize;
-                    for tok in &toks[open..] {
+                    for (offset, tok) in toks[open..].iter().enumerate() {
                         match tok {
                             Tok::Punct(b'[') => depth += 1,
                             Tok::Punct(b']') => {
                                 depth -= 1;
                                 if depth == 0 {
+                                    attribute_end = open + offset + 1;
                                     break;
                                 }
                             }
@@ -384,6 +387,9 @@ fn check_rust(toks: &[Tok<'_>]) -> Result<(), String> {
                             }
                             _ => {}
                         }
+                    }
+                    if depth != 0 {
+                        return Err("unterminated Rust attribute".into());
                     }
                 }
             }
@@ -838,6 +844,15 @@ mod tests {
                 "fn f<'a>(x: &'a [u8]) -> impl Iterator<Item = &'a u8> + use<'a> { x.iter() }",
             ],
         );
+    }
+
+    #[test]
+    fn nested_attributes_are_checked_once_and_must_close() {
+        let open = "#[".repeat(20_000);
+        assert_rejected(Language::Rust, &[&open, "#[outer(#[no_mangle])]"]);
+        let closed = open + &"]".repeat(20_000);
+        assert_accepted(Language::Rust, &[&closed]);
+        assert_rejected(Language::Rust, &["#[outer(#[a(env!(\"X\"))])]"]);
     }
 
     #[test]

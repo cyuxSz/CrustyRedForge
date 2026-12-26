@@ -260,14 +260,23 @@ fn verify(file: &Path, expected: &str) -> Result<(), String> {
     }
 }
 
+fn staging_parent(home: &Path, method: Method) -> PathBuf {
+    match method {
+        Method::Archive { .. } => home.join(".local"),
+        _ => home.join(".cache/redforge"),
+    }
+}
+
 /// Downloads, verifies and installs. The file is not run or unpacked before its digest matches.
 pub fn install(plan: &Plan) -> Result<(), String> {
-    let work = plan.home.join(".cache/redforge").join(format!(
-        "setup-{}-{}",
+    let parent = staging_parent(&plan.home, plan.toolchain.method);
+    fs::create_dir_all(&parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
+    let work = parent.join(format!(
+        ".setup-{}-{}",
         plan.toolchain.id,
         std::process::id()
     ));
-    fs::create_dir_all(&work).map_err(|e| format!("creating {}: {e}", work.display()))?;
+    fs::create_dir(&work).map_err(|e| format!("creating {}: {e}", work.display()))?;
     let result = install_from(plan, &work);
     let _ = fs::remove_dir_all(&work);
     result
@@ -304,7 +313,6 @@ fn install_from(plan: &Plan, work: &Path) -> Result<(), String> {
             let local = plan.home.join(".local");
             let target = local.join(dir);
             if !target.exists() {
-                fs::create_dir_all(&local).map_err(|e| e.to_string())?;
                 fs::rename(work.join(unpacks_to), &target)
                     .map_err(|e| format!("moving into {}: {e}", target.display()))?;
             }
@@ -348,6 +356,15 @@ mod tests {
                 assert_eq!(sha256.len(), 64, "{}", tool.id);
                 assert!(sha256.bytes().all(|b| b.is_ascii_hexdigit()));
             }
+        }
+    }
+
+    #[test]
+    fn archives_are_staged_beside_their_destination() {
+        let home = Path::new("home");
+        for id in ["zig", "go"] {
+            let method = find(id).unwrap().method;
+            assert_eq!(staging_parent(home, method), home.join(".local"));
         }
     }
 

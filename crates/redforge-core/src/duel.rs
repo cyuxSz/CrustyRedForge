@@ -72,14 +72,21 @@ pub fn paired_speedup(baseline: &[f64], candidate: &[f64]) -> Interval {
 fn median_interval(mut ratios: Vec<f64>) -> Interval {
     ratios.sort_by(f64::total_cmp);
     let n = ratios.len();
-    // Largest k with P(Binomial(n, 1/2) < k) <= 2.5%.
-    let mut probability = 0.5f64.powi(n as i32);
-    let mut cumulative = probability;
-    let mut k = 0usize;
-    while cumulative <= 0.025 && k < n / 2 {
-        k += 1;
-        probability *= (n - k + 1) as f64 / k as f64;
-        cumulative += probability;
+    // Start at the mode to avoid underflow. The central mass is the same for 2m-1 and 2m.
+    let mut probability = 1.0;
+    for m in 1..=n.div_ceil(2) {
+        probability *= 1.0 - 0.5 / m as f64;
+    }
+    let mut k = n / 2;
+    let mut covered = if n % 2 == 1 {
+        2.0 * probability
+    } else {
+        probability
+    };
+    while covered < 0.95 && k > 0 {
+        probability *= k as f64 / (n - k + 1) as f64;
+        covered += 2.0 * probability;
+        k -= 1;
     }
     let skip = k.saturating_sub(1);
     Interval {
@@ -147,6 +154,10 @@ pub struct DuelGround {
     rounds: usize,
 }
 
+fn fits_large_run(small_ms: f64, timeout_ms: u64) -> bool {
+    small_ms < LONG_RUN_MS && small_ms * (LARGE_SCALE as f64) < timeout_ms as f64
+}
+
 impl DuelGround {
     /// Prepares fresh inputs with the shape of `cfg` and a seed taken from the clock.
     pub fn prepare(
@@ -181,17 +192,11 @@ impl DuelGround {
             seed,
             ..cfg.clone()
         });
-        let oracle = BaselineOracle::establish_with_scale(
-            baseline_bin,
-            None,
-            language,
-            0,
-            &corpus,
-            0,
-            1,
-            timeout_ms,
-            LARGE_SCALE,
-        )?;
+        let mut oracle =
+            BaselineOracle::establish(baseline_bin, None, language, 0, &corpus, 0, 1, timeout_ms)?;
+        if fits_large_run(oracle.baseline_telemetry.median_ms, timeout_ms) {
+            oracle.prepare_large_duel(LARGE_SCALE)?;
+        }
         Ok(Self {
             oracle,
             corpus,
@@ -228,7 +233,8 @@ impl DuelGround {
         let mut large = Paired::default();
         let warm_up = self.oracle.time_original(false)?;
         self.oracle.time_candidate(release_bin, language, false)?;
-        let two_sizes = warm_up < LONG_RUN_MS;
+        let two_sizes =
+            self.oracle.bench_scale > 1 && fits_large_run(warm_up, self.oracle.timeout_ms);
 
         for round in 0..self.rounds {
             for big in [false, true] {
@@ -367,6 +373,13 @@ mod tests {
     }
 
     #[test]
+    fn large_samples_keep_both_binomial_tails() {
+        let interval = median_interval((0..1100).map(f64::from).collect());
+        assert_eq!(interval.median, 549.5);
+        assert_eq!((interval.low, interval.high), (517.0, 582.0));
+    }
+
+    #[test]
     fn a_noisy_draw_is_a_tie_and_a_steady_gain_is_not() {
         let noisy = median_interval(vec![0.9, 1.3, 0.95, 1.2, 1.1, 0.98, 1.05, 1.15, 0.97]);
         assert_eq!(verdict(&noisy), Verdict::Tie);
@@ -374,6 +387,13 @@ mod tests {
         assert_eq!(verdict(&steady), Verdict::Faster);
         let tiny = median_interval(vec![1.01; 9]);
         assert_eq!(verdict(&tiny), Verdict::Tie);
+    }
+
+    #[test]
+    fn large_duels_need_time_for_all_four_repetitions() {
+        assert!(fits_large_run(99.0, 400));
+        assert!(!fits_large_run(101.0, 400));
+        assert!(!fits_large_run(LONG_RUN_MS, 5000));
     }
 
     #[test]

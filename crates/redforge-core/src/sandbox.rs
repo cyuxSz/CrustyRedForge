@@ -79,10 +79,7 @@ impl RunPolicy {
     /// Caps stdout just above what a correct answer needs, so a runaway candidate is stopped
     /// early while a wrong but reasonable one can still be compared and shrunk.
     pub(crate) fn expecting_stdout(mut self, expected_bytes: usize) -> Self {
-        self.max_stdout_bytes = expected_bytes
-            .saturating_mul(2)
-            .saturating_add(1024 * 1024)
-            .min(DEFAULT_MAX_STDOUT_BYTES);
+        self.max_stdout_bytes = expected_bytes.saturating_mul(2).saturating_add(1024 * 1024);
         self
     }
 }
