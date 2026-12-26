@@ -283,6 +283,12 @@ impl Kernel<'_> {
         let dx: [&[f32]; N] = std::array::from_fn(|p| &self.x_scale[at(p)]);
         let zero: [&[i32]; N] = std::array::from_fn(|p| &self.zero[at(p)]);
         for (b, cell) in cells[..self.bpr].iter().enumerate() {
+            if first == 0 {
+                // A cell is a little over two cache lines.
+                for line in [0, 64, 128] {
+                    prefetch(&cell[line]);
+                }
+            }
             let mut sum = [_mm256_setzero_si256(); N];
             for k in 0..4 {
                 let v = load_cell(cell, 16 + 32 * k);
