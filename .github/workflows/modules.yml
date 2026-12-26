@@ -45,6 +45,19 @@ jobs:
       - name: Tests of the CLI without AI
         run: cargo test --locked -p redforge-cli --no-default-features
 
+      - name: Only the language you choose, from its official source
+        run: |
+          redforge() { cargo run --locked -q -p redforge-cli --no-default-features -- "$@"; }
+          curl -fsSL https://ziglang.org/download/index.json | jq -c '."0.14.0"."x86_64-linux"'
+          curl -fsSL 'https://go.dev/dl/?mode=json' |
+            jq -c '.[0].files[] | select(.os == "linux" and .arch == "amd64")'
+          if redforge setup zig < /dev/null; then exit 1; fi
+          redforge setup zig --yes
+          export PATH="$HOME/.local/bin:$PATH"
+          redforge modules
+          redforge arena --target examples/kernels/zig_candidate/src/main.zig --name zig_only --langs zig \
+            --entry zig:examples/kernels/zig_candidate/src/main.zig --bench-runs 3 --require-all
+
       - name: Size and cold build time
         run: |
           measure() {

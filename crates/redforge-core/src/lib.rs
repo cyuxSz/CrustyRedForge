@@ -6,6 +6,7 @@ pub mod compiler;
 pub mod contract;
 pub mod corpus;
 pub mod gate25;
+pub mod installer;
 pub mod oracle;
 pub mod profiler;
 pub mod proposer;

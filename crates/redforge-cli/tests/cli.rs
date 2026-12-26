@@ -82,3 +82,52 @@ fn arena_only_fails_on_an_unverified_entry_when_asked_to() {
     assert!(stderr.contains("1 not verified"), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Runs `redforge` where no compiler can be found and nobody can answer a question.
+fn redforge_on_an_empty_machine(home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_redforge"))
+        .current_dir(home)
+        .env("PATH", home)
+        .env("HOME", home)
+        .args(args)
+        .output()
+        .expect("run redforge")
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn setup_shows_the_plan_and_downloads_nothing_without_a_yes() {
+    let home = work_dir("setup");
+    let out = redforge_on_an_empty_machine(&home, &["setup", "zig"]);
+    assert_eq!(out.status.code(), Some(1));
+    let plan = String::from_utf8_lossy(&out.stdout);
+    assert!(plan.contains("https://ziglang.org/"), "{plan}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("nothing was downloaded"), "{stderr}");
+    assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn setup_refuses_a_language_it_does_not_know() {
+    let home = work_dir("setup_unknown");
+    let out = redforge_on_an_empty_machine(&home, &["setup", "cobble", "--yes"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unknown language `cobble`"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn modules_lists_what_is_missing_and_how_to_get_it() {
+    let home = work_dir("modules");
+    let out = redforge_on_an_empty_machine(&home, &["modules"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for id in ["rust", "forge", "blood", "zig", "c", "rattle", "ai"] {
+        let line = stdout.lines().find(|l| l.split(' ').next() == Some(id));
+        assert!(line.is_some(), "{id} is not listed:\n{stdout}");
+    }
+    assert!(!stdout.contains("installed:"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&home);
+}

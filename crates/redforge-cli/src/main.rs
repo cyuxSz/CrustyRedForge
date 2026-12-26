@@ -6,6 +6,7 @@ use redforge_core::arena::{ArenaConfig, ArenaReport, save_arena_json, save_arena
 use redforge_core::compiler::{ToolchainStatus, clean_workspace, compile_candidate_with_toolchain};
 use redforge_core::contract::{Backend, Language, SecurityProfile, validate_source};
 use redforge_core::corpus::{Corpus, CorpusConfig, CorpusProfile};
+use redforge_core::installer;
 use redforge_core::oracle::{BaselineOracle, ScoreWeights};
 use redforge_core::sandbox::sandbox_status;
 #[cfg(feature = "ai")]
@@ -18,6 +19,7 @@ use redforge_evolve::loop_engine::{
 use redforge_evolve::mcp::run_mcp_stdio_server;
 #[cfg(feature = "ai")]
 use redforge_evolve::memory::EvolutionaryMemory;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 #[cfg(feature = "ai")]
 use std::sync::Arc;
@@ -40,6 +42,17 @@ struct Cli {
 enum Commands {
     /// Detect Rust, Forge, Blood, Zig, Clang/GCC, Rattle, perf, GNU time, and Windows RSS support
     Doctor,
+    /// List the languages the forge can use, which compilers are installed and how to get the rest
+    Modules,
+    /// Install the compilers of the languages you choose, from their official source and after asking
+    Setup {
+        /// Languages or toolchains, for example `zig blood`
+        #[arg(required = true)]
+        names: Vec<String>,
+        /// Install without asking (required when nobody can answer, for example in CI)
+        #[arg(long)]
+        yes: bool,
+    },
     /// Run the evolutionary cross-language verification and optimization loop
     #[cfg(feature = "ai")]
     Evolve {
@@ -309,6 +322,115 @@ fn run_arena(
     redforge_core::arena::run_arena(cfg, entries, candidates_file.as_deref(), None)
 }
 
+fn list_modules() {
+    let tc = ToolchainStatus::detect();
+    for tool in installer::toolchains() {
+        let state = match (tool.installed_version(&tc), tool.plan()) {
+            (Some(version), _) => format!("installed: {version}"),
+            (None, Ok(_)) => format!("missing: run `redforge setup {}`", tool.id),
+            (None, Err(how)) => format!("missing: {how}"),
+        };
+        println!("{:<8} {:<40} {state}", tool.id, tool.needed_for);
+    }
+    let ai = if cfg!(feature = "ai") {
+        "included in this build"
+    } else {
+        "not in this build (cargo feature `ai`)"
+    };
+    println!(
+        "{:<8} {:<40} {ai}",
+        "ai", "candidates written by a model, memory"
+    );
+}
+
+/// Shows what would be installed, waits for a yes and installs it.
+fn setup(names: &[String], yes: bool) -> Result<(), String> {
+    let tc = ToolchainStatus::detect();
+    let mut plans: Vec<installer::Plan> = Vec::new();
+    for name in names {
+        let tool = installer::find(name).ok_or_else(|| {
+            format!("unknown language `{name}`; `redforge modules` lists the ones available")
+        })?;
+        if let Some(version) = tool.installed_version(&tc) {
+            println!("{} is already installed: {version}", tool.id);
+        } else if !plans.iter().any(|p| p.toolchain.id == tool.id) {
+            plans.push(tool.plan()?);
+        }
+    }
+    if plans.is_empty() {
+        return Ok(());
+    }
+    for plan in &plans {
+        println!("{}\n", plan.describe());
+    }
+    if !yes {
+        if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+            return Err(
+                "nothing was downloaded: nobody can answer here, so pass --yes to install"
+                    .to_string(),
+            );
+        }
+        print!("Download and install? [y/N] ");
+        std::io::stdout().flush().map_err(|e| e.to_string())?;
+        let mut answer = String::new();
+        std::io::stdin()
+            .read_line(&mut answer)
+            .map_err(|e| e.to_string())?;
+        if !matches!(
+            answer.trim().to_lowercase().as_str(),
+            "y" | "yes" | "s" | "si" | "sí"
+        ) {
+            println!("Nothing was downloaded.");
+            return Ok(());
+        }
+    }
+    for plan in &plans {
+        installer::install(plan).map_err(|e| format!("{}: {e}", plan.toolchain.name))?;
+        println!("{} installed", plan.toolchain.name);
+        let bin = plan.bin_dir();
+        let in_path = std::env::var_os("PATH")
+            .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir == bin));
+        if !in_path {
+            println!(
+                "Add it to your PATH: export PATH=\"{}:$PATH\"",
+                bin.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Says on stderr which of the chosen languages cannot run here and what installs them.
+fn warn_about_missing_compilers(chosen: impl Iterator<Item = Language>) {
+    let tc = ToolchainStatus::detect();
+    let mut told: Vec<&str> = Vec::new();
+    for lang in chosen {
+        if adapter_for(lang).is_available(&tc) {
+            continue;
+        }
+        let Some(tool) = installer::find(lang.as_str()) else {
+            continue;
+        };
+        if told.contains(&tool.id) {
+            continue;
+        }
+        told.push(tool.id);
+        match tool.plan() {
+            Ok(plan) => eprintln!(
+                "[SETUP] {} is missing, so it will not run. `redforge setup {}` installs {} from {}",
+                lang.as_str(),
+                tool.id,
+                tool.name,
+                plan.url
+            ),
+            Err(how) => eprintln!(
+                "[SETUP] {} is missing, so it will not run. {how}",
+                lang.as_str()
+            ),
+        }
+    }
+}
+
 /// Says on stderr when candidates will run with less isolation than the documentation promises.
 fn warn_about_isolation() {
     if let Some(warning) = &sandbox_status().warning {
@@ -337,6 +459,13 @@ fn main() {
         Commands::Doctor => {
             let st = ToolchainStatus::detect();
             println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+        }
+        Commands::Modules => list_modules(),
+        Commands::Setup { names, yes } => {
+            if let Err(e) = setup(&names, yes) {
+                eprintln!("SETUP: {e}");
+                std::process::exit(1);
+            }
         }
         Commands::Clean {
             workdir,
@@ -389,9 +518,17 @@ fn main() {
                     }
                 }
             }
+            let asks_for_languages =
+                source_entries.is_empty() && candidates_file.is_none() && !dry_run;
+            let baseline_language = Language::from_path(&target);
+            warn_about_missing_compilers(
+                std::iter::once(baseline_language)
+                    .chain(source_entries.iter().map(|(lang, _, _)| *lang))
+                    .chain(languages.iter().copied().filter(|_| asks_for_languages)),
+            );
             let arena_cfg = ArenaConfig {
                 target_name: name,
-                baseline_language: Language::from_path(&target),
+                baseline_language,
                 baseline_source: target,
                 languages,
                 workspace_dir: workdir,
@@ -462,6 +599,9 @@ fn main() {
                 .and_then(Language::from_str_opt)
                 .unwrap_or_else(|| Language::from_path(&target));
             let explore_languages = explore.as_deref().map(parse_lang_csv).unwrap_or_default();
+            warn_about_missing_compilers(
+                std::iter::once(baseline_language).chain(explore_languages.iter().copied()),
+            );
             let sec_profile = parse_security_profile(&security_profile);
             let out_lang =
                 OutputLanguage::from_str_opt(&output_lang).unwrap_or(OutputLanguage::Auto);
