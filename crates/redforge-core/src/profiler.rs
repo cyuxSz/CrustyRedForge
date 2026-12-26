@@ -271,6 +271,10 @@ fn collect_linux_perf(
     }
 }
 
+/// `blood profile` compiles an instrumented build before it runs anything, so the time allowed
+/// for one run of the candidate is not enough on a busy machine.
+const BLOOD_PROFILE_MIN_MS: u64 = 60_000;
+
 fn read_blood_package_entry(work_dir: &Path) -> Option<String> {
     let manifest = fs::read_to_string(work_dir.join("package.blood")).ok()?;
     for line in manifest.lines() {
@@ -320,7 +324,12 @@ fn collect_blood_profile_summary(
         "0",
     ]);
 
-    let out = match run_with_timeout(cmd, Some(tmp_in), true, timeout_ms) {
+    let out = match run_with_timeout(
+        cmd,
+        Some(tmp_in),
+        true,
+        timeout_ms.max(BLOOD_PROFILE_MIN_MS),
+    ) {
         Ok(o) => o,
         Err(e) => return Some(format!("blood profile error: {e}")),
     };
