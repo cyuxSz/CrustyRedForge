@@ -626,33 +626,6 @@ pub fn decode_q4_0(raw: &[u8], out: &mut Vec<Q4Block>) {
     }
 }
 
-/// `f32` to IEEE-754 binary16 with round-to-nearest-even, as ggml stores block scales.
-/// (`crate::f32_to_f16` truncates, which biases every `Q8_0` scale slightly low.)
-pub fn f32_to_f16_rne(val: f32) -> u16 {
-    let bits = val.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32;
-    let mant = bits & 0x007F_FFFF;
-    if exp == 255 {
-        return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
-    }
-    let h_exp = exp - 127 + 15;
-    if h_exp >= 31 {
-        return sign | 0x7C00;
-    }
-    if h_exp <= 0 {
-        // Subnormal half: value / 2^-24, rounded to nearest even.
-        let units = (f64::from(val.abs()) * f64::from(1u32 << 24)).round_ties_even();
-        return sign | (units.min(1024.0) as u16);
-    }
-    let mut h = sign | ((h_exp as u16) << 10) | ((mant >> 13) as u16);
-    let rem = mant & 0x1FFF;
-    if rem > 0x1000 || (rem == 0x1000 && (h & 1) == 1) {
-        h += 1; // a carry into the exponent is still correct
-    }
-    h
-}
-
 /// Reference `Q8_0` activation quantization (`d = max|x| / 127`, round to nearest).
 /// `x.len()` must be a multiple of 32; a trailing partial block is ignored.
 pub fn quantize_row_q8_0(x: &[f32]) -> Vec<Q8Block> {
@@ -668,7 +641,7 @@ pub fn quantize_row_q8_0(x: &[f32]) -> Vec<Q8Block> {
                 *q = (v * id).round().clamp(-127.0, 127.0) as i8;
             }
             Q8Block {
-                d_bits: f32_to_f16_rne(d),
+                d_bits: crate::f32_to_f16(d),
                 qs,
             }
         })
@@ -1109,21 +1082,6 @@ mod tests {
         }
         let zero = quantize_row_q8_0(&[0.0; 32]);
         assert_eq!((zero[0].d_bits, zero[0].qs), (0, [0i8; 32]));
-    }
-
-    #[test]
-    fn f16_scales_round_to_nearest_even() {
-        assert_eq!(f32_to_f16_rne(1.0), 0x3C00);
-        // 1 + 2^-11 is halfway between 1.0 and the next half: ties go to even (1.0).
-        assert_eq!(f32_to_f16_rne(1.0 + 2f32.powi(-11)), 0x3C00);
-        assert_eq!(f32_to_f16_rne(1.0 + 3.0 * 2f32.powi(-11)), 0x3C02);
-        assert_eq!(f32_to_f16_rne(1.0 + 1.5 * 2f32.powi(-11)), 0x3C01);
-        assert_eq!(f32_to_f16_rne(-2.0), 0xC000);
-        assert_eq!(f32_to_f16_rne(65520.0), 0x7C00);
-        assert_eq!(f32_to_f16_rne(2f32.powi(-24)), 0x0001);
-        for v in [0.001f32, 0.0137, 0.25, 3.3, 1234.5] {
-            assert!((f16_to_f32(f32_to_f16_rne(v)) - v).abs() <= v * 2f32.powi(-11) * 1.0001);
-        }
     }
 
     /// Opt-in check against a real model file placed at `models/real.gguf` in the workspace root:
