@@ -1,7 +1,7 @@
 //! Greedy decoding of `tools/lean_head/prompts.tsv` with the LM head in RAM or left on disk.
 //!
 //! `lean_head MODEL PROMPTS [--head ram|lean] [--kernel swar|wide] [--dirs FILE] [--k N]
-//!  [--threads N] [--save-dirs FILE] [--tokens OUT] [--every N]`
+//!  [--embd ram|disk] [--draft N] [--min-ngram N] [--kind NAME] [--threads N] [--save-dirs FILE] [--tokens OUT] [--every N]`
 //!
 //! One process per configuration, so the RSS figures belong to it alone. `--save-dirs` computes
 //! the directions from a built-in text and exits; the file only changes speed, never the tokens.
@@ -41,27 +41,19 @@ fn disk_reads() -> u64 {
         .unwrap_or(0)
 }
 
-/// Longest-suffix n-gram draft (3, 2, 1) from the text seen so far; returns (passes, tokens).
-fn draft_passes(ids: &[usize], prompt: usize, max: usize) -> (usize, usize) {
-    let (mut p, mut passes) = (prompt, 0);
-    while p < ids.len() {
-        let mut draft: &[usize] = &[];
-        for n in (1..=3usize.min(p - 1)).rev() {
-            let key = &ids[p - n..p];
-            if let Some(at) = (0..p - n).rev().find(|a| ids[*a..a + n] == *key) {
-                draft = &ids[at + n..(at + n + max).min(p)];
-                break;
-            }
-        }
-        let ok = draft
-            .iter()
-            .zip(&ids[p..])
-            .take_while(|(a, b)| a == b)
-            .count();
-        p += ok + 1;
-        passes += 1;
+/// What followed the last earlier copy of the text's longest suffix (3 tokens down to `min_n`).
+fn draft(ids: &[usize], min_n: usize, max: usize) -> &[usize] {
+    let p = ids.len();
+    if max == 0 {
+        return &[];
     }
-    (passes, ids.len() - prompt)
+    for n in (min_n.max(1)..=3usize.min(p - 1)).rev() {
+        let key = &ids[p - n..];
+        if let Some(at) = (0..p - n).rev().find(|a| ids[*a..a + n] == *key) {
+            return &ids[at + n..(at + n + max).min(p)];
+        }
+    }
+    &[]
 }
 
 fn main() -> Res<()> {
@@ -77,6 +69,10 @@ fn main() -> Res<()> {
     let lean = get("--head", "ram") == "lean";
     let k: usize = get("--k", "8").parse()?;
     let threads: usize = get("--threads", "0").parse()?;
+    let embd_disk = get("--embd", "ram") == "disk";
+    let max_draft: usize = get("--draft", "0").parse()?;
+    let min_n: usize = get("--min-ngram", "2").parse()?;
+    let only = get("--kind", "");
     let every: usize = get("--every", "1").parse::<usize>()?.max(1);
     let wide = CpuWideBackend;
     let swar = CpuSwarBackend;
@@ -91,11 +87,15 @@ fn main() -> Res<()> {
     let mut r = std::io::BufReader::new(std::fs::File::open(&model)?);
     let g = GgufFile::read_header(&mut r, &lim)?;
     let tok = Tokenizer::from_gguf(&g)?;
-    let m = if lean {
+    let mut m = if lean {
         Qwen2Model::load_without_head(&g, &mut r, &lim)?
     } else {
         Qwen2Model::load(&g, &mut r, &lim)?
     };
+    if embd_disk {
+        m.stream_embedding(&g, std::fs::File::open(&model)?)?;
+    }
+    let m = m;
     let load = t0.elapsed();
 
     if let Some(out) = opt.get("--save-dirs") {
@@ -133,52 +133,66 @@ fn main() -> Res<()> {
     let rss_ready = status_mib("RssAnon:");
 
     let text = std::fs::read_to_string(&prompts)?;
-    let (mut layers, mut heads) = (Duration::ZERO, Duration::ZERO);
-    let (mut fw, mut decoded, mut full) = (0usize, 0usize, 0usize);
+    let (mut layers, mut heads, mut prefill) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+    let (mut decoded, mut full, mut passes, mut drafted, mut prompt_toks) = (0, 0, 0, 0, 0);
     let mut reads: Vec<usize> = Vec::new();
-    let mut drafts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut dump = String::new();
     let io0 = disk_reads();
     let wall = Instant::now();
     with_pool(threads, |pool| -> Res<()> {
+        let mut pick = |h: &[f32]| -> Res<usize> {
+            let t = Instant::now();
+            let id = match &head {
+                None => argmax(&m.head_logits(h, path, Some(pool))?),
+                Some(l) => {
+                    let (id, s) = l.greedy(h)?;
+                    reads.push(s.rows_read);
+                    full += usize::from(s.full_scan);
+                    id
+                }
+            };
+            heads += t.elapsed();
+            Ok(id)
+        };
         for line in text.lines().step_by(every) {
             let mut f = line.splitn(3, '\t');
             let (kind, n) = (f.next().unwrap_or(""), f.next().unwrap_or("0"));
+            if !only.is_empty() && !only.split(',').any(|o| o == kind) {
+                continue;
+            }
             let n: usize = n.parse()?;
             let raw = f.next().ok_or("bad prompt line")?;
             let prompt = raw.replace("\\n", "\n").replace("\\\\", "\\");
             let mut ids = tok.encode(&prompt)?;
-            let np = ids.len();
-            let mut cache = m.new_cache(np + n);
-            for p in 0..np + n - 1 {
+            let end = ids.len() + n;
+            prompt_toks += ids.len();
+            let mut cache = m.new_cache(end);
+            let t = Instant::now();
+            let hs = m.hidden_batch(&ids, &mut cache, path, Some(pool))?;
+            prefill += t.elapsed();
+            ids.push(pick(&hs[hs.len() - m.cfg.dim..])?);
+            decoded += 1;
+            while ids.len() < end {
+                let d = draft(&ids, min_n, max_draft.min(end - ids.len() - 1)).to_vec();
+                let mut batch = vec![ids[ids.len() - 1]];
+                batch.extend(&d);
                 let t = Instant::now();
-                let last = p + 1 >= np;
-                if last && head.is_none() {
-                    // The path as it stands today, head included.
-                    let h = m.forward_hidden(ids[p], &mut cache, path, Some(pool), None)?;
-                    layers += t.elapsed();
-                    let t = Instant::now();
-                    ids.push(argmax(&m.head_logits(&h, path, Some(pool))?));
-                    heads += t.elapsed();
+                let hs = m.hidden_batch(&batch, &mut cache, path, Some(pool))?;
+                layers += t.elapsed();
+                passes += 1;
+                drafted += d.len();
+                for (i, h) in hs.chunks(m.cfg.dim).enumerate() {
+                    let id = pick(h)?;
+                    ids.push(id);
                     decoded += 1;
-                } else {
-                    let h = m.forward_hidden(ids[p], &mut cache, path, Some(pool), None)?;
-                    layers += t.elapsed();
-                    if let (true, Some(l)) = (last, &head) {
-                        let t = Instant::now();
-                        let (id, s) = l.greedy(&h)?;
-                        heads += t.elapsed();
-                        ids.push(id);
-                        reads.push(s.rows_read);
-                        full += usize::from(s.full_scan);
-                        decoded += 1;
+                    // The next state is only valid if the draft guessed this token.
+                    if d.get(i) != Some(&id) {
+                        break;
                     }
                 }
-                fw += 1;
+                // The newest token has no K and V yet; rejected positions are overwritten.
+                cache.len = ids.len() - 1;
             }
-            let (passes, toks) = draft_passes(&ids, np, 4);
-            let e = drafts.entry(kind.to_string()).or_default();
-            *e = (e.0 + passes, e.1 + toks);
             let s: Vec<String> = ids.iter().map(ToString::to_string).collect();
             dump.push_str(&s.join(" "));
             dump.push('\n');
@@ -199,19 +213,23 @@ fn main() -> Res<()> {
     };
     let ms = |d: Duration, n: usize| 1e3 * d.as_secs_f64() / n.max(1) as f64;
     println!(
-        "| {} | {} | {:.1} | {:.1} | {:.1} | {:.2} | {:.2} | {:.2} | {:.0} / {} / {} / {} | {full} | {:.1} | {:.2} / {:.2} |",
+        "| {}{} | {} | {} | {:.1} | {:.1} | {:.1} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.0} / {} / {} / {} | {full} | {:.1} | {:.2} / {:.2} |",
         if lean {
-            format!("disk, k={k}")
+            format!("head on disk, k={k}")
         } else {
-            "RAM".into()
+            "head in RAM".into()
         },
+        if embd_disk { ", embedding on disk" } else { "" },
         backend.name(),
+        max_draft,
         (m.resident_bytes() + head.as_ref().map_or(0, LeanHead::resident_bytes)) as f64 / 1048576.0,
         rss_ready,
         status_mib("VmHWM:"),
-        ms(layers, fw),
+        ms(prefill, prompt_toks),
+        ms(layers, decoded),
         ms(heads, decoded),
-        ms(layers, fw) + ms(heads, decoded),
+        ms(layers + heads, decoded),
+        decoded as f64 / passes.max(1) as f64,
         mean,
         at(50),
         at(95),
@@ -221,12 +239,8 @@ fn main() -> Res<()> {
         build.as_secs_f64(),
     );
     eprintln!(
-        "forwards {fw}, decoded {decoded}, wall {:.1} s; tokens per pass with n-gram drafts: {:?}",
-        wall.as_secs_f64(),
-        drafts
-            .iter()
-            .map(|(k, (p, t))| (k.as_str(), *t as f64 / *p as f64))
-            .collect::<Vec<_>>()
+        "decoded {decoded}, passes {passes}, drafted {drafted}, wall {:.1} s",
+        wall.as_secs_f64()
     );
     Ok(())
 }

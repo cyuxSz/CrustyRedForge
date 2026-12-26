@@ -170,7 +170,7 @@ fn run(
     let np = ids.len();
     let mut cache = m.new_cache(np + n_new);
     let mut hs = Vec::new();
-    let head = m.output.as_ref().unwrap_or(&m.embd);
+    let head = m.head();
     let mut p = 0;
     while p < ids.len() && p < np + n_new - 1 {
         let h = m
@@ -272,7 +272,7 @@ fn real_exact_study() {
 
     // ---- 2. twin tables --------------------------------------------------------------------
     let (Some(Matrix::Q8_0 { rows, cols, raw }), Matrix::Q4_0 { blocks: eb, .. }) =
-        (&m.output, &m.embd)
+        (&m.output, m.embedding().unwrap())
     else {
         panic!("expected a Q8_0 head and a Q4_0 embedding");
     };
@@ -529,7 +529,7 @@ fn real_exact_study() {
         let mut s_row = vec![0f32; rows * cols];
         par_chunks(&mut s_row, cols, |i, o| {
             if sk == 5 {
-                m.embd.row(i, o);
+                m.embedding().unwrap().row(i, o);
                 return;
             }
             let bits = sk as u32 + 1;
@@ -671,8 +671,7 @@ fn load_real() -> Option<(Qwen2Model, Tokenizer, std::path::PathBuf)> {
     Some((Qwen2Model::load(&g, &mut r, &lim).unwrap(), tok, root))
 }
 
-/// Ideas that need whole forwards: drafting from an early layer, dead attention weights, and the
-/// lossy options with their quality cost (teacher-forced on the current path's own greedy text).
+/// Ideas that need whole forwards: drafting from an early layer, and the lossy options with their quality cost (teacher-forced on the current path's own greedy text).
 #[test]
 #[ignore = "needs models/real.gguf"]
 fn real_exact_extras() {
@@ -690,7 +689,6 @@ fn real_exact_extras() {
     let mut agree = [0usize; EARLY.len()];
     let mut dec = 0usize;
     let (mut base_nll, mut base_top, mut n_pos) = (0f64, Vec::new(), 0usize);
-    let (mut att, mut att_n) = ([0u64; 4], 0u64);
     for (i, line) in texts.lines().enumerate() {
         // Every fifth fact plus all the structured prompts.
         if i < 50 && i % 5 != 0 {
@@ -716,15 +714,6 @@ fn real_exact_extras() {
                     Some(&mut |l, s, x: &mut [f32]| {
                         if s == 4 && EARLY.contains(&l) {
                             mid.push(x.to_vec());
-                        }
-                        if s == 5 && x.len() > 32 {
-                            att_n += x.len() as u64;
-                            for v in x.iter() {
-                                att[0] += u64::from(*v == 0.0);
-                                att[1] += u64::from(*v < 1e-8);
-                                att[2] += u64::from(*v < 1e-4);
-                                att[3] += u64::from(*v < 1e-3);
-                            }
                         }
                     }),
                 )
@@ -764,13 +753,6 @@ fn real_exact_extras() {
             100.0 * *a as f64 / probes as f64
         ));
     }
-    out.push_str(&format!(
-        "\n## Attention weights (contexts over 32 tokens)\n\n- exactly 0: {:.4}%; < 1e-8: {:.3}%; < 1e-4: {:.2}%; < 1e-3: {:.2}%\n",
-        100.0 * att[0] as f64 / att_n as f64,
-        100.0 * att[1] as f64 / att_n as f64,
-        100.0 * att[2] as f64 / att_n as f64,
-        100.0 * att[3] as f64 / att_n as f64
-    ));
     println!("{out}");
 
     // Lossy options. Site 3 is the ffn_down input: zeroing it saves that column of ffn_down.
@@ -859,7 +841,7 @@ fn real_exact_extras() {
         for id in &ids[..ids.len() - 1] {
             let h = m.forward_hidden(*id, &mut cache, path, None, None).unwrap();
             let mut l = vec![0f32; m.cfg.vocab];
-            m.embd.matvec(&h, None, path, &mut l);
+            m.embedding().unwrap().matvec(&h, None, path, &mut l);
             let full = m.head_logits(&h, path, None).unwrap();
             hit += usize::from(argmax(&l) == argmax(&full));
             n += 1;

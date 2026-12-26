@@ -7,17 +7,20 @@
 //!     [`ComputeBackend`] (e.g. [`crate::CpuSwarBackend`]).
 //!   - [`Path::Reference`]: weights dequantized row by row and dotted with `f32` activations in
 //!     `f64` (golden oracle for the kernel path).
-//! - [`Tokenizer`]: byte-level BPE from the GGUF vocabulary and merges. The pre-tokenizer is a
-//!   simplified version of Qwen2's (space-prefixed words, digits one by one, punctuation runs).
-//! - Zero `unsafe`; rows are split across threads with `std::thread::scope`.
+//! - [`Tokenizer`]: byte-level BPE from the GGUF vocabulary and merges, with Qwen2's
+//!   pre-tokenizer regex (contractions, letters, single digits, punctuation, newlines, spaces).
+//! - Zero `unsafe`; rows are split across a persistent thread pool ([`with_pool`]) or, without
+//!   one, `std::thread::scope`. The token embedding can stay in the file
+//!   ([`Qwen2Model::stream_embedding`]).
 
 use crate::gguf::{
-    GgmlType, GgufFile, GgufLimits, GgufValue, Q8_0_BLOCK_BYTES, TensorInfo, quantize_row_q8_0,
+    GgmlType, GgufFile, GgufLimits, GgufValue, Q4_0_BLOCK_BYTES, Q8_0_BLOCK_BYTES, TensorInfo,
+    decode_q4_0, quantize_row_q8_0,
 };
 use crate::{ComputeBackend, Q4Block, Q8Block, f16_to_f32};
 use std::collections::HashMap;
-use std::io::{Read, Seek};
-use std::sync::{Arc, mpsc};
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::{Arc, Mutex, mpsc};
 
 #[cfg(test)]
 mod exact_study;
@@ -66,24 +69,64 @@ pub enum Matrix {
     },
 }
 
-/// Splits `out` into one run of rows per core and calls `f(first_row, run)` on each.
-fn par_rows(out: &mut [f32], f: impl Fn(usize, &mut [f32]) + Sync) {
+fn par_rows(out: &mut [f32], f: impl Fn(usize) -> f32 + Sync) {
     let n = out.len();
     let threads = std::thread::available_parallelism()
         .map(|t| t.get())
         .unwrap_or(1)
         .min(16);
     if threads <= 1 || n < 512 {
-        f(0, out);
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = f(i);
+        }
         return;
     }
     let chunk = n.div_ceil(threads);
     std::thread::scope(|s| {
         for (ci, part) in out.chunks_mut(chunk).enumerate() {
             let f = &f;
-            s.spawn(move || f(ci * chunk, part));
+            s.spawn(move || {
+                for (j, o) in part.iter_mut().enumerate() {
+                    *o = f(ci * chunk + j);
+                }
+            });
         }
     });
+}
+
+/// Like [`par_rows`], for `n` outputs per row stored together: `f(r, &mut buf[r*n..(r+1)*n])`.
+fn par_chunks(buf: &mut [f32], n: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
+    let rows = buf.len() / n;
+    let threads = std::thread::available_parallelism()
+        .map(|t| t.get())
+        .unwrap_or(1)
+        .min(16);
+    if threads <= 1 || rows < 512 {
+        for (r, dst) in buf.chunks_mut(n).enumerate() {
+            f(r, dst);
+        }
+        return;
+    }
+    let chunk_rows = rows.div_ceil(threads);
+    std::thread::scope(|s| {
+        for (ci, part) in buf.chunks_mut(chunk_rows * n).enumerate() {
+            let f = &f;
+            s.spawn(move || {
+                for (j, dst) in part.chunks_mut(n).enumerate() {
+                    f(ci * chunk_rows + j, dst);
+                }
+            });
+        }
+    });
+}
+
+/// `[rows][n]` to `[n][rows]`.
+fn transpose_into(by_row: &[f32], rows: usize, n: usize, out: &mut [f32]) {
+    for r in 0..rows {
+        for p in 0..n {
+            out[p * rows + r] = by_row[r * n + p];
+        }
+    }
 }
 
 fn q8_row_dot_f64(row: &[u8], x: &[f32]) -> f64 {
@@ -240,18 +283,63 @@ impl Matrix {
         }
     }
 
-    /// `out = W · x`, rows split over freshly spawned scoped threads.
-    pub fn matvec(&self, x: &[f32], xq: Option<&[Q8Block]>, path: Path<'_>, out: &mut [f32]) {
+    /// `n` dot products of row `r`, one per input; the row stays in cache for all of them.
+    fn row_dots(
+        &self,
+        r: usize,
+        xs: &[f32],
+        xqs: &[Q8Block],
+        n: usize,
+        path: Path<'_>,
+        dst: &mut [f32],
+    ) {
+        let cols = self.cols();
+        let bpr = cols / 32;
+        for (p, d) in dst.iter_mut().enumerate().take(n) {
+            let xq = if xqs.is_empty() {
+                xqs
+            } else {
+                &xqs[p * bpr..(p + 1) * bpr]
+            };
+            *d = self.row_dot(r, &xs[p * cols..(p + 1) * cols], xq, path);
+        }
+    }
+
+    /// `out[p * rows + r] = W[r] · xs[p]` for `n` inputs stored back to back. Each weight row is
+    /// read from memory once for all `n` inputs, so weight traffic per input falls by `n`.
+    /// Rows are split over freshly spawned scoped threads.
+    pub fn matmul(
+        &self,
+        xs: &[f32],
+        xqs: Option<&[Q8Block]>,
+        n: usize,
+        path: Path<'_>,
+        out: &mut [f32],
+    ) {
         let owned;
-        let xq: &[Q8Block] = match xq {
+        let xqs: &[Q8Block] = match xqs {
             Some(q) => q,
             None if self.wants_q8(path) => {
-                owned = quantize_row_q8_0(x);
+                owned = quantize_row_q8_0(xs);
                 &owned
             }
             None => &[],
         };
-        par_rows(out, |start, part| self.rows_dot(start, part, x, xq, path));
+        let rows = self.rows();
+        if n == 1 {
+            par_rows(out, |r| self.row_dot(r, xs, xqs, path));
+            return;
+        }
+        let mut by_row = vec![0.0f32; rows * n];
+        par_chunks(&mut by_row, n, |r, dst| {
+            self.row_dots(r, xs, xqs, n, path, dst)
+        });
+        transpose_into(&by_row, rows, n, out);
+    }
+
+    /// `out = W · x`.
+    pub fn matvec(&self, x: &[f32], xq: Option<&[Q8Block]>, path: Path<'_>, out: &mut [f32]) {
+        self.matmul(x, xq, 1, path, out);
     }
 
     /// Dequantized row `r` (embedding lookup).
@@ -287,11 +375,12 @@ impl Matrix {
     }
 }
 
-/// One slice of rows for a pool worker.
+/// One slice of rows for a pool worker, for `n` inputs stored back to back.
 struct Job<'s> {
     m: &'s Matrix,
     x: Arc<[f32]>,
     xq: Arc<[Q8Block]>,
+    n: usize,
     path: Path<'s>,
     start: usize,
     end: usize,
@@ -299,8 +388,8 @@ struct Job<'s> {
 
 /// Worker threads that live for a whole decode, so a matmul costs two channel hops per worker
 /// instead of spawning threads (measured on a 4-core box: ~80 µs per 4-thread spawn, and a
-/// Qwen2.5-0.5B token runs 169 matmuls). Safe Rust: workers borrow the weights for the scope of
-/// [`with_pool`] and get the input as a shared copy.
+/// Qwen2.5-0.5B token runs 169 matmuls; +20% tok/s in the same CI run). Safe Rust: workers
+/// borrow the weights for the scope of [`with_pool`] and get the input as a shared copy.
 pub struct Pool<'s> {
     jobs: Vec<mpsc::Sender<Job<'s>>>,
     done: mpsc::Receiver<(usize, Vec<f32>)>,
@@ -320,51 +409,75 @@ impl<'s> Pool<'s> {
         path: Path<'s>,
         out: &mut [f32],
     ) {
+        self.matmul(m, x, xq, 1, path, out);
+    }
+
+    /// [`Matrix::matmul`] on the pool: `out[p * rows + r] = W[r] · xs[p]`.
+    pub fn matmul(
+        &self,
+        m: &'s Matrix,
+        xs: &[f32],
+        xqs: Option<&[Q8Block]>,
+        n: usize,
+        path: Path<'s>,
+        out: &mut [f32],
+    ) {
         let owned;
-        let xq: &[Q8Block] = match xq {
+        let xqs: &[Q8Block] = match xqs {
             Some(q) => q,
             None if m.wants_q8(path) => {
-                owned = quantize_row_q8_0(x);
+                owned = quantize_row_q8_0(xs);
                 &owned
             }
             None => &[],
         };
-        let n = out.len();
-        if n < 512 || self.jobs.len() <= 1 {
-            m.rows_dot(0, out, x, xq, path);
-            return;
-        }
-        let x: Arc<[f32]> = Arc::from(x);
-        let xq: Arc<[Q8Block]> = Arc::from(xq);
-        let chunk = n.div_ceil(self.jobs.len());
-        let mut sent = 0;
-        for (i, tx) in self.jobs.iter().enumerate() {
-            let start = i * chunk;
-            if start >= n {
-                break;
+        let rows = m.rows();
+        let mut by_row = vec![0.0f32; rows * n];
+        if rows < 512 || self.jobs.len() <= 1 {
+            for (r, dst) in by_row.chunks_mut(n).enumerate() {
+                m.row_dots(r, xs, xqs, n, path, dst);
             }
-            let job = Job {
-                m,
-                x: Arc::clone(&x),
-                xq: Arc::clone(&xq),
-                path,
-                start,
-                end: (start + chunk).min(n),
-            };
-            if tx.send(job).is_ok() {
-                sent += 1;
+        } else {
+            let x: Arc<[f32]> = Arc::from(xs);
+            let xq: Arc<[Q8Block]> = Arc::from(xqs);
+            let chunk = rows.div_ceil(self.jobs.len());
+            let mut sent = 0;
+            for (i, tx) in self.jobs.iter().enumerate() {
+                let start = i * chunk;
+                if start >= rows {
+                    break;
+                }
+                let job = Job {
+                    m,
+                    x: Arc::clone(&x),
+                    xq: Arc::clone(&xq),
+                    n,
+                    path,
+                    start,
+                    end: (start + chunk).min(rows),
+                };
+                if tx.send(job).is_ok() {
+                    sent += 1;
+                }
+            }
+            let mut filled = 0;
+            for _ in 0..sent {
+                if let Ok((start, vals)) = self.done.recv() {
+                    filled += vals.len();
+                    by_row[start * n..start * n + vals.len()].copy_from_slice(&vals);
+                }
+            }
+            // A worker can only be gone if it panicked; finish its rows here rather than return holes.
+            if filled != rows * n {
+                for (r, dst) in by_row.chunks_mut(n).enumerate() {
+                    m.row_dots(r, &x, &xq, n, path, dst);
+                }
             }
         }
-        let mut filled = 0;
-        for _ in 0..sent {
-            if let Ok((start, vals)) = self.done.recv() {
-                filled += vals.len();
-                out[start..start + vals.len()].copy_from_slice(&vals);
-            }
-        }
-        // A worker can only be gone if it panicked; finish its rows here rather than return holes.
-        if filled != n {
-            m.rows_dot(0, out, &x, &xq, path);
+        if n == 1 {
+            out.copy_from_slice(&by_row);
+        } else {
+            transpose_into(&by_row, rows, n, out);
         }
     }
 }
@@ -387,9 +500,16 @@ pub fn with_pool<'s, R>(threads: usize, f: impl FnOnce(&Pool<'s>) -> R) -> R {
             let done_tx = done_tx.clone();
             s.spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    let mut vals = vec![0f32; job.end - job.start];
-                    job.m
-                        .rows_dot(job.start, &mut vals, &job.x, &job.xq, job.path);
+                    let mut vals = vec![0.0f32; (job.end - job.start) * job.n];
+                    if job.n == 1 {
+                        job.m
+                            .rows_dot(job.start, &mut vals, &job.x, &job.xq, job.path);
+                    } else {
+                        for (k, dst) in vals.chunks_mut(job.n).enumerate() {
+                            job.m
+                                .row_dots(job.start + k, &job.x, &job.xq, job.n, job.path, dst);
+                        }
+                    }
                     if done_tx.send((job.start, vals)).is_err() {
                         break;
                     }
@@ -421,10 +541,101 @@ struct Layer {
     w_down: Matrix,
 }
 
+/// A seekable byte source that can move between threads (a `File`, or a `Cursor` in tests).
+pub trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
+
+/// Where the token embedding lives. The embedding is only ever read one row per token, so when
+/// the LM head is a separate tensor it can stay in the GGUF file: one row (504 bytes for
+/// Qwen2.5-0.5B) is read per token instead of keeping the whole table (73 MiB) in RAM.
+enum Embedding {
+    Resident(Matrix),
+    OnDisk {
+        src: Mutex<Box<dyn ReadSeek>>,
+        /// Absolute file offset of row 0.
+        start: u64,
+        ty: GgmlType,
+        rows: usize,
+        cols: usize,
+        row_bytes: usize,
+    },
+}
+
+impl Embedding {
+    /// Writes row `r`, decoded exactly as [`Matrix::row`] does, into `out`.
+    fn row(&self, r: usize, out: &mut [f32]) -> Result<(), String> {
+        match self {
+            Self::Resident(m) => {
+                m.row(r, out);
+                Ok(())
+            }
+            Self::OnDisk {
+                src,
+                start,
+                ty,
+                rows,
+                cols,
+                row_bytes,
+            } => {
+                if r >= *rows {
+                    return Err(format!("token {r} is outside the embedding"));
+                }
+                let mut raw = vec![0u8; *row_bytes];
+                {
+                    let mut f = src
+                        .lock()
+                        .map_err(|_| "embedding reader poisoned".to_string())?;
+                    let at = start
+                        .checked_add((r as u64) * (*row_bytes as u64))
+                        .ok_or("embedding offset overflow")?;
+                    f.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
+                    f.read_exact(&mut raw).map_err(|e| e.to_string())?;
+                }
+                let one = match ty {
+                    GgmlType::Q4_0 => {
+                        let mut blocks = Vec::with_capacity(*cols / 32);
+                        decode_q4_0(&raw, &mut blocks);
+                        Matrix::Q4_0 {
+                            rows: 1,
+                            cols: *cols,
+                            blocks,
+                        }
+                    }
+                    GgmlType::Q8_0 => Matrix::Q8_0 {
+                        rows: 1,
+                        cols: *cols,
+                        raw,
+                    },
+                    GgmlType::F32 => Matrix::F32 {
+                        rows: 1,
+                        cols: *cols,
+                        data: raw
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|b| f32::from_le_bytes(*b))
+                            .collect(),
+                    },
+                    _ => return Err("unsupported embedding type".into()),
+                };
+                one.row(0, out);
+                Ok(())
+            }
+        }
+    }
+
+    fn resident_bytes(&self) -> usize {
+        match self {
+            Self::Resident(m) => m.resident_bytes(),
+            Self::OnDisk { .. } => 0,
+        }
+    }
+}
+
 /// Loaded Qwen2 weights.
 pub struct Qwen2Model {
     pub cfg: Qwen2Config,
-    embd: Matrix,
+    embd: Embedding,
     layers: Vec<Layer>,
     out_norm: Vec<f32>,
     /// `None` when the LM head is tied to the embedding, or evicted.
@@ -433,12 +644,76 @@ pub struct Qwen2Model {
     head_evicted: bool,
 }
 
-/// Per-sequence KV cache.
+/// Per-sequence KV cache. It can sit on top of a frozen, shared prefix ([`KvCache::fork`]):
+/// positions `0..base` are read from the prefix and only `base..max_len` are stored here, so N
+/// sequences that share a prompt keep its K and V once instead of N times.
 pub struct KvCache {
+    /// Positions `base..max_len`, `kv_dim` values each, per layer.
     k: Vec<Vec<f32>>,
     v: Vec<Vec<f32>>,
+    prefix: Option<Arc<KvCache>>,
+    kv_dim: usize,
+    /// First position stored in `k`/`v` (the prefix length).
+    base: usize,
     max_len: usize,
     pub len: usize,
+}
+
+impl KvCache {
+    /// Upper bound on positions for [`KvCache::fork`], so a caller-supplied length can't ask for
+    /// an unbounded allocation (1 Mi positions is far past Qwen2.5's 32k context).
+    pub const MAX_POSITIONS: usize = 1 << 20;
+
+    /// A new cache whose first `prefix.len` positions are `prefix` (shared, read-only) and that
+    /// has room for `extra` positions of its own. Lossless: attention reads the same values in
+    /// the same order as from a private copy, so logits are bit-identical.
+    pub fn fork(prefix: &Arc<KvCache>, extra: usize) -> Result<KvCache, String> {
+        let kv_dim = prefix.kv_dim;
+        let max_len = prefix
+            .len
+            .checked_add(extra)
+            .ok_or("cache length overflow")?;
+        if max_len > Self::MAX_POSITIONS {
+            return Err(format!(
+                "cache of {max_len} positions exceeds {}",
+                Self::MAX_POSITIONS
+            ));
+        }
+        let per_layer = kv_dim.checked_mul(extra).ok_or("cache size overflow")?;
+        let layers = prefix.k.len();
+        Ok(KvCache {
+            k: vec![vec![0.0; per_layer]; layers],
+            v: vec![vec![0.0; per_layer]; layers],
+            prefix: Some(Arc::clone(prefix)),
+            kv_dim,
+            base: prefix.len,
+            max_len,
+            len: prefix.len,
+        })
+    }
+
+    /// Bytes of K and V stored in this cache, not counting a shared prefix.
+    pub fn own_bytes(&self) -> usize {
+        self.k.iter().chain(&self.v).map(|l| l.len() * 4).sum()
+    }
+
+    /// Calls `f(k, v, n)` for each stored run of positions `0..upto`, oldest first, where `k`
+    /// and `v` hold `n` positions of layer `li` back to back.
+    fn runs(
+        &self,
+        li: usize,
+        upto: usize,
+        kv_dim: usize,
+        f: &mut impl FnMut(&[f32], &[f32], usize),
+    ) {
+        if let Some(p) = &self.prefix {
+            p.runs(li, upto.min(self.base), kv_dim, f);
+        }
+        if upto > self.base {
+            let n = upto - self.base;
+            f(&self.k[li][..n * kv_dim], &self.v[li][..n * kv_dim], n);
+        }
+    }
 }
 
 fn meta_u(g: &GgufFile, key: &str) -> Result<usize, String> {
@@ -592,12 +867,225 @@ impl Qwen2Model {
         };
         Ok(Self {
             cfg,
-            embd,
+            embd: Embedding::Resident(embd),
             layers,
             out_norm,
             output,
             head_evicted: has_head && !keep_head,
         })
+    }
+
+    /// Adds the q/k/v biases, applies RoPE at `pos` and stores k and v in the cache.
+    fn qkv_post(
+        &self,
+        li: usize,
+        pos: usize,
+        q: &mut [f32],
+        k: &mut [f32],
+        v: &mut [f32],
+        cache: &mut KvCache,
+    ) {
+        let c = &self.cfg;
+        let l = &self.layers[li];
+        let kv_dim = c.n_kv_head * c.head_dim;
+        for (a, b) in q.iter_mut().zip(&l.bq) {
+            *a += b;
+        }
+        for (a, b) in k.iter_mut().zip(&l.bk) {
+            *a += b;
+        }
+        for (a, b) in v.iter_mut().zip(&l.bv) {
+            *a += b;
+        }
+        self.rope(q, c.n_head, pos);
+        self.rope(k, c.n_kv_head, pos);
+        let at = pos - cache.base;
+        cache.k[li][at * kv_dim..(at + 1) * kv_dim].copy_from_slice(k);
+        cache.v[li][at * kv_dim..(at + 1) * kv_dim].copy_from_slice(v);
+    }
+
+    /// Causal grouped-query attention of query `q` at `pos` over cache positions `0..=pos`.
+    fn attend(
+        &self,
+        li: usize,
+        pos: usize,
+        q: &[f32],
+        cache: &KvCache,
+        scores: &mut [f32],
+        att: &mut [f32],
+    ) {
+        let c = &self.cfg;
+        let kv_dim = c.n_kv_head * c.head_dim;
+        let group = c.n_head / c.n_kv_head;
+        let scale = 1.0 / (c.head_dim as f32).sqrt();
+        let scores = &mut scores[..=pos];
+        let hd = c.head_dim;
+        for hh in 0..c.n_head {
+            let kvh = hh / group;
+            let qh = &q[hh * hd..(hh + 1) * hd];
+            let mut max = f32::NEG_INFINITY;
+            let mut t = 0;
+            cache.runs(li, pos + 1, kv_dim, &mut |ks, _, n| {
+                for j in 0..n {
+                    let kt = &ks[j * kv_dim + kvh * hd..][..hd];
+                    let s = qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale;
+                    scores[t] = s;
+                    max = max.max(s);
+                    t += 1;
+                }
+            });
+            let mut sum = 0.0f32;
+            for s in scores.iter_mut() {
+                *s = (*s - max).exp();
+                sum += *s;
+            }
+            let out = &mut att[hh * hd..(hh + 1) * hd];
+            out.fill(0.0);
+            let mut t = 0;
+            cache.runs(li, pos + 1, kv_dim, &mut |_, vs, n| {
+                for j in 0..n {
+                    let p = scores[t] / sum;
+                    let vt = &vs[j * kv_dim + kvh * hd..][..hd];
+                    for (a, b) in out.iter_mut().zip(vt) {
+                        *a += p * b;
+                    }
+                    t += 1;
+                }
+            });
+        }
+    }
+
+    /// Runs `tokens` at the cache's next positions as one batch and returns the logits of the
+    /// last one. Each weight row is read once for the whole batch instead of once per token,
+    /// and the LM head runs only for the last position. Bit-exact with [`Self::forward`] per
+    /// token: the per-row arithmetic is the same code.
+    pub fn prefill<'s>(
+        &'s self,
+        tokens: &[usize],
+        cache: &mut KvCache,
+        path: Path<'s>,
+        pool: Option<&Pool<'s>>,
+    ) -> Result<Vec<f32>, String> {
+        let x = self.hidden_batch(tokens, cache, path, pool)?;
+        self.head_logits(&x[x.len() - self.cfg.dim..], path, pool)
+    }
+
+    /// The batched pass of [`Self::prefill`], returning the head input of **every** position
+    /// (`tokens.len() × dim`). To drop the last `d` positions, as after a rejected draft, lower
+    /// `cache.len` by `d`.
+    pub fn hidden_batch<'s>(
+        &'s self,
+        tokens: &[usize],
+        cache: &mut KvCache,
+        path: Path<'s>,
+        pool: Option<&Pool<'s>>,
+    ) -> Result<Vec<f32>, String> {
+        let c = &self.cfg;
+        let n = tokens.len();
+        if n == 0 {
+            return Err("empty batch".into());
+        }
+        if let Some(t) = tokens.iter().find(|t| **t >= c.vocab) {
+            return Err(format!("token {t} is outside the vocabulary"));
+        }
+        if cache.len + n > cache.max_len {
+            return Err("KV cache is full".into());
+        }
+        let mm = |m: &'s Matrix,
+                  xs: &[f32],
+                  xq: Option<&[Q8Block]>,
+                  rows_in: usize,
+                  p: Path<'s>,
+                  out: &mut [f32]| {
+            match pool {
+                Some(pl) => pl.matmul(m, xs, xq, rows_in, p, out),
+                None => m.matmul(xs, xq, rows_in, p, out),
+            }
+        };
+        let quant = |x: &[f32]| match path {
+            Path::Optimized(_) | Path::Mixed(_) => Some(quantize_row_q8_0(x)),
+            Path::Reference => None,
+        };
+        let pos0 = cache.len;
+        let (dim, kv_dim, ffn) = (c.dim, c.n_kv_head * c.head_dim, c.ffn_dim);
+        let mut x = vec![0.0f32; n * dim];
+        for (p, t) in tokens.iter().enumerate() {
+            self.embd.row(*t, &mut x[p * dim..(p + 1) * dim])?;
+        }
+        let mut h = vec![0.0f32; n * dim];
+        let mut q = vec![0.0f32; n * dim];
+        let mut k = vec![0.0f32; n * kv_dim];
+        let mut v = vec![0.0f32; n * kv_dim];
+        let mut att = vec![0.0f32; n * dim];
+        let mut o = vec![0.0f32; n * dim];
+        let mut gate = vec![0.0f32; n * ffn];
+        let mut up = vec![0.0f32; n * ffn];
+        let mut scores = vec![0.0f32; pos0 + n];
+        for (li, l) in self.layers.iter().enumerate() {
+            for p in 0..n {
+                rmsnorm(
+                    &x[p * dim..(p + 1) * dim],
+                    &l.attn_norm,
+                    c.rms_eps,
+                    &mut h[p * dim..(p + 1) * dim],
+                );
+            }
+            let hq = quant(&h);
+            mm(&l.wq, &h, hq.as_deref(), n, path, &mut q);
+            mm(&l.wk, &h, hq.as_deref(), n, path, &mut k);
+            mm(&l.wv, &h, hq.as_deref(), n, path, &mut v);
+            for p in 0..n {
+                self.qkv_post(
+                    li,
+                    pos0 + p,
+                    &mut q[p * dim..(p + 1) * dim],
+                    &mut k[p * kv_dim..(p + 1) * kv_dim],
+                    &mut v[p * kv_dim..(p + 1) * kv_dim],
+                    cache,
+                );
+            }
+            for p in 0..n {
+                self.attend(
+                    li,
+                    pos0 + p,
+                    &q[p * dim..(p + 1) * dim],
+                    cache,
+                    &mut scores,
+                    &mut att[p * dim..(p + 1) * dim],
+                );
+            }
+            match path {
+                Path::Mixed(_) => mm(&l.wo, &att, None, n, Path::Reference, &mut o),
+                _ => mm(&l.wo, &att, quant(&att).as_deref(), n, path, &mut o),
+            }
+            for (a, b) in x.iter_mut().zip(&o) {
+                *a += b;
+            }
+            for p in 0..n {
+                rmsnorm(
+                    &x[p * dim..(p + 1) * dim],
+                    &l.ffn_norm,
+                    c.rms_eps,
+                    &mut h[p * dim..(p + 1) * dim],
+                );
+            }
+            let hq = quant(&h);
+            mm(&l.w_gate, &h, hq.as_deref(), n, path, &mut gate);
+            mm(&l.w_up, &h, hq.as_deref(), n, path, &mut up);
+            for (g, u) in gate.iter_mut().zip(&up) {
+                *g = *g / (1.0 + (-*g).exp()) * u;
+            }
+            mm(&l.w_down, &gate, quant(&gate).as_deref(), n, path, &mut o);
+            for (a, b) in x.iter_mut().zip(&o) {
+                *a += b;
+            }
+        }
+        for row in x.chunks_mut(dim) {
+            let raw = row.to_vec();
+            rmsnorm(&raw, &self.out_norm, c.rms_eps, row);
+        }
+        cache.len += n;
+        Ok(x)
     }
 
     /// Weight bytes held in RAM.
@@ -614,11 +1102,72 @@ impl Qwen2Model {
         n
     }
 
+    /// The LM head: `output.weight`, or the embedding when they are tied.
+    fn head(&self) -> &Matrix {
+        match (&self.output, &self.embd) {
+            (Some(m), _) | (None, Embedding::Resident(m)) => m,
+            (None, Embedding::OnDisk { .. }) => {
+                unreachable!(
+                    "stream_embedding refuses a tied head, so the embedding stays resident"
+                )
+            }
+        }
+    }
+
+    /// Whether the token embedding is read from the file per token.
+    pub fn embedding_on_disk(&self) -> bool {
+        matches!(self.embd, Embedding::OnDisk { .. })
+    }
+
+    /// Moves the token embedding out of RAM: from now on each token reads its one row from
+    /// `src` (the same GGUF file `g` was parsed from). Lossless: rows decode with the same code,
+    /// so logits are bit-identical. Refused when the LM head is tied to the embedding, because
+    /// the head reads every row on every token. Returns the bytes freed.
+    pub fn stream_embedding<R: Read + Seek + Send + 'static>(
+        &mut self,
+        g: &GgufFile,
+        src: R,
+    ) -> Result<usize, String> {
+        if self.output.is_none() {
+            return Err("the LM head is tied to the embedding; it must stay in RAM".into());
+        }
+        let Embedding::Resident(m) = &self.embd else {
+            return Ok(0);
+        };
+        let t = g
+            .tensor("token_embd.weight")
+            .ok_or("missing tensor token_embd.weight")?;
+        let (rows, cols) = (m.rows(), m.cols());
+        let row_bytes = match t.ggml_type {
+            GgmlType::Q4_0 => cols / 32 * Q4_0_BLOCK_BYTES as usize,
+            GgmlType::Q8_0 => cols / 32 * Q8_0_BLOCK_BYTES as usize,
+            GgmlType::F32 => cols * 4,
+            _ => return Err("unsupported embedding type".into()),
+        };
+        let start = g
+            .data_offset
+            .checked_add(t.offset)
+            .ok_or("embedding offset overflow")?;
+        let freed = m.resident_bytes();
+        self.embd = Embedding::OnDisk {
+            src: Mutex::new(Box::new(src)),
+            start,
+            ty: t.ggml_type,
+            rows,
+            cols,
+            row_bytes,
+        };
+        Ok(freed)
+    }
+
     pub fn new_cache(&self, max_len: usize) -> KvCache {
         let kv = self.cfg.n_kv_head * self.cfg.head_dim * max_len;
         KvCache {
             k: vec![vec![0.0; kv]; self.cfg.n_layer],
             v: vec![vec![0.0; kv]; self.cfg.n_layer],
+            prefix: None,
+            kv_dim: self.cfg.n_kv_head * self.cfg.head_dim,
+            base: 0,
             max_len,
             len: 0,
         }
@@ -651,8 +1200,8 @@ impl Qwen2Model {
 
     /// Runs one token and returns the normalized hidden state that feeds the LM head, without
     /// computing any logit. `observe(layer, site, x)` sees, and may change, the input of the four
-    /// activation sites (0 attention q/k/v, 1 attn_output, 2 ffn_gate/ffn_up, 3 ffn_down), the
-    /// residual stream after each layer (4) and the attention weights of each head (5).
+    /// activation sites (0 attention q/k/v, 1 attn_output, 2 ffn_gate/ffn_up, 3 ffn_down) and the
+    /// residual stream after each layer (4).
     pub fn forward_hidden<'s>(
         &'s self,
         token: usize,
@@ -714,14 +1263,17 @@ impl Qwen2Model {
         let x = self.hidden_impl(token, cache, path, &mut probe, pool, None)?;
         let logits = self.head_logits(&x, path, pool)?;
         if let Some(p) = probe {
-            Self::probe_site(self.output.as_ref().unwrap_or(&self.embd), &x, 7, p);
+            Self::probe_site(self.head(), &x, 7, p);
         }
         Ok(logits)
     }
 
-    /// The token embedding table.
-    pub fn embedding(&self) -> &Matrix {
-        &self.embd
+    /// The token embedding table, when it is in RAM.
+    pub fn embedding(&self) -> Option<&Matrix> {
+        match &self.embd {
+            Embedding::Resident(m) => Some(m),
+            Embedding::OnDisk { .. } => None,
+        }
     }
 
     /// Every logit for a hidden state of [`Self::forward_hidden`].
@@ -737,7 +1289,7 @@ impl Qwen2Model {
         if x.len() != self.cfg.dim {
             return Err("wrong hidden size".into());
         }
-        let head = self.output.as_ref().unwrap_or(&self.embd);
+        let head = self.head();
         let mut logits = vec![0.0f32; self.cfg.vocab];
         match pool {
             Some(pl) => pl.matvec(head, x, None, path, &mut logits),
@@ -771,10 +1323,8 @@ impl Qwen2Model {
         }
         let pos = cache.len;
         let kv_dim = c.n_kv_head * c.head_dim;
-        let group = c.n_head / c.n_kv_head;
-        let scale = 1.0 / (c.head_dim as f32).sqrt();
         let mut x = vec![0.0f32; c.dim];
-        self.embd.row(token, &mut x);
+        self.embd.row(token, &mut x)?;
         let mut h = vec![0.0f32; c.dim];
         let mut q = vec![0.0f32; c.dim];
         let mut k = vec![0.0f32; kv_dim];
@@ -802,49 +1352,8 @@ impl Qwen2Model {
                 Self::probe_site(&l.wk, &h, 1, p);
                 Self::probe_site(&l.wv, &h, 2, p);
             }
-            for (a, b) in q.iter_mut().zip(&l.bq) {
-                *a += b;
-            }
-            for (a, b) in k.iter_mut().zip(&l.bk) {
-                *a += b;
-            }
-            for (a, b) in v.iter_mut().zip(&l.bv) {
-                *a += b;
-            }
-            self.rope(&mut q, c.n_head, pos);
-            self.rope(&mut k, c.n_kv_head, pos);
-            cache.k[li][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&k);
-            cache.v[li][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&v);
-            for hh in 0..c.n_head {
-                let kvh = hh / group;
-                let qh = &q[hh * c.head_dim..(hh + 1) * c.head_dim];
-                let mut max = f32::NEG_INFINITY;
-                for (t, s) in scores.iter_mut().enumerate() {
-                    let kt = &cache.k[li][t * kv_dim + kvh * c.head_dim..][..c.head_dim];
-                    *s = qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale;
-                    max = max.max(*s);
-                }
-                let mut sum = 0.0f32;
-                for s in scores.iter_mut() {
-                    *s = (*s - max).exp();
-                    sum += *s;
-                }
-                for s in scores.iter_mut() {
-                    *s /= sum;
-                }
-                if let Some(f) = observe.as_deref_mut() {
-                    f(li, 5, &mut scores);
-                }
-                let out = &mut att[hh * c.head_dim..(hh + 1) * c.head_dim];
-                out.fill(0.0);
-                for (t, s) in scores.iter().enumerate() {
-                    let p = *s;
-                    let vt = &cache.v[li][t * kv_dim + kvh * c.head_dim..][..c.head_dim];
-                    for (a, b) in out.iter_mut().zip(vt) {
-                        *a += p * b;
-                    }
-                }
-            }
+            self.qkv_post(li, pos, &mut q, &mut k, &mut v, cache);
+            self.attend(li, pos, &q, cache, &mut scores, &mut att);
             if let Some(f) = observe.as_deref_mut() {
                 f(li, 1, &mut att);
             }
@@ -1579,6 +2088,70 @@ mod tests {
     }
 
     #[test]
+    fn prefill_is_bit_exact_with_token_by_token_forward() {
+        let (m, _) = load_tiny();
+        let b = CpuSwarBackend;
+        let toks = [3usize, 4, 5, 6, 7, 1, 2];
+        for path in [Path::Reference, Path::Optimized(&b), Path::Mixed(&b)] {
+            // Token by token.
+            let mut c1 = m.new_cache(10);
+            let mut last = Vec::new();
+            for t in toks {
+                last = m.forward(t, &mut c1, path).unwrap();
+            }
+            let next1 = m.forward(2, &mut c1, path).unwrap();
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            // One batch, spawned threads and pool; also split in two batches.
+            let mut c2 = m.new_cache(10);
+            let pre = m.prefill(&toks, &mut c2, path, None).unwrap();
+            assert_eq!(bits(&pre), bits(&last));
+            assert_eq!(c2.len, toks.len());
+            for li in 0..m.cfg.n_layer {
+                assert_eq!(bits(&c1.k[li][..7 * 32]), bits(&c2.k[li][..7 * 32]));
+                assert_eq!(bits(&c1.v[li][..7 * 32]), bits(&c2.v[li][..7 * 32]));
+            }
+            assert_eq!(bits(&m.forward(2, &mut c2, path).unwrap()), bits(&next1));
+            with_pool(3, |pool| {
+                let mut c3 = m.new_cache(10);
+                m.prefill(&toks[..3], &mut c3, path, Some(pool)).unwrap();
+                let pre3 = m.prefill(&toks[3..], &mut c3, path, Some(pool)).unwrap();
+                assert_eq!(bits(&pre3), bits(&last));
+            });
+        }
+    }
+
+    #[test]
+    fn prefill_rejects_bad_batches() {
+        let (m, _) = load_tiny();
+        let mut c = m.new_cache(4);
+        assert!(m.prefill(&[], &mut c, Path::Reference, None).is_err());
+        assert!(m.prefill(&[1, 96], &mut c, Path::Reference, None).is_err());
+        assert!(
+            m.prefill(&[1, 2, 3, 4, 5], &mut c, Path::Reference, None)
+                .is_err()
+        );
+        assert_eq!(c.len, 0);
+    }
+
+    #[test]
+    fn matmul_of_n_inputs_equals_n_matvecs() {
+        let (m, _) = load_tiny();
+        let b = CpuSwarBackend;
+        let mut rng = Rng(8);
+        let xs: Vec<f32> = (0..3 * 64).map(|_| rng.f()).collect();
+        let w = &m.layers[0].w_gate; // 128 x 64
+        for path in [Path::Reference, Path::Optimized(&b)] {
+            let mut batched = vec![0.0f32; 3 * 128];
+            w.matmul(&xs, None, 3, path, &mut batched);
+            for p in 0..3 {
+                let mut one = vec![0.0f32; 128];
+                w.matvec(&xs[p * 64..(p + 1) * 64], None, path, &mut one);
+                assert_eq!(one, batched[p * 128..(p + 1) * 128]);
+            }
+        }
+    }
+
+    #[test]
     fn pool_matvec_splits_large_matrices_exactly() {
         // 1300 rows > the 512-row serial cutoff, with a row count that does not divide evenly.
         let mut rng = Rng(4);
@@ -1592,6 +2165,15 @@ mod tests {
             let mut b = vec![0.0f32; rows];
             pool.matvec(&m, &x, None, Path::Reference, &mut b);
             assert_eq!(a, b);
+            // Three inputs at once, split over the workers, equal three single matvecs.
+            let xs: Vec<f32> = x.iter().chain(&x).chain(&x).map(|v| v * 0.5).collect();
+            let mut many = vec![0.0f32; 3 * rows];
+            pool.matmul(&m, &xs, None, 3, Path::Reference, &mut many);
+            let mut one = vec![0.0f32; rows];
+            m.matvec(&xs[..cols], None, Path::Reference, &mut one);
+            for p in 0..3 {
+                assert_eq!(one, many[p * rows..(p + 1) * rows]);
+            }
         });
     }
 
@@ -1660,7 +2242,7 @@ mod tests {
         assert!(lean.forward(3, &mut lean.new_cache(1), path).is_err());
         let dirs = directions(&states(&lean, &[3, 4, 5, 6], path).unwrap(), 2);
         let (src, rows, cols) = FileRows::open(&g, std::fs::File::open(&file).unwrap()).unwrap();
-        let head = LeanHead::build(src, rows, cols, lean.embedding(), dirs).unwrap();
+        let head = LeanHead::build(src, rows, cols, lean.embedding().unwrap(), dirs).unwrap();
         for first in 0..rows {
             let (mut c1, mut c2) = (ram.new_cache(12), lean.new_cache(12));
             let (mut a, mut t) = (first, first);
@@ -1744,6 +2326,118 @@ mod tests {
         let s = std::fs::read_to_string("/proc/self/status").ok()?;
         let line = s.lines().find(|l| l.starts_with("VmHWM:"))?;
         line.split_whitespace().nth(1)?.parse().ok()
+    }
+
+    #[test]
+    fn embedding_on_disk_is_bit_exact_and_frees_its_bytes() {
+        let bytes = tiny_model();
+        let lim = GgufLimits::default();
+        let mut r = Cursor::new(bytes.clone());
+        let g = GgufFile::read_header(&mut r, &lim).unwrap();
+        let resident = Qwen2Model::load(&g, &mut r, &lim).unwrap();
+        let mut disk = Qwen2Model::load(&g, &mut Cursor::new(bytes.clone()), &lim).unwrap();
+        let before = disk.resident_bytes();
+        let freed = disk.stream_embedding(&g, Cursor::new(bytes)).unwrap();
+        assert!(disk.embedding_on_disk());
+        assert_eq!(freed, 96 * 64 / 32 * 18);
+        assert_eq!(disk.resident_bytes(), before - freed);
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let be = CpuSwarBackend;
+        for path in [Path::Reference, Path::Optimized(&be)] {
+            let (mut c1, mut c2) = (resident.new_cache(8), disk.new_cache(8));
+            for t in [3usize, 95, 0, 41] {
+                let a = resident.forward(t, &mut c1, path).unwrap();
+                let b = disk.forward(t, &mut c2, path).unwrap();
+                assert_eq!(bits(&a), bits(&b));
+            }
+            let a = resident.prefill(&[7, 8, 9], &mut c1, path, None).unwrap();
+            let b = disk.prefill(&[7, 8, 9], &mut c2, path, None).unwrap();
+            assert_eq!(bits(&a), bits(&b));
+        }
+        // Out of range and a second call.
+        assert!(
+            disk.forward(96, &mut disk.new_cache(2), Path::Reference)
+                .is_err()
+        );
+        assert_eq!(
+            disk.stream_embedding(&g, Cursor::new(Vec::new())).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn embedding_on_disk_refuses_a_tied_head_and_reports_read_errors() {
+        let bytes = tiny_model();
+        let lim = GgufLimits::default();
+        let mut r = Cursor::new(bytes.clone());
+        let g = GgufFile::read_header(&mut r, &lim).unwrap();
+        let mut m = Qwen2Model::load(&g, &mut r, &lim).unwrap();
+        let head = m.output.take();
+        assert!(m.stream_embedding(&g, Cursor::new(bytes)).is_err());
+        assert!(!m.embedding_on_disk());
+        m.output = head;
+        // A source that is too short gives an error, not a panic or garbage.
+        m.stream_embedding(&g, Cursor::new(vec![0u8; 16])).unwrap();
+        let mut c = m.new_cache(2);
+        assert!(m.forward(1, &mut c, Path::Reference).is_err());
+        assert!(m.prefill(&[1], &mut c, Path::Reference, None).is_err());
+    }
+
+    #[test]
+    fn shared_prefix_cache_is_bit_exact_and_stores_the_prefix_once() {
+        let (m, _) = load_tiny();
+        let be = CpuSwarBackend;
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let prompt = [5usize, 17, 33, 2, 64, 90, 11];
+        let tails: [&[usize]; 3] = [&[1, 2, 3], &[40], &[95, 0, 7, 8]];
+        for path in [Path::Reference, Path::Optimized(&be)] {
+            let mut shared = m.new_cache(prompt.len());
+            m.prefill(&prompt, &mut shared, path, None).unwrap();
+            let shared = Arc::new(shared);
+            for tail in tails {
+                let mut private = m.new_cache(prompt.len() + tail.len());
+                m.prefill(&prompt, &mut private, path, None).unwrap();
+                let mut forked = KvCache::fork(&shared, tail.len()).unwrap();
+                assert_eq!(forked.len, prompt.len());
+                for t in tail {
+                    let a = m.forward(*t, &mut private, path).unwrap();
+                    let b = m.forward(*t, &mut forked, path).unwrap();
+                    assert_eq!(bits(&a), bits(&b));
+                }
+                // Full: the fork has room for exactly its tail.
+                assert!(m.forward(1, &mut forked, path).is_err());
+                // Only the tail is stored in the fork.
+                assert_eq!(
+                    forked.own_bytes() * prompt.len(),
+                    shared.own_bytes() * tail.len()
+                );
+            }
+            // Batched prefill on a fork, and a fork of a fork.
+            let mut f1 = KvCache::fork(&shared, 3).unwrap();
+            let mut p1 = m.new_cache(prompt.len() + 3);
+            m.prefill(&prompt, &mut p1, path, None).unwrap();
+            let a = m.prefill(&[9, 10], &mut p1, path, None).unwrap();
+            let b = m.prefill(&[9, 10], &mut f1, path, None).unwrap();
+            assert_eq!(bits(&a), bits(&b));
+            let f1 = Arc::new(f1);
+            let mut f2 = KvCache::fork(&f1, 2).unwrap();
+            let a = m.forward(44, &mut p1, path).unwrap();
+            let b = m.forward(44, &mut f2, path).unwrap();
+            assert_eq!(bits(&a), bits(&b));
+        }
+        // An empty prefix and a zero-length fork.
+        let empty = Arc::new(m.new_cache(0));
+        let mut f = KvCache::fork(&empty, 2).unwrap();
+        let mut p = m.new_cache(2);
+        assert_eq!(
+            bits(&m.forward(3, &mut f, Path::Reference).unwrap()),
+            bits(&m.forward(3, &mut p, Path::Reference).unwrap())
+        );
+        let mut z = KvCache::fork(&empty, 0).unwrap();
+        assert_eq!(z.own_bytes(), 0);
+        assert!(m.forward(3, &mut z, Path::Reference).is_err());
+        assert!(KvCache::fork(&empty, usize::MAX).is_err());
+        assert!(KvCache::fork(&empty, KvCache::MAX_POSITIONS + 1).is_err());
     }
 
     /// Real model run: `models/real.gguf` (Qwen2.5-0.5B-Instruct Q4_0) in the workspace root.
@@ -1963,6 +2657,48 @@ mod tests {
             100.0 * (pool_tps / spawn_tps - 1.0)
         );
         println!("{ab}");
+        // Prefill A/B in the same run: every prompt joined into one long prompt, optimized path
+        // on the pool, one token per step vs batches of 64 tokens. Final logits must match bit
+        // for bit.
+        let long_ids = tok.encode(&prompts.join(" ")).unwrap();
+        let (step_tps, batch_tps, same_logits) = with_pool(0, |pool| {
+            let path = Path::Optimized(&backend);
+            let mut c1 = m.new_cache(long_ids.len());
+            let t1 = std::time::Instant::now();
+            let mut last1 = Vec::new();
+            for t in &long_ids {
+                last1 = m.forward_pooled(*t, &mut c1, path, pool).unwrap();
+            }
+            let step_tps = long_ids.len() as f64 / t1.elapsed().as_secs_f64();
+            let mut c2 = m.new_cache(long_ids.len());
+            let t2 = std::time::Instant::now();
+            let mut last2 = Vec::new();
+            for chunk in long_ids.chunks(64) {
+                last2 = m.prefill(chunk, &mut c2, path, Some(pool)).unwrap();
+            }
+            let batch_tps = long_ids.len() as f64 / t2.elapsed().as_secs_f64();
+            let same = last1
+                .iter()
+                .zip(&last2)
+                .all(|(a, b)| a.to_bits() == b.to_bits());
+            (step_tps, batch_tps, same)
+        });
+        assert!(
+            same_logits,
+            "batched prefill must match token-by-token logits bit for bit"
+        );
+        let weight_mib = m.resident_bytes() as f64 / (1024.0 * 1024.0);
+        let prefill = format!(
+            "\n## Prefill: one token per step vs batches of 64 (same run, {} prompt tokens, optimized path, pool)\n\n\
+             | Mode | tok/s | Weight MiB read per prompt token |\n|---|---|---|\n\
+             | One token per step | {step_tps:.2} | {weight_mib:.1} |\n\
+             | Batches of 64 | {batch_tps:.2} ({:+.1}%) | {:.1} |\n\
+             | Final logits bit-identical | {same_logits} | |\n",
+            long_ids.len(),
+            100.0 * (batch_tps / step_tps - 1.0),
+            weight_mib / long_ids.len().min(64) as f64,
+        );
+        println!("{prefill}");
         let mut sites = String::new();
         for (i, name) in PROBE_SITES.iter().enumerate() {
             let rel = (probe_ref.site_err2[i] / probe_ref.site_ref2[i].max(1e-30)).sqrt();
@@ -2013,8 +2749,8 @@ mod tests {
              | Load time | {load_secs:.2} s |\n\
              | Threads | {} |\n\n\
              | Prompt | Reference continuation | Parity |\n|---|---|---|\n{rows}\n\
-             Not covered yet: an independent reference implementation (e.g. llama.cpp), batched prefill, \
-             `I2_S`/BitNet weights and MoE expert offloading.\n",
+             The llama.cpp comparison is appended below by its own CI step. Not covered yet: \
+             `I2_S`/BitNet weights, MoE expert offloading and a smaller KV cache format.\n",
             prompts.len(),
             miss_margins.iter().filter(|m| **m < 0.25).count(),
             miss_margins.iter().filter(|m| **m < 1.0).count(),
@@ -2040,7 +2776,132 @@ mod tests {
             pos as f64 / mix_secs.max(1e-9),
         );
         println!("{mixed}");
-        let report = format!("{report}{mixed}{ab}{diagnostics}");
+        // Token embedding read from the file per token, same run. Lossless, so the logits of the
+        // A/B sequences must match bit for bit; resident weights and VmRSS drop by the table.
+        let vm_rss_kib = || -> Option<u64> {
+            let s = std::fs::read_to_string("/proc/self/status").ok()?;
+            let line = s.lines().find(|l| l.starts_with("VmRSS:"))?;
+            line.split_whitespace().nth(1)?.parse().ok()
+        };
+        let run_ab = |m: &Qwen2Model| -> (u64, f64) {
+            with_pool(0, |pool| {
+                let path = Path::Optimized(&backend);
+                let mut hash = 0xcbf2_9ce4_8422_2325u64;
+                let t0 = std::time::Instant::now();
+                for ids in &ab_seqs {
+                    let mut c = m.new_cache(ids.len());
+                    for t in ids {
+                        for v in m.forward_pooled(*t, &mut c, path, pool).unwrap() {
+                            hash = (hash ^ u64::from(v.to_bits())).wrapping_mul(0x0100_0000_01b3);
+                        }
+                    }
+                }
+                (hash, ab_tokens as f64 / t0.elapsed().as_secs_f64())
+            })
+        };
+        let (w_before, rss_before) = (m.resident_bytes(), vm_rss_kib());
+        let (hash_res, tps_res) = run_ab(&m);
+        let mut m = m;
+        let freed = m
+            .stream_embedding(
+                &g,
+                std::fs::File::open(root.join("models/real.gguf")).unwrap(),
+            )
+            .unwrap();
+        let rss_after = vm_rss_kib();
+        let (hash_disk, tps_disk) = run_ab(&m);
+        assert_eq!(
+            hash_res, hash_disk,
+            "embedding on disk must give bit-identical logits"
+        );
+        let mib = |b: usize| b as f64 / (1024.0 * 1024.0);
+        let kmib =
+            |k: Option<u64>| k.map_or("n/a".to_string(), |k| format!("{:.0}", k as f64 / 1024.0));
+        let embd_section = format!(
+            "\n## Token embedding kept in the file (same run, {ab_tokens} tokens, optimized path, pool)\n\n\
+             | Metric | In RAM | Read per token from the file |\n|---|---|---|\n\
+             | Weights resident | {:.1} MiB | {:.1} MiB (−{:.1} MiB) |\n\
+             | VmRSS of the test process | {} MiB | {} MiB |\n\
+             | Decode tok/s | {tps_res:.2} | {tps_disk:.2} |\n\
+             | Logits bit-identical | | {} |\n",
+            mib(w_before),
+            mib(m.resident_bytes()),
+            mib(freed),
+            kmib(rss_before),
+            kmib(rss_after),
+            hash_res == hash_disk,
+        );
+        println!("{embd_section}");
+        // Shared prompt prefix, same run: N sequences continue one long prompt. Private caches
+        // each prefill the prompt and keep their own copy; forks of one shared cache prefill it
+        // once and keep only their tails. Lossless: tail logits must match bit for bit.
+        let plen = long_ids.len().min(128);
+        let prefix_ids = &long_ids[..plen];
+        let tails: Vec<&[usize]> = ab_seqs
+            .iter()
+            .take(4)
+            .map(|s| &s[..s.len().min(8)])
+            .collect();
+        let tail_tokens: usize = tails.iter().map(|t| t.len()).sum();
+        let (priv_hash, priv_bytes, priv_secs, sh_hash, sh_bytes, sh_secs) = with_pool(0, |pool| {
+            let path = Path::Optimized(&backend);
+            let hash_into = |h: &mut u64, v: Vec<f32>| {
+                for x in v {
+                    *h = (*h ^ u64::from(x.to_bits())).wrapping_mul(0x0100_0000_01b3);
+                }
+            };
+            let t0 = std::time::Instant::now();
+            let (mut ph, mut pb) = (0xcbf2_9ce4_8422_2325u64, 0usize);
+            for tail in &tails {
+                let mut c = m.new_cache(plen + tail.len());
+                for chunk in prefix_ids.chunks(64) {
+                    m.prefill(chunk, &mut c, path, Some(pool)).unwrap();
+                }
+                for t in *tail {
+                    hash_into(&mut ph, m.forward_pooled(*t, &mut c, path, pool).unwrap());
+                }
+                pb += c.own_bytes();
+            }
+            let ps = t0.elapsed().as_secs_f64();
+            let t1 = std::time::Instant::now();
+            let mut shared = m.new_cache(plen);
+            for chunk in prefix_ids.chunks(64) {
+                m.prefill(chunk, &mut shared, path, Some(pool)).unwrap();
+            }
+            let shared = Arc::new(shared);
+            let (mut sh, mut sb) = (0xcbf2_9ce4_8422_2325u64, shared.own_bytes());
+            for tail in &tails {
+                let mut c = KvCache::fork(&shared, tail.len()).unwrap();
+                for t in *tail {
+                    hash_into(&mut sh, m.forward_pooled(*t, &mut c, path, pool).unwrap());
+                }
+                sb += c.own_bytes();
+            }
+            (ph, pb, ps, sh, sb, t1.elapsed().as_secs_f64())
+        });
+        assert_eq!(
+            priv_hash, sh_hash,
+            "shared-prefix caches must give bit-identical logits"
+        );
+        let prefix_section = format!(
+            "\n## Shared prompt prefix in the KV cache (same run, {} sequences, {plen}-token prefix, {tail_tokens} tail tokens, optimized path, pool)\n\n\
+             | Metric | Private caches | One shared prefix + private tails |\n|---|---|---|\n\
+             | KV cache bytes | {:.2} MiB | {:.2} MiB ({:.1}× less) |\n\
+             | Wall time (prefill + tails) | {priv_secs:.2} s | {sh_secs:.2} s |\n\
+             | Tail logits bit-identical | | {} |\n\
+             KV per position for this model: {} bytes (f32, {} layers × K and V × {} values).\n",
+            tails.len(),
+            mib(priv_bytes),
+            mib(sh_bytes),
+            priv_bytes as f64 / sh_bytes.max(1) as f64,
+            priv_hash == sh_hash,
+            m.cfg.n_layer * 2 * m.cfg.n_kv_head * m.cfg.head_dim * 4,
+            m.cfg.n_layer,
+            m.cfg.n_kv_head * m.cfg.head_dim,
+        );
+        println!("{prefix_section}");
+        let report =
+            format!("{report}{mixed}{ab}{prefill}{embd_section}{prefix_section}{diagnostics}");
         std::fs::write(root.join("tensor_benchmark_report.md"), &report).unwrap();
         println!("{report}");
         assert!(

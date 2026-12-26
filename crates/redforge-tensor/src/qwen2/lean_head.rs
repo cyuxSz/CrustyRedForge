@@ -160,6 +160,21 @@ fn threads() -> usize {
         .min(16)
 }
 
+/// Splits `out` into one run of rows per core and calls `f(first_row, run)` on each.
+fn par_runs(out: &mut [f32], f: impl Fn(usize, &mut [f32]) + Sync) {
+    let chunk = out.len().div_ceil(threads());
+    if out.len() < 512 || chunk == out.len() {
+        f(0, out);
+        return;
+    }
+    std::thread::scope(|s| {
+        for (i, part) in out.chunks_mut(chunk).enumerate() {
+            let f = &f;
+            s.spawn(move || f(i * chunk, part));
+        }
+    });
+}
+
 fn up(v: f64) -> f32 {
     ((v * (1.0 + 1e-6)) as f32).next_up()
 }
@@ -249,13 +264,13 @@ fn describe_row(raw: &[u8], sketch: &[Q4Block], dirs: &[Vec<f32>]) -> Result<Row
 
 impl<'a, S: RowSource> LeanHead<'a, S> {
     /// Reads the head once, in small chunks, and keeps `k + 8` bytes per row (`k = dirs.len()`).
-    /// `embd` is used as the sketch when it is `Q4_0` of the same shape; otherwise a `Q4_0`
+    /// `embd` is used as the sketch when it is in RAM and `Q4_0` of the same shape; otherwise a `Q4_0`
     /// sketch is built from the head.
     pub fn build(
         source: S,
         rows: usize,
         cols: usize,
-        embd: &'a Matrix,
+        embd: impl Into<Option<&'a Matrix>>,
         dirs: Vec<Vec<f32>>,
     ) -> Result<Self, String> {
         if rows == 0 || cols == 0 || !cols.is_multiple_of(32) {
@@ -278,12 +293,12 @@ impl<'a, S: RowSource> LeanHead<'a, S> {
             .take(256)
             .collect();
         let bpr = cols / 32;
-        let twin = match embd {
-            Matrix::Q4_0 {
+        let twin = match embd.into() {
+            Some(Matrix::Q4_0 {
                 rows: r,
                 cols: c,
                 blocks,
-            } if (*r, *c) == (rows, cols) => Some(blocks.as_slice()),
+            }) if (*r, *c) == (rows, cols) => Some(blocks.as_slice()),
             _ => None,
         };
         const CHUNK: usize = 256;
@@ -398,7 +413,7 @@ impl<'a, S: RowSource> LeanHead<'a, S> {
         let wide: Vec<WideBlock> = widen(xq);
         let (bpr, k) = (self.cols / 32, self.dirs.len());
         let mut ub = vec![0f32; self.rows];
-        super::par_rows(&mut ub, |start, part| {
+        par_runs(&mut ub, |start, part| {
             for (o, i) in part.iter_mut().zip(start..) {
                 let coarse = q4_wide_dot(&self.sketch[i * bpr..(i + 1) * bpr], &wide);
                 let mut p = 0f64;
@@ -452,7 +467,7 @@ impl<'a, S: RowSource> LeanHead<'a, S> {
         let rb = self.cols / 32 * RB;
         let mut out = vec![0f32; self.rows];
         let failed = std::sync::Mutex::new(None);
-        super::par_rows(&mut out, |start, part| {
+        par_runs(&mut out, |start, part| {
             let mut buf = vec![0u8; 256 * rb];
             for (ci, c) in part.chunks_mut(256).enumerate() {
                 let b = &mut buf[..c.len() * rb];
