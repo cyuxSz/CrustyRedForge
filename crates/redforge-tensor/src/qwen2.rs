@@ -21,6 +21,7 @@ use crate::{ComputeBackend, Q4Block, Q8Block, f16_to_f32, q8_0_row_dot};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod exact_study;
@@ -351,14 +352,42 @@ struct Job<'s> {
 /// instead of spawning threads (measured on a 4-core box: ~80 µs per 4-thread spawn, and a
 /// Qwen2.5-0.5B token runs 169 matmuls; +20% tok/s in the same CI run). Safe Rust: workers
 /// borrow the weights for the scope of [`with_pool`] and get the input as a shared copy.
+///
+/// The calling thread is one of the threads: it computes the last share of the rows itself. Waiting
+/// sides look at their channel for a few microseconds before they sleep, because the next matmul
+/// of the same token is usually that close and waking a sleeping thread costs more than that.
 pub struct Pool<'s> {
     jobs: Vec<mpsc::Sender<Job<'s>>>,
     done: mpsc::Receiver<(usize, Vec<f32>)>,
+    spin: Duration,
+}
+
+/// How long a pool thread looks for work before it sleeps, unless told otherwise.
+pub const POOL_SPIN: Duration = Duration::from_micros(50);
+
+/// `recv` that polls for up to `spin` before it blocks.
+fn recv_spinning<T>(rx: &mpsc::Receiver<T>, spin: Duration) -> Option<T> {
+    if !spin.is_zero() {
+        let start = Instant::now();
+        loop {
+            for _ in 0..32 {
+                match rx.try_recv() {
+                    Ok(v) => return Some(v),
+                    Err(mpsc::TryRecvError::Disconnected) => return None,
+                    Err(mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
+                }
+            }
+            if start.elapsed() >= spin {
+                break;
+            }
+        }
+    }
+    rx.recv().ok()
 }
 
 impl<'s> Pool<'s> {
     pub fn threads(&self) -> usize {
-        self.jobs.len()
+        self.jobs.len() + 1
     }
 
     /// `out = W · x`, rows split across the workers (serial below 512 rows).
@@ -408,12 +437,12 @@ impl<'s> Pool<'s> {
         };
         let rows = m.rows();
         let mut by_row = vec![0.0f32; rows * n];
-        if rows < 512 || self.jobs.len() <= 1 {
+        if rows < 512 || self.jobs.is_empty() {
             m.rows_dots(0, xs, xqs, n, path, &mut by_row);
         } else {
             let x: Arc<[f32]> = Arc::from(xs);
             let xq: Arc<[Q8Block]> = Arc::from(xqs);
-            let chunk = rows.div_ceil(self.jobs.len());
+            let chunk = rows.div_ceil(self.threads());
             let mut sent = 0;
             for (i, tx) in self.jobs.iter().enumerate() {
                 let start = i * chunk;
@@ -433,9 +462,11 @@ impl<'s> Pool<'s> {
                     sent += 1;
                 }
             }
-            let mut filled = 0;
+            let own = (self.jobs.len() * chunk).min(rows);
+            m.rows_dots(own, xs, xqs, n, path, &mut by_row[own * n..]);
+            let mut filled = (rows - own) * n;
             for _ in 0..sent {
-                if let Ok((start, vals)) = self.done.recv() {
+                if let Some((start, vals)) = recv_spinning(&self.done, self.spin) {
                     filled += vals.len();
                     by_row[start * n..start * n + vals.len()].copy_from_slice(&vals);
                 }
@@ -453,8 +484,14 @@ impl<'s> Pool<'s> {
     }
 }
 
-/// Runs `f` with `threads` persistent workers (0 = one per available core, at most 16).
+/// Runs `f` with a pool of `threads` threads, the caller included (0 = one per available core, at
+/// most 16).
 pub fn with_pool<'s, R>(threads: usize, f: impl FnOnce(&Pool<'s>) -> R) -> R {
+    with_pool_spin(threads, POOL_SPIN, f)
+}
+
+/// [`with_pool`] with its own polling time; zero sleeps at once, as an idle machine prefers.
+pub fn with_pool_spin<'s, R>(threads: usize, spin: Duration, f: impl FnOnce(&Pool<'s>) -> R) -> R {
     let threads = if threads == 0 {
         std::thread::available_parallelism()
             .map(|t| t.get())
@@ -466,11 +503,11 @@ pub fn with_pool<'s, R>(threads: usize, f: impl FnOnce(&Pool<'s>) -> R) -> R {
     std::thread::scope(|s| {
         let (done_tx, done_rx) = mpsc::channel();
         let mut jobs = Vec::with_capacity(threads);
-        for _ in 0..threads {
+        for _ in 1..threads {
             let (tx, rx) = mpsc::channel::<Job<'s>>();
             let done_tx = done_tx.clone();
             s.spawn(move || {
-                while let Ok(job) = rx.recv() {
+                while let Some(job) = recv_spinning(&rx, spin) {
                     let mut vals = vec![0.0f32; (job.end - job.start) * job.n];
                     job.m
                         .get()
@@ -486,6 +523,7 @@ pub fn with_pool<'s, R>(threads: usize, f: impl FnOnce(&Pool<'s>) -> R) -> R {
         let pool = Pool {
             jobs,
             done: done_rx,
+            spin,
         };
         f(&pool)
     })

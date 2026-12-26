@@ -47,6 +47,12 @@ for round in 1 2 3; do
   run "lean-$round" --every 5 --head lean --k 8 --dirs "$tmp/dirs"
   run "lean-rows8-$round" --every 5 --head lean --kernel rows8 --k 8 --dirs "$tmp/dirs"
 done
+table "Pool threads that sleep at once (--spin 0) or poll longer" | tee -a "$report"
+for round in 1 2; do
+  for us in 0 50 200; do
+    run "ram-spin$us-$round" --every 5 --head ram --kernel rows8 --spin "$us"
+  done
+done
 table "What stays in the file" | tee -a "$report"
 for round in 1 2; do
   run "ram-embd-$round" --every 5 --head ram --embd disk --kernel rows8

@@ -2,7 +2,7 @@ name: Exact head cascade (real model, CPU)
 
 on:
   push:
-    branches: ["claude/exact-head-cascade", "claude/head-kernel", "claude/forge-join"]
+    branches: ["claude/exact-head-cascade", "claude/head-kernel", "claude/forge-join", "claude/pool-wakeups"]
   workflow_dispatch:
 
 permissions:
