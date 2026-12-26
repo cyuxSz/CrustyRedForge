@@ -87,6 +87,41 @@ fn par_rows(out: &mut [f32], f: impl Fn(usize) -> f32 + Sync) {
     });
 }
 
+/// Like [`par_rows`], for `n` outputs per row stored together: `f(r, &mut buf[r*n..(r+1)*n])`.
+fn par_chunks(buf: &mut [f32], n: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
+    let rows = buf.len() / n;
+    let threads = std::thread::available_parallelism()
+        .map(|t| t.get())
+        .unwrap_or(1)
+        .min(16);
+    if threads <= 1 || rows < 512 {
+        for (r, dst) in buf.chunks_mut(n).enumerate() {
+            f(r, dst);
+        }
+        return;
+    }
+    let chunk_rows = rows.div_ceil(threads);
+    std::thread::scope(|s| {
+        for (ci, part) in buf.chunks_mut(chunk_rows * n).enumerate() {
+            let f = &f;
+            s.spawn(move || {
+                for (j, dst) in part.chunks_mut(n).enumerate() {
+                    f(ci * chunk_rows + j, dst);
+                }
+            });
+        }
+    });
+}
+
+/// `[rows][n]` to `[n][rows]`.
+fn transpose_into(by_row: &[f32], rows: usize, n: usize, out: &mut [f32]) {
+    for r in 0..rows {
+        for p in 0..n {
+            out[p * rows + r] = by_row[r * n + p];
+        }
+    }
+}
+
 fn q8_row_dot_f64(row: &[u8], x: &[f32]) -> f64 {
     let mut acc = 0.0f64;
     for (bi, b) in row.as_chunks::<34>().0.iter().enumerate() {
@@ -229,18 +264,63 @@ impl Matrix {
         }
     }
 
-    /// `out = W · x`, rows split over freshly spawned scoped threads.
-    pub fn matvec(&self, x: &[f32], xq: Option<&[Q8Block]>, path: Path<'_>, out: &mut [f32]) {
+    /// `n` dot products of row `r`, one per input; the row stays in cache for all of them.
+    fn row_dots(
+        &self,
+        r: usize,
+        xs: &[f32],
+        xqs: &[Q8Block],
+        n: usize,
+        path: Path<'_>,
+        dst: &mut [f32],
+    ) {
+        let cols = self.cols();
+        let bpr = cols / 32;
+        for (p, d) in dst.iter_mut().enumerate().take(n) {
+            let xq = if xqs.is_empty() {
+                xqs
+            } else {
+                &xqs[p * bpr..(p + 1) * bpr]
+            };
+            *d = self.row_dot(r, &xs[p * cols..(p + 1) * cols], xq, path);
+        }
+    }
+
+    /// `out[p * rows + r] = W[r] · xs[p]` for `n` inputs stored back to back. Each weight row is
+    /// read from memory once for all `n` inputs, so weight traffic per input falls by `n`.
+    /// Rows are split over freshly spawned scoped threads.
+    pub fn matmul(
+        &self,
+        xs: &[f32],
+        xqs: Option<&[Q8Block]>,
+        n: usize,
+        path: Path<'_>,
+        out: &mut [f32],
+    ) {
         let owned;
-        let xq: &[Q8Block] = match xq {
+        let xqs: &[Q8Block] = match xqs {
             Some(q) => q,
             None if self.wants_q8(path) => {
-                owned = quantize_row_q8_0(x);
+                owned = quantize_row_q8_0(xs);
                 &owned
             }
             None => &[],
         };
-        par_rows(out, |r| self.row_dot(r, x, xq, path));
+        let rows = self.rows();
+        if n == 1 {
+            par_rows(out, |r| self.row_dot(r, xs, xqs, path));
+            return;
+        }
+        let mut by_row = vec![0.0f32; rows * n];
+        par_chunks(&mut by_row, n, |r, dst| {
+            self.row_dots(r, xs, xqs, n, path, dst)
+        });
+        transpose_into(&by_row, rows, n, out);
+    }
+
+    /// `out = W · x`.
+    pub fn matvec(&self, x: &[f32], xq: Option<&[Q8Block]>, path: Path<'_>, out: &mut [f32]) {
+        self.matmul(x, xq, 1, path, out);
     }
 
     /// Dequantized row `r` (embedding lookup).
@@ -276,11 +356,12 @@ impl Matrix {
     }
 }
 
-/// One slice of rows for a pool worker.
+/// One slice of rows for a pool worker, for `n` inputs stored back to back.
 struct Job<'s> {
     m: &'s Matrix,
     x: Arc<[f32]>,
     xq: Arc<[Q8Block]>,
+    n: usize,
     path: Path<'s>,
     start: usize,
     end: usize,
@@ -288,8 +369,8 @@ struct Job<'s> {
 
 /// Worker threads that live for a whole decode, so a matmul costs two channel hops per worker
 /// instead of spawning threads (measured on a 4-core box: ~80 µs per 4-thread spawn, and a
-/// Qwen2.5-0.5B token runs 169 matmuls). Safe Rust: workers borrow the weights for the scope of
-/// [`with_pool`] and get the input as a shared copy.
+/// Qwen2.5-0.5B token runs 169 matmuls; +20% tok/s in the same CI run). Safe Rust: workers
+/// borrow the weights for the scope of [`with_pool`] and get the input as a shared copy.
 pub struct Pool<'s> {
     jobs: Vec<mpsc::Sender<Job<'s>>>,
     done: mpsc::Receiver<(usize, Vec<f32>)>,
@@ -309,55 +390,75 @@ impl<'s> Pool<'s> {
         path: Path<'s>,
         out: &mut [f32],
     ) {
+        self.matmul(m, x, xq, 1, path, out);
+    }
+
+    /// [`Matrix::matmul`] on the pool: `out[p * rows + r] = W[r] · xs[p]`.
+    pub fn matmul(
+        &self,
+        m: &'s Matrix,
+        xs: &[f32],
+        xqs: Option<&[Q8Block]>,
+        n: usize,
+        path: Path<'s>,
+        out: &mut [f32],
+    ) {
         let owned;
-        let xq: &[Q8Block] = match xq {
+        let xqs: &[Q8Block] = match xqs {
             Some(q) => q,
             None if m.wants_q8(path) => {
-                owned = quantize_row_q8_0(x);
+                owned = quantize_row_q8_0(xs);
                 &owned
             }
             None => &[],
         };
-        let n = out.len();
-        if n < 512 || self.jobs.len() <= 1 {
-            for (r, o) in out.iter_mut().enumerate() {
-                *o = m.row_dot(r, x, xq, path);
+        let rows = m.rows();
+        let mut by_row = vec![0.0f32; rows * n];
+        if rows < 512 || self.jobs.len() <= 1 {
+            for (r, dst) in by_row.chunks_mut(n).enumerate() {
+                m.row_dots(r, xs, xqs, n, path, dst);
             }
-            return;
+        } else {
+            let x: Arc<[f32]> = Arc::from(xs);
+            let xq: Arc<[Q8Block]> = Arc::from(xqs);
+            let chunk = rows.div_ceil(self.jobs.len());
+            let mut sent = 0;
+            for (i, tx) in self.jobs.iter().enumerate() {
+                let start = i * chunk;
+                if start >= rows {
+                    break;
+                }
+                let job = Job {
+                    m,
+                    x: Arc::clone(&x),
+                    xq: Arc::clone(&xq),
+                    n,
+                    path,
+                    start,
+                    end: (start + chunk).min(rows),
+                };
+                if tx.send(job).is_ok() {
+                    sent += 1;
+                }
+            }
+            let mut filled = 0;
+            for _ in 0..sent {
+                if let Ok((start, vals)) = self.done.recv() {
+                    filled += vals.len();
+                    by_row[start * n..start * n + vals.len()].copy_from_slice(&vals);
+                }
+            }
+            // A worker can only be gone if it panicked; finish its rows here rather than return holes.
+            if filled != rows * n {
+                for (r, dst) in by_row.chunks_mut(n).enumerate() {
+                    m.row_dots(r, &x, &xq, n, path, dst);
+                }
+            }
         }
-        let x: Arc<[f32]> = Arc::from(x);
-        let xq: Arc<[Q8Block]> = Arc::from(xq);
-        let chunk = n.div_ceil(self.jobs.len());
-        let mut sent = 0;
-        for (i, tx) in self.jobs.iter().enumerate() {
-            let start = i * chunk;
-            if start >= n {
-                break;
-            }
-            let job = Job {
-                m,
-                x: Arc::clone(&x),
-                xq: Arc::clone(&xq),
-                path,
-                start,
-                end: (start + chunk).min(n),
-            };
-            if tx.send(job).is_ok() {
-                sent += 1;
-            }
-        }
-        let mut filled = 0;
-        for _ in 0..sent {
-            if let Ok((start, vals)) = self.done.recv() {
-                filled += vals.len();
-                out[start..start + vals.len()].copy_from_slice(&vals);
-            }
-        }
-        // A worker can only be gone if it panicked; finish its rows here rather than return holes.
-        if filled != n {
-            for (r, o) in out.iter_mut().enumerate() {
-                *o = m.row_dot(r, &x, &xq, path);
-            }
+        if n == 1 {
+            out.copy_from_slice(&by_row);
+        } else {
+            transpose_into(&by_row, rows, n, out);
         }
     }
 }
@@ -380,9 +481,11 @@ pub fn with_pool<'s, R>(threads: usize, f: impl FnOnce(&Pool<'s>) -> R) -> R {
             let done_tx = done_tx.clone();
             s.spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    let vals: Vec<f32> = (job.start..job.end)
-                        .map(|r| job.m.row_dot(r, &job.x, &job.xq, job.path))
-                        .collect();
+                    let mut vals = vec![0.0f32; (job.end - job.start) * job.n];
+                    for (k, dst) in vals.chunks_mut(job.n).enumerate() {
+                        job.m
+                            .row_dots(job.start + k, &job.x, &job.xq, job.n, job.path, dst);
+                    }
                     if done_tx.send((job.start, vals)).is_err() {
                         break;
                     }
@@ -570,6 +673,196 @@ impl Qwen2Model {
         })
     }
 
+    /// Adds the q/k/v biases, applies RoPE at `pos` and stores k and v in the cache.
+    fn qkv_post(
+        &self,
+        li: usize,
+        pos: usize,
+        q: &mut [f32],
+        k: &mut [f32],
+        v: &mut [f32],
+        cache: &mut KvCache,
+    ) {
+        let c = &self.cfg;
+        let l = &self.layers[li];
+        let kv_dim = c.n_kv_head * c.head_dim;
+        for (a, b) in q.iter_mut().zip(&l.bq) {
+            *a += b;
+        }
+        for (a, b) in k.iter_mut().zip(&l.bk) {
+            *a += b;
+        }
+        for (a, b) in v.iter_mut().zip(&l.bv) {
+            *a += b;
+        }
+        self.rope(q, c.n_head, pos);
+        self.rope(k, c.n_kv_head, pos);
+        cache.k[li][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(k);
+        cache.v[li][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(v);
+    }
+
+    /// Causal grouped-query attention of query `q` at `pos` over cache positions `0..=pos`.
+    fn attend(
+        &self,
+        li: usize,
+        pos: usize,
+        q: &[f32],
+        cache: &KvCache,
+        scores: &mut [f32],
+        att: &mut [f32],
+    ) {
+        let c = &self.cfg;
+        let kv_dim = c.n_kv_head * c.head_dim;
+        let group = c.n_head / c.n_kv_head;
+        let scale = 1.0 / (c.head_dim as f32).sqrt();
+        let scores = &mut scores[..=pos];
+        for hh in 0..c.n_head {
+            let kvh = hh / group;
+            let qh = &q[hh * c.head_dim..(hh + 1) * c.head_dim];
+            let mut max = f32::NEG_INFINITY;
+            for (t, s) in scores.iter_mut().enumerate() {
+                let kt = &cache.k[li][t * kv_dim + kvh * c.head_dim..][..c.head_dim];
+                *s = qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale;
+                max = max.max(*s);
+            }
+            let mut sum = 0.0f32;
+            for s in scores.iter_mut() {
+                *s = (*s - max).exp();
+                sum += *s;
+            }
+            let out = &mut att[hh * c.head_dim..(hh + 1) * c.head_dim];
+            out.fill(0.0);
+            for (t, s) in scores.iter().enumerate() {
+                let p = s / sum;
+                let vt = &cache.v[li][t * kv_dim + kvh * c.head_dim..][..c.head_dim];
+                for (a, b) in out.iter_mut().zip(vt) {
+                    *a += p * b;
+                }
+            }
+        }
+    }
+
+    /// Runs `tokens` at the cache's next positions as one batch and returns the logits of the
+    /// last one. Each weight row is read once for the whole batch instead of once per token,
+    /// and the LM head runs only for the last position. Bit-exact with [`Self::forward`] per
+    /// token: the per-row arithmetic is the same code.
+    pub fn prefill<'s>(
+        &'s self,
+        tokens: &[usize],
+        cache: &mut KvCache,
+        path: Path<'s>,
+        pool: Option<&Pool<'s>>,
+    ) -> Result<Vec<f32>, String> {
+        let c = &self.cfg;
+        let n = tokens.len();
+        if n == 0 {
+            return Err("empty batch".into());
+        }
+        if let Some(t) = tokens.iter().find(|t| **t >= c.vocab) {
+            return Err(format!("token {t} is outside the vocabulary"));
+        }
+        if cache.len + n > cache.max_len {
+            return Err("KV cache is full".into());
+        }
+        let mm = |m: &'s Matrix,
+                  xs: &[f32],
+                  xq: Option<&[Q8Block]>,
+                  rows_in: usize,
+                  p: Path<'s>,
+                  out: &mut [f32]| {
+            match pool {
+                Some(pl) => pl.matmul(m, xs, xq, rows_in, p, out),
+                None => m.matmul(xs, xq, rows_in, p, out),
+            }
+        };
+        let quant = |x: &[f32]| match path {
+            Path::Optimized(_) | Path::Mixed(_) => Some(quantize_row_q8_0(x)),
+            Path::Reference => None,
+        };
+        let pos0 = cache.len;
+        let (dim, kv_dim, ffn) = (c.dim, c.n_kv_head * c.head_dim, c.ffn_dim);
+        let mut x = vec![0.0f32; n * dim];
+        for (p, t) in tokens.iter().enumerate() {
+            self.embd.row(*t, &mut x[p * dim..(p + 1) * dim]);
+        }
+        let mut h = vec![0.0f32; n * dim];
+        let mut q = vec![0.0f32; n * dim];
+        let mut k = vec![0.0f32; n * kv_dim];
+        let mut v = vec![0.0f32; n * kv_dim];
+        let mut att = vec![0.0f32; n * dim];
+        let mut o = vec![0.0f32; n * dim];
+        let mut gate = vec![0.0f32; n * ffn];
+        let mut up = vec![0.0f32; n * ffn];
+        let mut scores = vec![0.0f32; pos0 + n];
+        for (li, l) in self.layers.iter().enumerate() {
+            for p in 0..n {
+                rmsnorm(
+                    &x[p * dim..(p + 1) * dim],
+                    &l.attn_norm,
+                    c.rms_eps,
+                    &mut h[p * dim..(p + 1) * dim],
+                );
+            }
+            let hq = quant(&h);
+            mm(&l.wq, &h, hq.as_deref(), n, path, &mut q);
+            mm(&l.wk, &h, hq.as_deref(), n, path, &mut k);
+            mm(&l.wv, &h, hq.as_deref(), n, path, &mut v);
+            for p in 0..n {
+                self.qkv_post(
+                    li,
+                    pos0 + p,
+                    &mut q[p * dim..(p + 1) * dim],
+                    &mut k[p * kv_dim..(p + 1) * kv_dim],
+                    &mut v[p * kv_dim..(p + 1) * kv_dim],
+                    cache,
+                );
+            }
+            for p in 0..n {
+                self.attend(
+                    li,
+                    pos0 + p,
+                    &q[p * dim..(p + 1) * dim],
+                    cache,
+                    &mut scores,
+                    &mut att[p * dim..(p + 1) * dim],
+                );
+            }
+            match path {
+                Path::Mixed(_) => mm(&l.wo, &att, None, n, Path::Reference, &mut o),
+                _ => mm(&l.wo, &att, quant(&att).as_deref(), n, path, &mut o),
+            }
+            for (a, b) in x.iter_mut().zip(&o) {
+                *a += b;
+            }
+            for p in 0..n {
+                rmsnorm(
+                    &x[p * dim..(p + 1) * dim],
+                    &l.ffn_norm,
+                    c.rms_eps,
+                    &mut h[p * dim..(p + 1) * dim],
+                );
+            }
+            let hq = quant(&h);
+            mm(&l.w_gate, &h, hq.as_deref(), n, path, &mut gate);
+            mm(&l.w_up, &h, hq.as_deref(), n, path, &mut up);
+            for (g, u) in gate.iter_mut().zip(&up) {
+                *g = *g / (1.0 + (-*g).exp()) * u;
+            }
+            mm(&l.w_down, &gate, quant(&gate).as_deref(), n, path, &mut o);
+            for (a, b) in x.iter_mut().zip(&o) {
+                *a += b;
+            }
+        }
+        let last = x[(n - 1) * dim..].to_vec();
+        let mut xl = vec![0.0f32; dim];
+        rmsnorm(&last, &self.out_norm, c.rms_eps, &mut xl);
+        let head = self.output.as_ref().unwrap_or(&self.embd);
+        let mut logits = vec![0.0f32; c.vocab];
+        mm(head, &xl, quant(&xl).as_deref(), 1, path, &mut logits);
+        cache.len += n;
+        Ok(logits)
+    }
+
     /// Weight bytes held in RAM.
     pub fn resident_bytes(&self) -> usize {
         let mut n = self.embd.resident_bytes() + self.out_norm.len() * 4;
@@ -679,8 +972,6 @@ impl Qwen2Model {
         }
         let pos = cache.len;
         let kv_dim = c.n_kv_head * c.head_dim;
-        let group = c.n_head / c.n_kv_head;
-        let scale = 1.0 / (c.head_dim as f32).sqrt();
         let mut x = vec![0.0f32; c.dim];
         self.embd.row(token, &mut x);
         let mut h = vec![0.0f32; c.dim];
@@ -707,43 +998,8 @@ impl Qwen2Model {
                 Self::probe_site(&l.wk, &h, 1, p);
                 Self::probe_site(&l.wv, &h, 2, p);
             }
-            for (a, b) in q.iter_mut().zip(&l.bq) {
-                *a += b;
-            }
-            for (a, b) in k.iter_mut().zip(&l.bk) {
-                *a += b;
-            }
-            for (a, b) in v.iter_mut().zip(&l.bv) {
-                *a += b;
-            }
-            self.rope(&mut q, c.n_head, pos);
-            self.rope(&mut k, c.n_kv_head, pos);
-            cache.k[li][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&k);
-            cache.v[li][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&v);
-            for hh in 0..c.n_head {
-                let kvh = hh / group;
-                let qh = &q[hh * c.head_dim..(hh + 1) * c.head_dim];
-                let mut max = f32::NEG_INFINITY;
-                for (t, s) in scores.iter_mut().enumerate() {
-                    let kt = &cache.k[li][t * kv_dim + kvh * c.head_dim..][..c.head_dim];
-                    *s = qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale;
-                    max = max.max(*s);
-                }
-                let mut sum = 0.0f32;
-                for s in scores.iter_mut() {
-                    *s = (*s - max).exp();
-                    sum += *s;
-                }
-                let out = &mut att[hh * c.head_dim..(hh + 1) * c.head_dim];
-                out.fill(0.0);
-                for (t, s) in scores.iter().enumerate() {
-                    let p = s / sum;
-                    let vt = &cache.v[li][t * kv_dim + kvh * c.head_dim..][..c.head_dim];
-                    for (a, b) in out.iter_mut().zip(vt) {
-                        *a += p * b;
-                    }
-                }
-            }
+            self.qkv_post(li, pos, &mut q, &mut k, &mut v, cache);
+            self.attend(li, pos, &q, cache, &mut scores, &mut att);
             match path {
                 Path::Mixed(_) => mv(&l.wo, &att, None, Path::Reference, &mut o),
                 _ => mv(&l.wo, &att, quant(&att).as_deref(), path, &mut o),
@@ -1469,6 +1725,70 @@ mod tests {
     }
 
     #[test]
+    fn prefill_is_bit_exact_with_token_by_token_forward() {
+        let (m, _) = load_tiny();
+        let b = CpuSwarBackend;
+        let toks = [3usize, 4, 5, 6, 7, 1, 2];
+        for path in [Path::Reference, Path::Optimized(&b), Path::Mixed(&b)] {
+            // Token by token.
+            let mut c1 = m.new_cache(10);
+            let mut last = Vec::new();
+            for t in toks {
+                last = m.forward(t, &mut c1, path).unwrap();
+            }
+            let next1 = m.forward(2, &mut c1, path).unwrap();
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            // One batch, spawned threads and pool; also split in two batches.
+            let mut c2 = m.new_cache(10);
+            let pre = m.prefill(&toks, &mut c2, path, None).unwrap();
+            assert_eq!(bits(&pre), bits(&last));
+            assert_eq!(c2.len, toks.len());
+            for li in 0..m.cfg.n_layer {
+                assert_eq!(bits(&c1.k[li][..7 * 32]), bits(&c2.k[li][..7 * 32]));
+                assert_eq!(bits(&c1.v[li][..7 * 32]), bits(&c2.v[li][..7 * 32]));
+            }
+            assert_eq!(bits(&m.forward(2, &mut c2, path).unwrap()), bits(&next1));
+            with_pool(3, |pool| {
+                let mut c3 = m.new_cache(10);
+                m.prefill(&toks[..3], &mut c3, path, Some(pool)).unwrap();
+                let pre3 = m.prefill(&toks[3..], &mut c3, path, Some(pool)).unwrap();
+                assert_eq!(bits(&pre3), bits(&last));
+            });
+        }
+    }
+
+    #[test]
+    fn prefill_rejects_bad_batches() {
+        let (m, _) = load_tiny();
+        let mut c = m.new_cache(4);
+        assert!(m.prefill(&[], &mut c, Path::Reference, None).is_err());
+        assert!(m.prefill(&[1, 96], &mut c, Path::Reference, None).is_err());
+        assert!(
+            m.prefill(&[1, 2, 3, 4, 5], &mut c, Path::Reference, None)
+                .is_err()
+        );
+        assert_eq!(c.len, 0);
+    }
+
+    #[test]
+    fn matmul_of_n_inputs_equals_n_matvecs() {
+        let (m, _) = load_tiny();
+        let b = CpuSwarBackend;
+        let mut rng = Rng(8);
+        let xs: Vec<f32> = (0..3 * 64).map(|_| rng.f()).collect();
+        let w = &m.layers[0].w_gate; // 128 x 64
+        for path in [Path::Reference, Path::Optimized(&b)] {
+            let mut batched = vec![0.0f32; 3 * 128];
+            w.matmul(&xs, None, 3, path, &mut batched);
+            for p in 0..3 {
+                let mut one = vec![0.0f32; 128];
+                w.matvec(&xs[p * 64..(p + 1) * 64], None, path, &mut one);
+                assert_eq!(one, batched[p * 128..(p + 1) * 128]);
+            }
+        }
+    }
+
+    #[test]
     fn pool_matvec_splits_large_matrices_exactly() {
         // 1300 rows > the 512-row serial cutoff, with a row count that does not divide evenly.
         let mut rng = Rng(4);
@@ -1482,6 +1802,15 @@ mod tests {
             let mut b = vec![0.0f32; rows];
             pool.matvec(&m, &x, None, Path::Reference, &mut b);
             assert_eq!(a, b);
+            // Three inputs at once, split over the workers, equal three single matvecs.
+            let xs: Vec<f32> = x.iter().chain(&x).chain(&x).map(|v| v * 0.5).collect();
+            let mut many = vec![0.0f32; 3 * rows];
+            pool.matmul(&m, &xs, None, 3, Path::Reference, &mut many);
+            let mut one = vec![0.0f32; rows];
+            m.matvec(&xs[..cols], None, Path::Reference, &mut one);
+            for p in 0..3 {
+                assert_eq!(one, many[p * rows..(p + 1) * rows]);
+            }
         });
     }
 
@@ -1821,6 +2150,48 @@ mod tests {
             100.0 * (pool_tps / spawn_tps - 1.0)
         );
         println!("{ab}");
+        // Prefill A/B in the same run: every prompt joined into one long prompt, optimized path
+        // on the pool, one token per step vs batches of 64 tokens. Final logits must match bit
+        // for bit.
+        let long_ids = tok.encode(&prompts.join(" ")).unwrap();
+        let (step_tps, batch_tps, same_logits) = with_pool(0, |pool| {
+            let path = Path::Optimized(&backend);
+            let mut c1 = m.new_cache(long_ids.len());
+            let t1 = std::time::Instant::now();
+            let mut last1 = Vec::new();
+            for t in &long_ids {
+                last1 = m.forward_pooled(*t, &mut c1, path, pool).unwrap();
+            }
+            let step_tps = long_ids.len() as f64 / t1.elapsed().as_secs_f64();
+            let mut c2 = m.new_cache(long_ids.len());
+            let t2 = std::time::Instant::now();
+            let mut last2 = Vec::new();
+            for chunk in long_ids.chunks(64) {
+                last2 = m.prefill(chunk, &mut c2, path, Some(pool)).unwrap();
+            }
+            let batch_tps = long_ids.len() as f64 / t2.elapsed().as_secs_f64();
+            let same = last1
+                .iter()
+                .zip(&last2)
+                .all(|(a, b)| a.to_bits() == b.to_bits());
+            (step_tps, batch_tps, same)
+        });
+        assert!(
+            same_logits,
+            "batched prefill must match token-by-token logits bit for bit"
+        );
+        let weight_mib = m.resident_bytes() as f64 / (1024.0 * 1024.0);
+        let prefill = format!(
+            "\n## Prefill: one token per step vs batches of 64 (same run, {} prompt tokens, optimized path, pool)\n\n\
+             | Mode | tok/s | Weight MiB read per prompt token |\n|---|---|---|\n\
+             | One token per step | {step_tps:.2} | {weight_mib:.1} |\n\
+             | Batches of 64 | {batch_tps:.2} ({:+.1}%) | {:.1} |\n\
+             | Final logits bit-identical | {same_logits} | |\n",
+            long_ids.len(),
+            100.0 * (batch_tps / step_tps - 1.0),
+            weight_mib / long_ids.len().min(64) as f64,
+        );
+        println!("{prefill}");
         let mut sites = String::new();
         for (i, name) in PROBE_SITES.iter().enumerate() {
             let rel = (probe_ref.site_err2[i] / probe_ref.site_ref2[i].max(1e-30)).sqrt();
@@ -1898,7 +2269,7 @@ mod tests {
             pos as f64 / mix_secs.max(1e-9),
         );
         println!("{mixed}");
-        let report = format!("{report}{mixed}{ab}{diagnostics}");
+        let report = format!("{report}{mixed}{ab}{prefill}{diagnostics}");
         std::fs::write(root.join("tensor_benchmark_report.md"), &report).unwrap();
         println!("{report}");
         assert!(
