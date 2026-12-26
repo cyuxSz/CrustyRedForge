@@ -7,6 +7,7 @@ pub mod contract;
 pub mod corpus;
 pub mod duel;
 pub mod gate25;
+mod go;
 pub mod installer;
 pub mod oracle;
 pub mod profiler;

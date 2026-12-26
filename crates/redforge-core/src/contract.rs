@@ -13,6 +13,7 @@ pub enum Language {
     #[serde(alias = "c++")]
     Cpp,
     Rattle,
+    Go,
 }
 
 impl Language {
@@ -24,6 +25,7 @@ impl Language {
             Language::C => "c",
             Language::Cpp => "cpp",
             Language::Rattle => "rattle",
+            Language::Go => "go",
         }
     }
 
@@ -35,6 +37,7 @@ impl Language {
             Language::C => "c",
             Language::Cpp => "cpp",
             Language::Rattle => "rt",
+            Language::Go => "go",
         }
     }
 
@@ -46,6 +49,7 @@ impl Language {
             "c" => Some(Language::C),
             "cpp" | "c++" | "cxx" | "cc" => Some(Language::Cpp),
             "rattle" | "rt" => Some(Language::Rattle),
+            "go" | "golang" => Some(Language::Go),
             _ => None,
         }
     }
@@ -57,6 +61,7 @@ impl Language {
             Some("c") => Language::C,
             Some("cpp" | "cc" | "cxx") => Language::Cpp,
             Some("rt" | "rattle") => Language::Rattle,
+            Some("go") => Language::Go,
             _ => Language::Rust,
         }
     }
@@ -69,6 +74,7 @@ impl Language {
             Language::C,
             Language::Cpp,
             Language::Rattle,
+            Language::Go,
         ]
     }
 }
@@ -87,6 +93,7 @@ pub enum Backend {
     #[serde(alias = "rattle")]
     RattleProved,
     RattleUnproved,
+    Go,
 }
 
 impl Backend {
@@ -101,6 +108,7 @@ impl Backend {
             Backend::Gcc => "gcc",
             Backend::RattleProved => "rattle-proved",
             Backend::RattleUnproved => "rattle-unproved",
+            Backend::Go => "go",
         }
     }
 
@@ -115,6 +123,7 @@ impl Backend {
             "gcc" | "g++" => Some(Backend::Gcc),
             "rattle" | "rattle-proved" | "rattle_proved" => Some(Backend::RattleProved),
             "rattle-unproved" | "rattle_unproved" => Some(Backend::RattleUnproved),
+            "go" | "golang" => Some(Backend::Go),
             _ => None,
         }
     }
@@ -126,6 +135,7 @@ impl Backend {
             Language::Zig => matches!(self, Backend::ZigSafe | Backend::ZigFast),
             Language::C | Language::Cpp => matches!(self, Backend::Clang | Backend::Gcc),
             Language::Rattle => matches!(self, Backend::RattleProved | Backend::RattleUnproved),
+            Language::Go => matches!(self, Backend::Go),
         }
     }
 }
@@ -850,6 +860,8 @@ pub fn validate_source(
         Language::Zig | Language::C | Language::Cpp => {
             scan_systems_lang_violations(source_code, language, allow_unsafe)?;
         }
+        // Everything a Go program can reach comes from its imports, which are checked by token.
+        Language::Go => {}
     }
     crate::source_guard::check_source(source_code, language, allow_unsafe)
 }

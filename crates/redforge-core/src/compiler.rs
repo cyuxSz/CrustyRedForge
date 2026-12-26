@@ -32,6 +32,10 @@ pub struct ToolchainStatus {
     pub rattle_available: bool,
     #[serde(default)]
     pub rattle_version: Option<String>,
+    #[serde(default)]
+    pub go_available: bool,
+    #[serde(default)]
+    pub go_version: Option<String>,
     pub perf_available: bool,
     pub gnu_time_available: bool,
     pub windows_rss_fallback: bool,
@@ -55,6 +59,7 @@ impl ToolchainStatus {
             clang_version,
             gcc_version,
             rattle_version,
+            go_version,
             perf_version,
         ) = std::thread::scope(|s| {
             let blood = s.spawn(|| {
@@ -67,6 +72,7 @@ impl ToolchainStatus {
             let clang = s.spawn(|| probe_first_line("clang", &["--version"]));
             let gcc = s.spawn(|| probe_first_line("gcc", &["--version"]));
             let rattle = s.spawn(|| probe_first_line(&rattle, &["--version"]));
+            let go = s.spawn(|| probe_version("go", &["version"]));
             let perf = s.spawn(|| probe_version("perf", &["--version"]));
             let found = |probe: std::thread::ScopedJoinHandle<'_, Option<String>>| {
                 probe.join().unwrap_or_default()
@@ -79,6 +85,7 @@ impl ToolchainStatus {
                 found(clang),
                 found(gcc),
                 found(rattle),
+                found(go),
                 found(perf),
             )
         });
@@ -101,6 +108,8 @@ impl ToolchainStatus {
             gcc_version,
             rattle_available: rattle_version.is_some(),
             rattle_version,
+            go_available: go_version.is_some(),
+            go_version,
             perf_available,
             gnu_time_available,
             windows_rss_fallback: cfg!(windows),

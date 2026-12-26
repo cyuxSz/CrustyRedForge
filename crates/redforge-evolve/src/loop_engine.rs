@@ -42,6 +42,7 @@ pub enum OutputLanguage {
     #[serde(alias = "c++")]
     Cpp,
     Rattle,
+    Go,
 }
 
 impl OutputLanguage {
@@ -54,6 +55,7 @@ impl OutputLanguage {
             Self::C => Some(Language::C),
             Self::Cpp => Some(Language::Cpp),
             Self::Rattle => Some(Language::Rattle),
+            Self::Go => Some(Language::Go),
         }
     }
 
@@ -66,6 +68,7 @@ impl OutputLanguage {
             "c" => Some(Self::C),
             "cpp" | "c++" | "cxx" => Some(Self::Cpp),
             "rattle" | "rt" => Some(Self::Rattle),
+            "go" | "golang" => Some(Self::Go),
             _ => None,
         }
     }
@@ -79,6 +82,7 @@ impl OutputLanguage {
             Self::C => "c",
             Self::Cpp => "cpp",
             Self::Rattle => "rattle",
+            Self::Go => "go",
         }
     }
 }
@@ -476,6 +480,9 @@ where
             }
             OutputLanguage::Rattle => {
                 "Target output language: RATTLE (intermediate cross-language exploration allowed; final champion MUST be optimized Rattle)"
+            }
+            OutputLanguage::Go => {
+                "Target output language: GO (intermediate cross-language exploration allowed; final champion MUST be optimized Go)"
             }
         };
 

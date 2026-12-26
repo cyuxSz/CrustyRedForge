@@ -54,9 +54,13 @@ jobs:
           if redforge setup zig < /dev/null; then exit 1; fi
           redforge setup zig --yes
           export PATH="$HOME/.local/bin:$PATH"
+          redforge setup go --yes
           redforge modules
           redforge arena --target examples/kernels/zig_candidate/src/main.zig --name zig_only --langs zig \
             --entry zig:examples/kernels/zig_candidate/src/main.zig --bench-runs 3 --require-all
+          redforge arena --target examples/kernels/zig_candidate/src/main.zig --name go_and_zig \
+            --entry zig:examples/kernels/zig_candidate/src/main.zig \
+            --entry go:examples/kernels/go_candidate/src/main.go --require-all
 
       - name: Size and cold build time
         run: |

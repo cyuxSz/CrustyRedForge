@@ -53,7 +53,10 @@ fn run_end(bytes: &[u8], from: usize, keep: impl Fn(u8) -> bool) -> usize {
 /// a literal cannot span lines: a lone quote in text the compiler skips (`#if 0`, `#error`) must
 /// not hide what comes after it.
 fn quoted_end(bytes: &[u8], from: usize, quote: u8, lang: Language) -> usize {
-    let single_line = matches!(lang, Language::C | Language::Cpp | Language::Zig);
+    let single_line = matches!(
+        lang,
+        Language::C | Language::Cpp | Language::Zig | Language::Go
+    );
     let mut i = from;
     while i < bytes.len() {
         match bytes[i] {
@@ -126,7 +129,11 @@ fn tokenize(src: &str, lang: Language) -> Vec<Tok<'_>> {
             b if b.is_ascii_whitespace() => i += 1,
             b'/' if next == Some(b'/') => i = run_end(bytes, i, |c| c != b'\n'),
             b'/' if next == Some(b'*') && lang != Language::Zig => {
-                i = block_comment_end(bytes, i + 2, !matches!(lang, Language::C | Language::Cpp));
+                i = block_comment_end(
+                    bytes,
+                    i + 2,
+                    !matches!(lang, Language::C | Language::Cpp | Language::Go),
+                );
             }
             // Zig multiline string: everything up to the end of the line is text.
             b'\\' if next == Some(b'\\') && lang == Language::Zig => {
@@ -135,6 +142,11 @@ fn tokenize(src: &str, lang: Language) -> Vec<Tok<'_>> {
             }
             b'"' => {
                 let end = quoted_end(bytes, i + 1, b'"', lang);
+                toks.push(Tok::Str(text(i + 1, end.saturating_sub(1))));
+                i = end;
+            }
+            b'`' if lang == Language::Go => {
+                let end = past(src, i + 1, "`");
                 toks.push(Tok::Str(text(i + 1, end.saturating_sub(1))));
                 i = end;
             }
@@ -671,6 +683,92 @@ fn check_c_family(src: &str, lang: Language, allow_unsafe: bool) -> Result<(), S
     Ok(())
 }
 
+/// Packages that only compute, plus the standard streams. Everything else is refused, so a new
+/// package of the standard library is out until somebody looks at it.
+fn is_allowed_go_package(name: &str) -> bool {
+    matches!(
+        name,
+        "bufio"
+            | "bytes"
+            | "cmp"
+            | "container/heap"
+            | "container/list"
+            | "encoding/binary"
+            | "encoding/hex"
+            | "errors"
+            | "fmt"
+            | "io"
+            | "maps"
+            | "math"
+            | "math/big"
+            | "math/bits"
+            | "os"
+            | "slices"
+            | "sort"
+            | "strconv"
+            | "strings"
+            | "unicode"
+            | "unicode/utf16"
+            | "unicode/utf8"
+    )
+}
+
+/// Checks the import declaration that starts after `import` and returns the index past it.
+fn check_go_import(toks: &[Tok<'_>], start: usize, allow_unsafe: bool) -> Result<usize, String> {
+    let grouped = toks.get(start) == Some(&Tok::Punct(b'('));
+    let mut i = if grouped { start + 1 } else { start };
+    loop {
+        match toks.get(i) {
+            Some(Tok::Str(name)) => {
+                if !(is_allowed_go_package(name) || (allow_unsafe && *name == "unsafe")) {
+                    return Err(forbidden(format!("import \"{name}\"")));
+                }
+                i += 1;
+                if !grouped {
+                    return Ok(i);
+                }
+            }
+            Some(Tok::Punct(b';')) if grouped => i += 1,
+            Some(Tok::Punct(b')')) if grouped => return Ok(i + 1),
+            _ => {
+                return Err(
+                    "imports must be plain package names: a renamed one hides what is used".into(),
+                );
+            }
+        }
+    }
+}
+
+fn check_go(src: &str, allow_unsafe: bool) -> Result<(), String> {
+    // `//go:linkname` and `//go:embed` reach the runtime and the disk from a comment.
+    if src.contains("//go:") || src.contains("//export") {
+        return Err("compiler directives in comments are forbidden".into());
+    }
+    let toks = tokenize(src, Language::Go);
+    let mut i = 0usize;
+    while i < toks.len() {
+        match toks[i] {
+            Tok::Ident("import") => {
+                i = check_go_import(&toks, i + 1, allow_unsafe)?;
+                continue;
+            }
+            Tok::Ident("os") if i == 0 || toks[i - 1] != Tok::Punct(b'.') => {
+                let streams = toks.get(i + 1) == Some(&Tok::Punct(b'.'))
+                    && matches!(
+                        toks.get(i + 2),
+                        Some(Tok::Ident("Stdin" | "Stdout" | "Stderr" | "Exit"))
+                    );
+                if !streams {
+                    return Err(forbidden("`os` beyond the standard streams and Exit"));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 /// Checks a candidate's source token by token. `Err` holds the reason it is rejected.
 pub(crate) fn check_source(src: &str, lang: Language, allow_unsafe: bool) -> Result<(), String> {
     match lang {
@@ -678,6 +776,7 @@ pub(crate) fn check_source(src: &str, lang: Language, allow_unsafe: bool) -> Res
         Language::Blood => check_blood(&tokenize(src, lang)),
         Language::Zig => check_zig(&tokenize(src, lang), allow_unsafe),
         Language::C | Language::Cpp => check_c_family(src, lang, allow_unsafe),
+        Language::Go => check_go(src, allow_unsafe),
     }
 }
 
@@ -842,6 +941,32 @@ mod tests {
     }
 
     #[test]
+    fn go_reaches_nothing_but_the_standard_streams() {
+        assert_rejected(
+            Language::Go,
+            &[
+                "package main\nimport \"net/http\"\nfunc main() {}",
+                "package main\nimport `os/exec`\nfunc main() {}",
+                "package main\nimport o \"os\"\nfunc main() { o.Exit(0) }",
+                "package main\nimport . \"os\"\nfunc main() { Exit(0) }",
+                "package main\nimport (\n\t\"io\"\n\t\"syscall\"\n)\nfunc main() {}",
+                "package main\nimport \"C\"\nfunc main() {}",
+                "package main\nimport \"unsafe\"\nfunc main() {}",
+                "package main\nimport \"os\"\nfunc main() { os.ReadFile(\"/etc/hostname\") }",
+                "package main\nimport \"os\"\nfunc main() { os/* c */.Getenv(\"HOME\") }",
+                "package main\nimport \"os\"\nfunc main() { _ = `a\\`; os.Open(\"x\") }",
+                "package main\n//go:linkname f syscall.Open\nfunc f()\nfunc main() {}",
+            ],
+        );
+        assert_accepted(
+            Language::Go,
+            &[
+                "package main\nimport (\"io\"; \"os\")\nfunc main() { io.Copy(os.Stdout, os.Stdin) } // os.Open",
+            ],
+        );
+    }
+
+    #[test]
     fn shipped_kernels_pass_the_filter() {
         let kernels =
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/kernels");
@@ -852,6 +977,7 @@ mod tests {
             (Language::Zig, "zig_candidate/src/main.zig"),
             (Language::C, "c_candidate/src/main.c"),
             (Language::Cpp, "cpp_candidate/src/main.cpp"),
+            (Language::Go, "go_candidate/src/main.go"),
         ] {
             let src = std::fs::read_to_string(kernels.join(file)).expect("read kernel");
             assert_eq!(check_source(&src, lang, false), Ok(()), "{file}");

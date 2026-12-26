@@ -111,7 +111,7 @@ pub fn handle_jsonrpc_line(
                             "properties": {
                                 "baseline_path": { "type": "string" },
                                 "candidate_code": { "type": "string" },
-                                "language": { "type": "string", "enum": ["rust", "blood", "zig", "c", "cpp", "rattle"] },
+                                "language": { "type": "string", "enum": ["rust", "blood", "zig", "c", "cpp", "rattle", "go"] },
                                 "backend": { "type": "string", "enum": ["forge", "llvm", "blood", "zig-safe", "zig-fast", "clang", "gcc", "rattle-proved", "rattle-unproved"] },
                                 "target_name": { "type": "string", "default": "mcp_kernel" },
                                 "strategy": { "type": "string", "default": "mcp_candidate" },
@@ -136,8 +136,8 @@ pub fn handle_jsonrpc_line(
                                 "dry_run": { "type": "boolean", "default": true },
                                 "persistent": { "type": "boolean", "default": false },
                                 "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
-                                "output_lang": { "type": "string", "enum": ["auto", "rust", "blood", "zig", "c", "cpp", "rattle"], "default": "auto" },
-                                "explore_languages": { "type": "array", "items": { "type": "string", "enum": ["rust", "blood", "zig", "c", "cpp", "rattle"] } },
+                                "output_lang": { "type": "string", "enum": ["auto", "rust", "blood", "zig", "c", "cpp", "rattle", "go"], "default": "auto" },
+                                "explore_languages": { "type": "array", "items": { "type": "string", "enum": ["rust", "blood", "zig", "c", "cpp", "rattle", "go"] } },
                                 "corpus_profile": { "type": "string", "enum": ["standard", "security", "stress"], "default": "standard" },
                                 "gc_keep_window": { "type": "integer", "minimum": 1, "default": 2 },
                                 "bench_scale": { "type": "integer", "minimum": 1, "default": 1 },
@@ -156,7 +156,7 @@ pub fn handle_jsonrpc_line(
                             "properties": {
                                 "target_path": { "type": "string" },
                                 "target_name": { "type": "string", "default": "mcp_arena" },
-                                "languages": { "type": "array", "items": { "type": "string", "enum": ["rust", "blood", "zig", "c", "cpp", "rattle"] } },
+                                "languages": { "type": "array", "items": { "type": "string", "enum": ["rust", "blood", "zig", "c", "cpp", "rattle", "go"] } },
                                 "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
                                 "corpus_profile": { "type": "string", "enum": ["standard", "security", "stress"], "default": "standard" },
                                 "bench_scale": { "type": "integer", "minimum": 1, "default": 1 },

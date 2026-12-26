@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[command(
     name = "redforge",
     version = env!("CARGO_PKG_VERSION"),
-    about = "Evolutionary multi-language (Rust/Blood/Zig/C/C++/Rattle) superoptimization harness with bit-exact verification"
+    about = "Evolutionary multi-language (Rust/Blood/Zig/C/C++/Rattle/Go) superoptimization harness with bit-exact verification"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -85,7 +85,7 @@ enum Commands {
         /// Security profile: `strict` (default, #![forbid(unsafe_code)] + ASan/UBSan/ReleaseSafe Gate 1) or `relaxed` (permits unsafe/SIMD max-perf while keeping Gate 1 bit-exact SHA-256)
         #[arg(long, default_value = "strict")]
         security_profile: String,
-        /// Target final output language after intermediate exploration: `auto` (default), `rust`, `blood`, `zig`, `c`, `cpp`, or `rattle`
+        /// Target final output language after intermediate exploration: `auto` (default), `rust`, `blood`, `zig`, `c`, `cpp`, `rattle`, or `go`
         #[arg(long, default_value = "auto")]
         output_lang: String,
         /// Adversarial corpus profile: `standard` (default), `security` (Unicode/bidi/ANSI/paths/sparse-ID), or `stress` (adds 32 KiB streaming probe)
