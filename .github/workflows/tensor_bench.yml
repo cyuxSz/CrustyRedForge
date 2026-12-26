@@ -154,7 +154,8 @@ jobs:
               https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf
           fi
           ls -l models/real.gguf
-          sha256sum models/real.gguf
+          # Pinned from the first download; a changed upstream file fails here instead of being parsed.
+          echo "7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed  models/real.gguf" | sha256sum -c -
 
       - name: Build the tensor tests
         run: cargo test -p redforge-tensor --release --no-run
