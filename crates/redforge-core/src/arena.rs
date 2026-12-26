@@ -14,7 +14,7 @@ use crate::contract::{
     validate_candidate, validate_repair_identity,
 };
 use crate::corpus::{Corpus, CorpusConfig};
-use crate::duel::{Duel, DuelGround, Verdict, proven_score, rss_differs};
+use crate::duel::{Duel, DuelGround, Verdict, rss_differs};
 use crate::oracle::{BaselineOracle, ScoreWeights, Telemetry};
 use crate::proposer::{Challenge, Proposer, Repair, RunTokenTracker, TokenUsage};
 use serde::{Deserialize, Serialize};
@@ -619,30 +619,15 @@ pub fn run_arena(
                     art.budget_warnings,
                     art.warning_count,
                 );
-                let mut duel = None;
-                if let Some(telemetry) = &report.telemetry {
-                    match duel_ground.duel(
-                        &gate1_binary,
-                        &art.binary_path,
-                        proposal.language,
-                        !allow_unsafe,
-                    ) {
-                        Ok(result) => {
-                            report.score_delta = proven_score(
-                                &oracle.baseline_telemetry,
-                                telemetry,
-                                &result,
-                                &cfg.weights,
-                            );
-                            duel = Some(result);
-                        }
-                        Err(reason) => {
-                            report.gate1.passed = false;
-                            report.gate1.failure_reason = Some(reason);
-                            report.score_delta = -100.0;
-                        }
-                    }
-                }
+                let duel = duel_ground.settle(
+                    &mut report,
+                    &gate1_binary,
+                    &art.binary_path,
+                    proposal.language,
+                    !allow_unsafe,
+                    &oracle.baseline_telemetry,
+                    &cfg.weights,
+                );
                 let speedup = duel.as_ref().map(|d| d.speedup.median);
                 let speedup_per_1k = speedup.and_then(|s| {
                     if entry_tok_total > 0 {

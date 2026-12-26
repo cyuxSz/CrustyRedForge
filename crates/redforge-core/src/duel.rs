@@ -10,7 +10,8 @@
 use crate::contract::Language;
 use crate::corpus::{Corpus, CorpusConfig, SplitMix64};
 use crate::oracle::{
-    BaselineOracle, ScoreWeights, Telemetry, compute_score_delta_with_quality, sha256_hex,
+    BaselineOracle, EvalReport, ScoreWeights, Telemetry, compute_score_delta_with_quality,
+    sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -130,7 +131,7 @@ fn compute_speedup(small: &Paired, large: &Paired) -> Option<f64> {
     let (base_large, cand_large) = large.medians();
     let (base_work, cand_work) = (base_large - base_small, cand_large - cand_small);
     let measurable = base_work > base_large * 0.1 && cand_work > cand_large * 0.1;
-    measurable.then(|| base_work / cand_work)
+    measurable.then_some(base_work / cand_work)
 }
 
 /// The original program and its expected answers on inputs nobody optimized for.
@@ -257,6 +258,36 @@ impl DuelGround {
                 Some(speedup.median)
             },
         })
+    }
+}
+
+impl DuelGround {
+    /// Duels a candidate that passed the search and rewrites its report with the outcome: a proven
+    /// score, or a rejection if it fails on the fresh inputs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn settle(
+        &self,
+        report: &mut EvalReport,
+        checked_bin: &Path,
+        release_bin: &Path,
+        language: Language,
+        strict: bool,
+        baseline: &Telemetry,
+        weights: &ScoreWeights,
+    ) -> Option<Duel> {
+        let telemetry = report.telemetry.as_ref()?;
+        match self.duel(checked_bin, release_bin, language, strict) {
+            Ok(duel) => {
+                report.score_delta = proven_score(baseline, telemetry, &duel, weights);
+                Some(duel)
+            }
+            Err(reason) => {
+                report.gate1.passed = false;
+                report.gate1.failure_reason = Some(reason);
+                report.score_delta = -100.0;
+                None
+            }
+        }
     }
 }
 
