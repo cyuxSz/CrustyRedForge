@@ -100,6 +100,19 @@ fn q8_row_dot_f64(row: &[u8], x: &[f32]) -> f64 {
     acc
 }
 
+fn q8_q8_row_dot(row: &[u8], xq: &[Q8Block]) -> f32 {
+    let mut total = 0.0f32;
+    for (b, xb) in row.as_chunks::<34>().0.iter().zip(xq) {
+        let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * f16_to_f32(xb.d_bits);
+        let mut acc = 0i32;
+        for (w, a) in b[2..].iter().zip(&xb.qs) {
+            acc += i32::from(*w as i8) * i32::from(*a);
+        }
+        total += d * acc as f32;
+    }
+    total
+}
+
 fn q4_row_dot_f64(blocks: &[Q4Block], x: &[f32]) -> f64 {
     let mut acc = 0.0f64;
     for (bi, b) in blocks.iter().enumerate() {
@@ -198,7 +211,20 @@ impl Matrix {
                     q4_row_dot_f64(&blocks[r * bpr..(r + 1) * bpr], x) as f32
                 });
             }
-            (Self::Q8_0 { raw, .. }, _) => {
+            (Self::Q8_0 { raw, .. }, Path::Optimized(_) | Path::Mixed(_)) => {
+                // Integer Q8_0 x Q8_0, as ggml does on CPU: one i32 sum per block, one scale multiply.
+                let rb = cols / 32 * Q8_0_BLOCK_BYTES as usize;
+                let owned;
+                let xq = match xq {
+                    Some(q) => q,
+                    None => {
+                        owned = quantize_row_q8_0(x);
+                        &owned
+                    }
+                };
+                par_rows(out, |r| q8_q8_row_dot(&raw[r * rb..(r + 1) * rb], xq));
+            }
+            (Self::Q8_0 { raw, .. }, Path::Reference) => {
                 let rb = cols / 32 * Q8_0_BLOCK_BYTES as usize;
                 par_rows(out, |r| {
                     q8_row_dot_f64(&raw[r * rb..(r + 1) * rb], x) as f32
@@ -1239,6 +1265,33 @@ mod tests {
     }
 
     #[test]
+    fn q8_q8_row_dot_matches_the_f64_dot_on_quantized_inputs() {
+        let mut rng = Rng(21);
+        let mut row = Vec::new();
+        for _ in 0..4 {
+            row.extend_from_slice(&f32_to_f16(0.02).to_le_bytes());
+            for _ in 0..32 {
+                row.push((rng.step() & 0xFF) as u8);
+            }
+        }
+        let x: Vec<f32> = (0..128).map(|_| rng.f()).collect();
+        let xq = quantize_row_q8_0(&x);
+        let deq: Vec<f32> = xq
+            .iter()
+            .flat_map(|b| {
+                b.qs.iter()
+                    .map(move |q| f32::from(*q) * f16_to_f32(b.d_bits))
+            })
+            .collect();
+        let exact = q8_row_dot_f64(&row, &deq);
+        let got = f64::from(q8_q8_row_dot(&row, &xq));
+        assert!(
+            (got - exact).abs() < 1e-4 * exact.abs().max(1.0),
+            "{got} vs {exact}"
+        );
+    }
+
+    #[test]
     fn top2_margin_handles_ties_and_order() {
         assert_eq!(top2_margin(&[1.0, 3.0, 2.5]), 0.5);
         assert_eq!(top2_margin(&[3.0, 3.0, 1.0]), 0.0);
@@ -1281,8 +1334,8 @@ mod tests {
             assert!(probe.site_ref2[i] > 0.0 && probe.site_err2[i] >= 0.0);
             assert!(probe.site_err2[i] < 0.01 * probe.site_ref2[i], "site {i}");
         }
-        // The Q8_0 head runs the same f64 dot on both paths, so its error is exactly zero.
-        assert_eq!(probe.site_err2[7], 0.0);
+        // The Q8_0 head now quantizes its input on the optimized path too, so it has a small error.
+        assert!(probe.site_err2[7] > 0.0);
     }
 
     #[test]
