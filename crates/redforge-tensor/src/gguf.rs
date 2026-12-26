@@ -32,7 +32,7 @@ pub struct GgufLimits {
     pub max_kv: u64,
     pub max_string_len: u64,
     pub max_array_len: u64,
-    /// Total bytes of metadata (keys, strings and array payloads) accepted.
+    /// Total bytes of metadata accepted: keys, strings and array elements as held in RAM.
     pub max_metadata_bytes: u64,
     /// Largest single tensor that [`GgufFile::read_tensor_bytes`] will load at once.
     pub max_tensor_load_bytes: u64,
@@ -345,8 +345,9 @@ impl<R: Read> Cursor<'_, R> {
                 limit: self.limits.max_array_len,
             });
         }
-        // Each element costs at least one byte; strings are charged again for their payload.
-        self.charge(len)?;
+        // Charge what the elements take in RAM, not in the file: a one-byte element becomes a
+        // whole `GgufValue`. Strings are charged again for their payload. `len` is capped above.
+        self.charge(len.saturating_mul(size_of::<GgufValue>() as u64))?;
         let mut out = Vec::with_capacity(len.min(4096) as usize);
         for _ in 0..len {
             out.push(self.scalar(elem_ty)?);
@@ -416,6 +417,7 @@ impl GgufFile {
         }
 
         let mut tensors: Vec<TensorInfo> = Vec::with_capacity(n_tensors.min(4096) as usize);
+        let mut seen = std::collections::HashSet::new();
         for _ in 0..n_tensors {
             let name = c.string()?;
             let n_dims = c.u32()?;
@@ -455,7 +457,7 @@ impl GgufFile {
                 }
                 None => None,
             };
-            if tensors.iter().any(|t| t.name == name) {
+            if !seen.insert(name.clone()) {
                 return Err(GgufError::DuplicateTensor(name));
             }
             tensors.push(TensorInfo {
@@ -983,6 +985,33 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn array_elements_are_charged_at_their_size_in_ram() {
+        let mut one_byte_each = Vec::from(GGUF_MAGIC);
+        one_byte_each.extend_from_slice(&3u32.to_le_bytes());
+        one_byte_each.extend_from_slice(&0u64.to_le_bytes());
+        one_byte_each.extend_from_slice(&1u64.to_le_bytes());
+        put_str(&mut one_byte_each, "k");
+        one_byte_each.extend_from_slice(&9u32.to_le_bytes());
+        one_byte_each.extend_from_slice(&0u32.to_le_bytes());
+        one_byte_each.extend_from_slice(&1000u64.to_le_bytes());
+        one_byte_each.resize(one_byte_each.len() + 1000 + 64, 0);
+        // The key and the elements fit in 2000 bytes of file, but not in 2000 bytes of RAM.
+        let lim = |max_metadata_bytes| GgufLimits {
+            max_metadata_bytes,
+            ..GgufLimits::default()
+        };
+        let read = |l| GgufFile::read_header(&mut IoCursor::new(&one_byte_each), &l);
+        assert!(matches!(
+            read(lim(2000)),
+            Err(GgufError::LimitExceeded {
+                what: "metadata bytes",
+                ..
+            })
+        ));
+        assert!(read(lim(1 << 20)).is_ok());
     }
 
     #[test]
