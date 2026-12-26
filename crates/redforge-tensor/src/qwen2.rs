@@ -22,6 +22,9 @@ use std::io::{Read, Seek};
 #[derive(Clone, Copy)]
 pub enum Path<'a> {
     Optimized(&'a dyn ComputeBackend),
+    /// Like `Optimized`, except that the `attn_output` input stays `f32` (reference matmul),
+    /// the most quantization-sensitive site measured on Qwen2.5-0.5B.
+    Mixed(&'a dyn ComputeBackend),
     Reference,
 }
 
@@ -175,7 +178,7 @@ impl Matrix {
     pub fn matvec(&self, x: &[f32], xq: Option<&[Q8Block]>, path: Path<'_>, out: &mut [f32]) {
         let cols = self.cols();
         match (self, path) {
-            (Self::Q4_0 { blocks, .. }, Path::Optimized(backend)) => {
+            (Self::Q4_0 { blocks, .. }, Path::Optimized(backend) | Path::Mixed(backend)) => {
                 let bpr = cols / 32;
                 let owned;
                 let xq = match xq {
@@ -520,7 +523,7 @@ impl Qwen2Model {
         let mut up = vec![0.0f32; c.ffn_dim];
         let mut scores = vec![0.0f32; pos + 1];
         let quant = |x: &[f32]| match path {
-            Path::Optimized(_) => Some(quantize_row_q8_0(x)),
+            Path::Optimized(_) | Path::Mixed(_) => Some(quantize_row_q8_0(x)),
             Path::Reference => None,
         };
         for (li, l) in self.layers.iter().enumerate() {
@@ -571,7 +574,10 @@ impl Qwen2Model {
                     }
                 }
             }
-            l.wo.matvec(&att, quant(&att).as_deref(), path, &mut o);
+            match path {
+                Path::Mixed(_) => l.wo.matvec(&att, None, Path::Reference, &mut o),
+                _ => l.wo.matvec(&att, quant(&att).as_deref(), path, &mut o),
+            }
             for (a, b) in x.iter_mut().zip(&o) {
                 *a += b;
             }
@@ -695,74 +701,67 @@ pub struct Tokenizer {
     from_char: HashMap<char, u8>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Class {
-    Letter,
-    Digit,
-    Space,
-    Other,
-}
-
-fn class(c: char) -> Class {
-    if c.is_alphabetic() {
-        Class::Letter
-    } else if c.is_numeric() {
-        Class::Digit
-    } else if c.is_whitespace() {
-        Class::Space
-    } else {
-        Class::Other
-    }
-}
-
-/// Simplified Qwen2 pre-tokenizer: an optional single space joins the word after it, digits are
-/// split one by one, punctuation runs stay together and spaces before a newline stay separate.
+/// Qwen2 pre-tokenizer, following its regex alternative by alternative:
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`.
 fn pre_tokenize(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
+    const CONTRACTIONS: [&str; 7] = ["s", "t", "re", "ve", "m", "ll", "d"];
+    let ch: Vec<char> = text.chars().collect();
+    let n = ch.len();
+    let letter = |c: char| c.is_alphabetic();
+    let digit = |c: char| c.is_numeric();
+    let newline = |c: char| c == '\n' || c == '\r';
+    let space = |c: char| c.is_whitespace();
+    let other = |c: char| !space(c) && !letter(c) && !digit(c);
     let mut out = Vec::new();
     let mut i = 0;
-    while i < chars.len() {
+    while i < n {
         let start = i;
-        let mut c = chars[i];
-        if c == ' '
-            && i + 1 < chars.len()
-            && matches!(class(chars[i + 1]), Class::Letter | Class::Other)
-            && chars[i + 1] != ' '
-        {
+        let c = ch[i];
+        let contraction = if c == '\'' {
+            CONTRACTIONS.iter().find_map(|suf| {
+                let k = suf.chars().count();
+                let hit = i + 1 + k <= n
+                    && ch[i + 1..i + 1 + k]
+                        .iter()
+                        .zip(suf.chars())
+                        .all(|(a, b)| a.to_lowercase().eq(b.to_lowercase()));
+                hit.then_some(k)
+            })
+        } else {
+            None
+        };
+        if let Some(k) = contraction {
+            i += 1 + k;
+        } else if letter(c) || (!newline(c) && !digit(c) && i + 1 < n && letter(ch[i + 1])) {
             i += 1;
-            c = chars[i];
-        }
-        let k = class(c);
-        i += 1;
-        match k {
-            Class::Digit => {}
-            Class::Space => {
-                // Like `\s+(?!\S)`: the last space before a word or symbol goes with it.
-                while i < chars.len() && class(chars[i]) == Class::Space {
-                    if chars[i] == ' '
-                        && i + 1 < chars.len()
-                        && matches!(class(chars[i + 1]), Class::Letter | Class::Other)
-                    {
-                        break;
-                    }
-                    i += 1;
-                }
+            while i < n && letter(ch[i]) {
+                i += 1;
             }
-            Class::Other => {
-                while i < chars.len() && class(chars[i]) == Class::Other {
-                    i += 1;
-                }
-                while i < chars.len() && (chars[i] == '\n' || chars[i] == '\r') {
-                    i += 1;
-                }
+        } else if digit(c) {
+            i += 1;
+        } else if other(c) || (c == ' ' && i + 1 < n && other(ch[i + 1])) {
+            i += 1;
+            while i < n && other(ch[i]) {
+                i += 1;
             }
-            Class::Letter => {
-                while i < chars.len() && class(chars[i]) == Class::Letter {
-                    i += 1;
-                }
+            while i < n && newline(ch[i]) {
+                i += 1;
+            }
+        } else {
+            // Whitespace run.
+            let mut j = i;
+            while j < n && space(ch[j]) {
+                j += 1;
+            }
+            if let Some(last_nl) = (i..j).rev().find(|&k| newline(ch[k])) {
+                i = last_nl + 1;
+            } else if j < n && j - i > 1 {
+                i = j - 1;
+            } else {
+                i = j;
             }
         }
-        out.push(chars[start..i].iter().collect());
+        out.push(ch[start..i].iter().collect());
     }
     out
 }
@@ -881,6 +880,21 @@ pub fn greedy_parity(
     n_new: usize,
     backend: &dyn ComputeBackend,
 ) -> Result<(Vec<usize>, SequenceParity, Vec<StepRecord>), String> {
+    let (cont, mut runs) = greedy_parity_paths(model, prompt, n_new, &[Path::Optimized(backend)])?;
+    let (p, steps) = runs.remove(0);
+    Ok((cont, p, steps))
+}
+
+/// Parity counters and per-position records of one candidate path.
+pub type PathRun = (SequenceParity, Vec<StepRecord>);
+
+/// [`greedy_parity`] for several candidate paths against one reference decode.
+pub fn greedy_parity_paths(
+    model: &Qwen2Model,
+    prompt: &[usize],
+    n_new: usize,
+    paths: &[Path<'_>],
+) -> Result<(Vec<usize>, Vec<PathRun>), String> {
     if prompt.is_empty() {
         return Err("empty prompt".into());
     }
@@ -897,40 +911,44 @@ pub fn greedy_parity(
         ref_logits.push(l);
     }
     let ref_secs = t0.elapsed().as_secs_f64();
-    let mut cache = model.new_cache(total);
-    let mut p = SequenceParity {
-        positions: 0,
-        argmax_matches: 0,
-        max_logit_abs_err: 0.0,
-        nll_ref: 0.0,
-        nll_opt: 0.0,
-        ref_secs,
-        opt_secs: 0.0,
-    };
-    let mut steps = Vec::with_capacity(total - 1);
-    let t1 = std::time::Instant::now();
-    for pos in 0..total - 1 {
-        let l = model.forward(seq[pos], &mut cache, Path::Optimized(backend))?;
-        let r = &ref_logits[pos];
-        let next = seq[pos + 1];
-        p.positions += 1;
-        p.argmax_matches += usize::from(argmax(&l) == argmax(r));
-        p.max_logit_abs_err = l
-            .iter()
-            .zip(r)
-            .fold(p.max_logit_abs_err, |m, (a, b)| m.max((a - b).abs()));
-        let step = StepRecord {
-            ref_argmax: argmax(r),
-            opt_argmax: argmax(&l),
-            nll_ref: nll(r, next),
-            nll_opt: nll(&l, next),
+    let mut runs = Vec::with_capacity(paths.len());
+    for path in paths {
+        let mut cache = model.new_cache(total);
+        let mut p = SequenceParity {
+            positions: 0,
+            argmax_matches: 0,
+            max_logit_abs_err: 0.0,
+            nll_ref: 0.0,
+            nll_opt: 0.0,
+            ref_secs,
+            opt_secs: 0.0,
         };
-        p.nll_ref += step.nll_ref;
-        p.nll_opt += step.nll_opt;
-        steps.push(step);
+        let mut steps = Vec::with_capacity(total - 1);
+        let t1 = std::time::Instant::now();
+        for pos in 0..total - 1 {
+            let l = model.forward(seq[pos], &mut cache, *path)?;
+            let r = &ref_logits[pos];
+            let next = seq[pos + 1];
+            p.positions += 1;
+            p.argmax_matches += usize::from(argmax(&l) == argmax(r));
+            p.max_logit_abs_err = l
+                .iter()
+                .zip(r)
+                .fold(p.max_logit_abs_err, |m, (a, b)| m.max((a - b).abs()));
+            let step = StepRecord {
+                ref_argmax: argmax(r),
+                opt_argmax: argmax(&l),
+                nll_ref: nll(r, next),
+                nll_opt: nll(&l, next),
+            };
+            p.nll_ref += step.nll_ref;
+            p.nll_opt += step.nll_opt;
+            steps.push(step);
+        }
+        p.opt_secs = t1.elapsed().as_secs_f64();
+        runs.push((p, steps));
     }
-    p.opt_secs = t1.elapsed().as_secs_f64();
-    Ok((seq[prompt.len()..].to_vec(), p, steps))
+    Ok((seq[prompt.len()..].to_vec(), runs))
 }
 
 #[cfg(test)]
@@ -1204,6 +1222,24 @@ mod tests {
     }
 
     #[test]
+    fn mixed_path_runs_and_sits_between_reference_and_optimized() {
+        let (m, _) = load_tiny();
+        let b = CpuSwarBackend;
+        let (cont, runs) = greedy_parity_paths(
+            &m,
+            &[3, 4, 5],
+            6,
+            &[Path::Optimized(&b), Path::Mixed(&b), Path::Reference],
+        )
+        .unwrap();
+        assert_eq!((cont.len(), runs.len()), (6, 3));
+        // The reference replayed against itself is exact.
+        assert_eq!(runs[2].0.argmax_matches, runs[2].0.positions);
+        assert_eq!(runs[2].0.max_logit_abs_err, 0.0);
+        assert!(runs[1].0.max_logit_abs_err.is_finite() && runs[1].0.nll_opt.is_finite());
+    }
+
+    #[test]
     fn probe_records_every_block_and_site_without_changing_logits() {
         let (m, _) = load_tiny();
         let backend = CpuSwarBackend;
@@ -1270,6 +1306,14 @@ mod tests {
             pre_tokenize("The capital  is 42!\n"),
             vec!["The", " capital", " ", " is", " ", "4", "2", "!\n"]
         );
+        assert_eq!(pre_tokenize("man's"), vec!["man", "'s"]);
+        assert_eq!(pre_tokenize("I'LL go"), vec!["I", "'LL", " go"]);
+        assert_eq!(
+            pre_tokenize("(ok) \"hi\""),
+            vec!["(ok", ")", " \"", "hi", "\""]
+        );
+        assert_eq!(pre_tokenize("a\n\n  b"), vec!["a", "\n\n", " ", " b"]);
+        assert_eq!(pre_tokenize("x   "), vec!["x", "   "]);
     }
 
     #[test]
@@ -1364,11 +1408,23 @@ mod tests {
             (0usize, 0usize, 0f32, 0f64, 0f64, 0f64, 0f64, 0usize);
         let mut rows = String::new();
         let mut first = String::new();
+        let (mut mix_hits, mut mix_nll, mut mix_secs) = (0usize, 0f64, 0f64);
         let (mut seq_tsv, mut steps_tsv) = (String::new(), String::new());
         for (i, text) in prompts.iter().enumerate() {
             let ids = tok.encode(text).unwrap();
             ptoks += ids.len();
-            let (cont, p, steps) = greedy_parity(&m, &ids, n_new, &backend).unwrap();
+            let (cont, mut runs) = greedy_parity_paths(
+                &m,
+                &ids,
+                n_new,
+                &[Path::Optimized(&backend), Path::Mixed(&backend)],
+            )
+            .unwrap();
+            let (mp, _) = runs.pop().unwrap();
+            let (p, steps) = runs.pop().unwrap();
+            mix_hits += mp.argmax_matches;
+            mix_nll += mp.nll_opt;
+            mix_secs += mp.opt_secs;
             let all: Vec<String> = ids.iter().chain(&cont).map(|t| t.to_string()).collect();
             seq_tsv.push_str(&format!("{i}\t{text}\t{}\n", all.join(" ")));
             for (k, st) in steps.iter().enumerate() {
@@ -1497,7 +1553,20 @@ mod tests {
             m.resident_bytes() as f64 / (1024.0 * 1024.0),
             std::thread::available_parallelism().map_or(1, |t| t.get()),
         );
-        let report = format!("{report}{diagnostics}");
+        let ppl_mix = (mix_nll / pos as f64).exp();
+        let mixed = format!(
+            "\n## Mixed precision: `attn_output` input kept in `f32`\n\n\
+             | Metric | Value |\n|---|---|\n\
+             | Greedy next-token parity vs f64 reference | {mix_hits}/{pos} ({:.2}%) |\n\
+             | Perplexity (mixed) | {ppl_mix:.4} |\n\
+             | ppl_delta vs f64 reference | {:.4} |\n\
+             | tok/s (mixed) | {:.2} |\n",
+            100.0 * mix_hits as f64 / pos as f64,
+            (ppl_mix - ppl_ref).abs(),
+            pos as f64 / mix_secs.max(1e-9),
+        );
+        println!("{mixed}");
+        let report = format!("{report}{mixed}{diagnostics}");
         std::fs::write(root.join("tensor_benchmark_report.md"), &report).unwrap();
         println!("{report}");
         assert!(
