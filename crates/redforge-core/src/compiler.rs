@@ -44,17 +44,45 @@ pub struct ToolchainStatus {
 
 impl ToolchainStatus {
     pub fn detect() -> Self {
-        let blood_version = probe_version("blood", &["--no-color", "--version"])
-            .or_else(|| probe_version("blood", &["--version"]));
-        let forge_version = probe_forge();
-        let cargo_version = probe_version("cargo", &["--version"]);
-        let zig_version = probe_version("zig", &["version"]);
-        let clang_version = probe_first_line("clang", &["--version"]);
-        let gcc_version = probe_first_line("gcc", &["--version"]);
         let rattle_bin = crate::adapters::resolve_rattle_bin();
-        let rattle_version =
-            probe_first_line(rattle_bin.to_string_lossy().as_ref(), &["--version"]);
-        let perf_available = probe_version("perf", &["--version"]).is_some();
+        let rattle = rattle_bin.to_string_lossy();
+        // Each probe starts a process and some take a while, so they all run at once.
+        let (
+            blood_version,
+            forge_version,
+            cargo_version,
+            zig_version,
+            clang_version,
+            gcc_version,
+            rattle_version,
+            perf_version,
+        ) = std::thread::scope(|s| {
+            let blood = s.spawn(|| {
+                probe_version("blood", &["--no-color", "--version"])
+                    .or_else(|| probe_version("blood", &["--version"]))
+            });
+            let forge = s.spawn(probe_forge);
+            let cargo = s.spawn(|| probe_version("cargo", &["--version"]));
+            let zig = s.spawn(|| probe_version("zig", &["version"]));
+            let clang = s.spawn(|| probe_first_line("clang", &["--version"]));
+            let gcc = s.spawn(|| probe_first_line("gcc", &["--version"]));
+            let rattle = s.spawn(|| probe_first_line(&rattle, &["--version"]));
+            let perf = s.spawn(|| probe_version("perf", &["--version"]));
+            let found = |probe: std::thread::ScopedJoinHandle<'_, Option<String>>| {
+                probe.join().unwrap_or_default()
+            };
+            (
+                found(blood),
+                found(forge),
+                found(cargo),
+                found(zig),
+                found(clang),
+                found(gcc),
+                found(rattle),
+                found(perf),
+            )
+        });
+        let perf_available = perf_version.is_some();
         let gnu_time_available = Path::new("/usr/bin/time").exists();
         let sandbox = crate::sandbox::sandbox_status();
 
