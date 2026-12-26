@@ -170,7 +170,7 @@ fn run(
     let np = ids.len();
     let mut cache = m.new_cache(np + n_new);
     let mut hs = Vec::new();
-    let head = m.head();
+    let head = m.resident_head().unwrap();
     let mut p = 0;
     while p < ids.len() && p < np + n_new - 1 {
         let h = m
@@ -237,7 +237,7 @@ fn real_exact_study() {
         let (mut col_h, mut pair) = (0f64, vec![0u64; 256]);
         for l in &m.layers {
             let mat = [&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down][s];
-            if let Matrix::Q4_0 { blocks, cols, .. } = mat {
+            if let Weight::Resident(Matrix::Q4_0 { blocks, cols, .. }) = mat {
                 let mut per_col = vec![[0u64; 16]; *cols];
                 for (bi, b) in blocks.iter().enumerate() {
                     let base = bi % (cols / 32) * 32;
@@ -271,7 +271,7 @@ fn real_exact_study() {
     say(&mut out, format!("- all layers: {:.3}", entropy(&tot)));
 
     // ---- 2. twin tables --------------------------------------------------------------------
-    let (Some(Matrix::Q8_0 { rows, cols, raw }), Matrix::Q4_0 { blocks: eb, .. }) =
+    let (Some(Weight::Resident(Matrix::Q8_0 { rows, cols, raw })), Matrix::Q4_0 { blocks: eb, .. }) =
         (&m.output, m.embedding().unwrap())
     else {
         panic!("expected a Q8_0 head and a Q4_0 embedding");
@@ -446,7 +446,7 @@ fn real_exact_study() {
 
     // ---- 4. exact skipping in the head ------------------------------------------------------
     let b = CpuSwarBackend;
-    let head = m.output.as_ref().unwrap();
+    let head = m.resident_head().unwrap();
     let t1 = std::time::Instant::now();
     let mut exact: Vec<Vec<f32>> = Vec::new();
     for h in &held_h {
