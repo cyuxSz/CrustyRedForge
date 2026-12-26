@@ -174,6 +174,15 @@ jobs:
           grep -q "real_qwen2_greedy_parity_report ... ok" qwen2_parity.txt
           test -s tensor_benchmark_report.md
 
+      # Each mode runs alone so VmHWM is the peak of that mode only (appends to the report).
+      - name: Peak RSS, weights in RAM vs left in the file (one process per mode)
+        run: |
+          cargo test -p redforge-tensor --release -- --ignored --exact qwen2::tests::peak_rss_resident_real --nocapture | tee peak_resident.txt
+          grep -q "peak_rss_resident_real ... ok" peak_resident.txt
+          cargo test -p redforge-tensor --release -- --ignored --exact qwen2::tests::peak_rss_streamed_real --nocapture | tee peak_streamed.txt
+          grep -q "peak_rss_streamed_real ... ok" peak_streamed.txt
+          grep -q "Peak RSS of a whole process" tensor_benchmark_report.md
+
       # Independent reference: llama.cpp pinned to an official release tag and commit, built only
       # here, and cached until the tag or tools/llama_ref changes.
       - name: Cache the pinned llama.cpp build
@@ -220,6 +229,8 @@ jobs:
           path: |
             gguf_stream_report.txt
             qwen2_parity.txt
+            peak_resident.txt
+            peak_streamed.txt
             qwen2_steps.tsv
             llama_ref.tsv
             llama_compare.txt
