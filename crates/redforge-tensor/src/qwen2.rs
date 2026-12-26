@@ -7,17 +7,20 @@
 //!     [`ComputeBackend`] (e.g. [`crate::CpuSwarBackend`]).
 //!   - [`Path::Reference`]: weights dequantized row by row and dotted with `f32` activations in
 //!     `f64` (golden oracle for the kernel path).
-//! - [`Tokenizer`]: byte-level BPE from the GGUF vocabulary and merges. The pre-tokenizer is a
-//!   simplified version of Qwen2's (space-prefixed words, digits one by one, punctuation runs).
-//! - Zero `unsafe`; rows are split across threads with `std::thread::scope`.
+//! - [`Tokenizer`]: byte-level BPE from the GGUF vocabulary and merges, with Qwen2's
+//!   pre-tokenizer regex (contractions, letters, single digits, punctuation, newlines, spaces).
+//! - Zero `unsafe`; rows are split across a persistent thread pool ([`with_pool`]) or, without
+//!   one, `std::thread::scope`. The token embedding can stay in the file
+//!   ([`Qwen2Model::stream_embedding`]).
 
 use crate::gguf::{
-    GgmlType, GgufFile, GgufLimits, GgufValue, Q8_0_BLOCK_BYTES, TensorInfo, quantize_row_q8_0,
+    GgmlType, GgufFile, GgufLimits, GgufValue, Q4_0_BLOCK_BYTES, Q8_0_BLOCK_BYTES, TensorInfo,
+    decode_q4_0, quantize_row_q8_0,
 };
 use crate::{ComputeBackend, Q4Block, Q8Block, f16_to_f32};
 use std::collections::HashMap;
-use std::io::{Read, Seek};
-use std::sync::{Arc, mpsc};
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::{Arc, Mutex, mpsc};
 
 /// Which matmul path a forward pass uses.
 #[derive(Clone, Copy)]
@@ -517,10 +520,101 @@ struct Layer {
     w_down: Matrix,
 }
 
+/// A seekable byte source that can move between threads (a `File`, or a `Cursor` in tests).
+pub trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
+
+/// Where the token embedding lives. The embedding is only ever read one row per token, so when
+/// the LM head is a separate tensor it can stay in the GGUF file: one row (504 bytes for
+/// Qwen2.5-0.5B) is read per token instead of keeping the whole table (73 MiB) in RAM.
+enum Embedding {
+    Resident(Matrix),
+    OnDisk {
+        src: Mutex<Box<dyn ReadSeek>>,
+        /// Absolute file offset of row 0.
+        start: u64,
+        ty: GgmlType,
+        rows: usize,
+        cols: usize,
+        row_bytes: usize,
+    },
+}
+
+impl Embedding {
+    /// Writes row `r`, decoded exactly as [`Matrix::row`] does, into `out`.
+    fn row(&self, r: usize, out: &mut [f32]) -> Result<(), String> {
+        match self {
+            Self::Resident(m) => {
+                m.row(r, out);
+                Ok(())
+            }
+            Self::OnDisk {
+                src,
+                start,
+                ty,
+                rows,
+                cols,
+                row_bytes,
+            } => {
+                if r >= *rows {
+                    return Err(format!("token {r} is outside the embedding"));
+                }
+                let mut raw = vec![0u8; *row_bytes];
+                {
+                    let mut f = src
+                        .lock()
+                        .map_err(|_| "embedding reader poisoned".to_string())?;
+                    let at = start
+                        .checked_add((r as u64) * (*row_bytes as u64))
+                        .ok_or("embedding offset overflow")?;
+                    f.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
+                    f.read_exact(&mut raw).map_err(|e| e.to_string())?;
+                }
+                let one = match ty {
+                    GgmlType::Q4_0 => {
+                        let mut blocks = Vec::with_capacity(*cols / 32);
+                        decode_q4_0(&raw, &mut blocks);
+                        Matrix::Q4_0 {
+                            rows: 1,
+                            cols: *cols,
+                            blocks,
+                        }
+                    }
+                    GgmlType::Q8_0 => Matrix::Q8_0 {
+                        rows: 1,
+                        cols: *cols,
+                        raw,
+                    },
+                    GgmlType::F32 => Matrix::F32 {
+                        rows: 1,
+                        cols: *cols,
+                        data: raw
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|b| f32::from_le_bytes(*b))
+                            .collect(),
+                    },
+                    _ => return Err("unsupported embedding type".into()),
+                };
+                one.row(0, out);
+                Ok(())
+            }
+        }
+    }
+
+    fn resident_bytes(&self) -> usize {
+        match self {
+            Self::Resident(m) => m.resident_bytes(),
+            Self::OnDisk { .. } => 0,
+        }
+    }
+}
+
 /// Loaded Qwen2 weights.
 pub struct Qwen2Model {
     pub cfg: Qwen2Config,
-    embd: Matrix,
+    embd: Embedding,
     layers: Vec<Layer>,
     out_norm: Vec<f32>,
     /// `None` when the LM head is tied to the embedding.
@@ -666,7 +760,7 @@ impl Qwen2Model {
         };
         Ok(Self {
             cfg,
-            embd,
+            embd: Embedding::Resident(embd),
             layers,
             out_norm,
             output,
@@ -783,7 +877,7 @@ impl Qwen2Model {
         let (dim, kv_dim, ffn) = (c.dim, c.n_kv_head * c.head_dim, c.ffn_dim);
         let mut x = vec![0.0f32; n * dim];
         for (p, t) in tokens.iter().enumerate() {
-            self.embd.row(*t, &mut x[p * dim..(p + 1) * dim]);
+            self.embd.row(*t, &mut x[p * dim..(p + 1) * dim])?;
         }
         let mut h = vec![0.0f32; n * dim];
         let mut q = vec![0.0f32; n * dim];
@@ -856,7 +950,7 @@ impl Qwen2Model {
         let last = x[(n - 1) * dim..].to_vec();
         let mut xl = vec![0.0f32; dim];
         rmsnorm(&last, &self.out_norm, c.rms_eps, &mut xl);
-        let head = self.output.as_ref().unwrap_or(&self.embd);
+        let head = self.head();
         let mut logits = vec![0.0f32; c.vocab];
         mm(head, &xl, quant(&xl).as_deref(), 1, path, &mut logits);
         cache.len += n;
@@ -875,6 +969,64 @@ impl Qwen2Model {
             n += (l.attn_norm.len() + l.ffn_norm.len() + l.bq.len() + l.bk.len() + l.bv.len()) * 4;
         }
         n
+    }
+
+    /// The LM head: `output.weight`, or the embedding when they are tied.
+    fn head(&self) -> &Matrix {
+        match (&self.output, &self.embd) {
+            (Some(m), _) | (None, Embedding::Resident(m)) => m,
+            (None, Embedding::OnDisk { .. }) => {
+                unreachable!(
+                    "stream_embedding refuses a tied head, so the embedding stays resident"
+                )
+            }
+        }
+    }
+
+    /// Whether the token embedding is read from the file per token.
+    pub fn embedding_on_disk(&self) -> bool {
+        matches!(self.embd, Embedding::OnDisk { .. })
+    }
+
+    /// Moves the token embedding out of RAM: from now on each token reads its one row from
+    /// `src` (the same GGUF file `g` was parsed from). Lossless: rows decode with the same code,
+    /// so logits are bit-identical. Refused when the LM head is tied to the embedding, because
+    /// the head reads every row on every token. Returns the bytes freed.
+    pub fn stream_embedding<R: Read + Seek + Send + 'static>(
+        &mut self,
+        g: &GgufFile,
+        src: R,
+    ) -> Result<usize, String> {
+        if self.output.is_none() {
+            return Err("the LM head is tied to the embedding; it must stay in RAM".into());
+        }
+        let Embedding::Resident(m) = &self.embd else {
+            return Ok(0);
+        };
+        let t = g
+            .tensor("token_embd.weight")
+            .ok_or("missing tensor token_embd.weight")?;
+        let (rows, cols) = (m.rows(), m.cols());
+        let row_bytes = match t.ggml_type {
+            GgmlType::Q4_0 => cols / 32 * Q4_0_BLOCK_BYTES as usize,
+            GgmlType::Q8_0 => cols / 32 * Q8_0_BLOCK_BYTES as usize,
+            GgmlType::F32 => cols * 4,
+            _ => return Err("unsupported embedding type".into()),
+        };
+        let start = g
+            .data_offset
+            .checked_add(t.offset)
+            .ok_or("embedding offset overflow")?;
+        let freed = m.resident_bytes();
+        self.embd = Embedding::OnDisk {
+            src: Mutex::new(Box::new(src)),
+            start,
+            ty: t.ggml_type,
+            rows,
+            cols,
+            row_bytes,
+        };
+        Ok(freed)
     }
 
     pub fn new_cache(&self, max_len: usize) -> KvCache {
@@ -973,7 +1125,7 @@ impl Qwen2Model {
         let pos = cache.len;
         let kv_dim = c.n_kv_head * c.head_dim;
         let mut x = vec![0.0f32; c.dim];
-        self.embd.row(token, &mut x);
+        self.embd.row(token, &mut x)?;
         let mut h = vec![0.0f32; c.dim];
         let mut q = vec![0.0f32; c.dim];
         let mut k = vec![0.0f32; kv_dim];
@@ -1032,7 +1184,7 @@ impl Qwen2Model {
             }
         }
         rmsnorm(&x.clone(), &self.out_norm, c.rms_eps, &mut x);
-        let head = self.output.as_ref().unwrap_or(&self.embd);
+        let head = self.head();
         let mut logits = vec![0.0f32; c.vocab];
         mv(head, &x, quant(&x).as_deref(), path, &mut logits);
         if let Some(p) = probe {
@@ -1933,6 +2085,61 @@ mod tests {
         line.split_whitespace().nth(1)?.parse().ok()
     }
 
+    #[test]
+    fn embedding_on_disk_is_bit_exact_and_frees_its_bytes() {
+        let bytes = tiny_model();
+        let lim = GgufLimits::default();
+        let mut r = Cursor::new(bytes.clone());
+        let g = GgufFile::read_header(&mut r, &lim).unwrap();
+        let resident = Qwen2Model::load(&g, &mut r, &lim).unwrap();
+        let mut disk = Qwen2Model::load(&g, &mut Cursor::new(bytes.clone()), &lim).unwrap();
+        let before = disk.resident_bytes();
+        let freed = disk.stream_embedding(&g, Cursor::new(bytes)).unwrap();
+        assert!(disk.embedding_on_disk());
+        assert_eq!(freed, 96 * 64 / 32 * 18);
+        assert_eq!(disk.resident_bytes(), before - freed);
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let be = CpuSwarBackend;
+        for path in [Path::Reference, Path::Optimized(&be)] {
+            let (mut c1, mut c2) = (resident.new_cache(8), disk.new_cache(8));
+            for t in [3usize, 95, 0, 41] {
+                let a = resident.forward(t, &mut c1, path).unwrap();
+                let b = disk.forward(t, &mut c2, path).unwrap();
+                assert_eq!(bits(&a), bits(&b));
+            }
+            let a = resident.prefill(&[7, 8, 9], &mut c1, path, None).unwrap();
+            let b = disk.prefill(&[7, 8, 9], &mut c2, path, None).unwrap();
+            assert_eq!(bits(&a), bits(&b));
+        }
+        // Out of range and a second call.
+        assert!(
+            disk.forward(96, &mut disk.new_cache(2), Path::Reference)
+                .is_err()
+        );
+        assert_eq!(
+            disk.stream_embedding(&g, Cursor::new(Vec::new())).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn embedding_on_disk_refuses_a_tied_head_and_reports_read_errors() {
+        let bytes = tiny_model();
+        let lim = GgufLimits::default();
+        let mut r = Cursor::new(bytes.clone());
+        let g = GgufFile::read_header(&mut r, &lim).unwrap();
+        let mut m = Qwen2Model::load(&g, &mut r, &lim).unwrap();
+        let head = m.output.take();
+        assert!(m.stream_embedding(&g, Cursor::new(bytes)).is_err());
+        assert!(!m.embedding_on_disk());
+        m.output = head;
+        // A source that is too short gives an error, not a panic or garbage.
+        m.stream_embedding(&g, Cursor::new(vec![0u8; 16])).unwrap();
+        let mut c = m.new_cache(2);
+        assert!(m.forward(1, &mut c, Path::Reference).is_err());
+        assert!(m.prefill(&[1], &mut c, Path::Reference, None).is_err());
+    }
+
     /// Real model run: `models/real.gguf` (Qwen2.5-0.5B-Instruct Q4_0) in the workspace root.
     /// Writes `tensor_benchmark_report.md` there. Skips when the file is absent.
     #[test]
@@ -2242,8 +2449,8 @@ mod tests {
              | Load time | {load_secs:.2} s |\n\
              | Threads | {} |\n\n\
              | Prompt | Reference continuation | Parity |\n|---|---|---|\n{rows}\n\
-             Not covered yet: an independent reference implementation (e.g. llama.cpp), batched prefill, \
-             `I2_S`/BitNet weights and MoE expert offloading.\n",
+             The llama.cpp comparison is appended below by its own CI step. Not covered yet: \
+             `I2_S`/BitNet weights, MoE expert offloading and a smaller KV cache format.\n",
             prompts.len(),
             miss_margins.iter().filter(|m| **m < 0.25).count(),
             miss_margins.iter().filter(|m| **m < 1.0).count(),
@@ -2269,7 +2476,63 @@ mod tests {
             pos as f64 / mix_secs.max(1e-9),
         );
         println!("{mixed}");
-        let report = format!("{report}{mixed}{ab}{prefill}{diagnostics}");
+        // Token embedding read from the file per token, same run. Lossless, so the logits of the
+        // A/B sequences must match bit for bit; resident weights and VmRSS drop by the table.
+        let vm_rss_kib = || -> Option<u64> {
+            let s = std::fs::read_to_string("/proc/self/status").ok()?;
+            let line = s.lines().find(|l| l.starts_with("VmRSS:"))?;
+            line.split_whitespace().nth(1)?.parse().ok()
+        };
+        let run_ab = |m: &Qwen2Model| -> (u64, f64) {
+            with_pool(0, |pool| {
+                let path = Path::Optimized(&backend);
+                let mut hash = 0xcbf2_9ce4_8422_2325u64;
+                let t0 = std::time::Instant::now();
+                for ids in &ab_seqs {
+                    let mut c = m.new_cache(ids.len());
+                    for t in ids {
+                        for v in m.forward_pooled(*t, &mut c, path, pool).unwrap() {
+                            hash = (hash ^ u64::from(v.to_bits())).wrapping_mul(0x0100_0000_01b3);
+                        }
+                    }
+                }
+                (hash, ab_tokens as f64 / t0.elapsed().as_secs_f64())
+            })
+        };
+        let (w_before, rss_before) = (m.resident_bytes(), vm_rss_kib());
+        let (hash_res, tps_res) = run_ab(&m);
+        let mut m = m;
+        let freed = m
+            .stream_embedding(
+                &g,
+                std::fs::File::open(root.join("models/real.gguf")).unwrap(),
+            )
+            .unwrap();
+        let rss_after = vm_rss_kib();
+        let (hash_disk, tps_disk) = run_ab(&m);
+        assert_eq!(
+            hash_res, hash_disk,
+            "embedding on disk must give bit-identical logits"
+        );
+        let mib = |b: usize| b as f64 / (1024.0 * 1024.0);
+        let kmib =
+            |k: Option<u64>| k.map_or("n/a".to_string(), |k| format!("{:.0}", k as f64 / 1024.0));
+        let embd_section = format!(
+            "\n## Token embedding kept in the file (same run, {ab_tokens} tokens, optimized path, pool)\n\n\
+             | Metric | In RAM | Read per token from the file |\n|---|---|---|\n\
+             | Weights resident | {:.1} MiB | {:.1} MiB (−{:.1} MiB) |\n\
+             | VmRSS of the test process | {} MiB | {} MiB |\n\
+             | Decode tok/s | {tps_res:.2} | {tps_disk:.2} |\n\
+             | Logits bit-identical | | {} |\n",
+            mib(w_before),
+            mib(m.resident_bytes()),
+            mib(freed),
+            kmib(rss_before),
+            kmib(rss_after),
+            hash_res == hash_disk,
+        );
+        println!("{embd_section}");
+        let report = format!("{report}{mixed}{ab}{prefill}{embd_section}{diagnostics}");
         std::fs::write(root.join("tensor_benchmark_report.md"), &report).unwrap();
         println!("{report}");
         assert!(
