@@ -152,6 +152,7 @@ pub struct LeanHead<'a, S> {
     delta: f64,
     /// Upper bound of `‖w_i‖ + ‖s_i‖`, for the rounding slack.
     norm: f64,
+    kernel: &'a dyn ComputeBackend,
 }
 
 fn threads() -> usize {
@@ -287,6 +288,13 @@ fn describe_row(raw: &[u8], sketch: &[Q4Block], dirs: &[Vec<f32>]) -> Result<Row
 }
 
 impl<'a, S: RowSource> LeanHead<'a, S> {
+    /// Uses another kernel for the bounds and the full scans. All of them give the same bits, so the
+    /// tokens can't change.
+    pub fn with_kernel(mut self, kernel: &'a dyn ComputeBackend) -> Self {
+        self.kernel = kernel;
+        self
+    }
+
     /// Reads the head once, in small chunks, and keeps `k + 8` bytes per row (`k = dirs.len()`).
     /// `embd` is used as the sketch when it is in RAM and `Q4_0` of the same shape; otherwise a `Q4_0`
     /// sketch is built from the head.
@@ -370,6 +378,7 @@ impl<'a, S: RowSource> LeanHead<'a, S> {
         parts.sort_by_key(|p| p.0);
         let mut head = Self {
             source,
+            kernel: &CpuRows8Backend,
             rows,
             cols,
             sketch: Cow::Borrowed(twin.unwrap_or(&[])),
@@ -438,7 +447,8 @@ impl<'a, S: RowSource> LeanHead<'a, S> {
         let mut ub = vec![0f32; self.rows];
         par_runs(&mut ub, |start, part| {
             let end = start + part.len();
-            CpuRows8Backend.q4_0_rows(&self.sketch[start * bpr..end * bpr], xq, 1, part);
+            self.kernel
+                .q4_0_rows(&self.sketch[start * bpr..end * bpr], xq, 1, part);
             for (o, i) in part.iter_mut().zip(start..) {
                 let coarse = *o;
                 let mut p = 0f64;
@@ -502,7 +512,7 @@ impl<'a, S: RowSource> LeanHead<'a, S> {
                     }
                     return;
                 }
-                CpuRows8Backend.q8_0_rows(b, xq, 1, c);
+                self.kernel.q8_0_rows(b, xq, 1, c);
             }
         });
         match failed.into_inner() {

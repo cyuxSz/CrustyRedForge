@@ -2673,6 +2673,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "redforge-simd"
+version = "1.5.0"
+dependencies = [
+ "redforge-tensor",
+]
+
+[[package]]
 name = "redforge-tensor"
 version = "1.5.0"
 dependencies = [
