@@ -183,6 +183,46 @@ jobs:
           grep -q "peak_rss_streamed_real ... ok" peak_streamed.txt
           grep -q "Peak RSS of a whole process" tensor_benchmark_report.md
 
+      # Weights read from the file when it is NOT in the page cache: each run gets a memory
+      # cgroup too small to cache the 429 MB model, so every read of a streamed matrix goes to
+      # the disk, as on a machine where the model does not fit in RAM. Read-ahead (this branch)
+      # vs the base branch without it, same binary flags, same 16 greedy tokens.
+      - name: Weights streamed with the file outside the page cache (read-ahead vs base)
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          git fetch -q --depth=1 origin claude/gguf-streaming
+          git worktree add -q /tmp/base FETCH_HEAD
+          ln -s "$PWD/models" /tmp/base/models
+          cp peak_rss_resident.tsv /tmp/base/
+          bin() { (cd "$1" && cargo test -p redforge-tensor --release --no-run --message-format=json 2>/dev/null \
+            | jq -r 'select(.profile.test == true and .target.name == "redforge_tensor") | .executable' | head -1); }
+          HEAD_BIN=$(bin .); BASE_BIN=$(bin /tmp/base)
+          test -x "$HEAD_BIN" && test -x "$BASE_BIN"
+          cp tensor_benchmark_report.md /tmp/report.keep
+          cold() {
+            sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
+            sudo systemd-run --scope --quiet -p MemoryMax=160M -p MemorySwapMax=0 \
+              sudo -u "$USER" "$1" --ignored --exact qwen2::tests::peak_rss_streamed_real --nocapture --test-threads=1
+          }
+          for round in 1 2; do
+            cold "$BASE_BIN" | tee -a cold_base.txt
+            cold "$HEAD_BIN" | tee -a cold_head.txt
+          done
+          cp /tmp/report.keep tensor_benchmark_report.md
+          row() { grep -E "read from the file \(.load_streaming.\)" "$1" | sed 's/^/    /'; }
+          {
+            echo
+            echo "## Weights streamed with the file outside the page cache (memory cgroup of 160 MiB, page cache dropped before each run, 2 rounds)"
+            echo
+            echo "Base (claude/gguf-streaming, no read-ahead):"
+            row cold_base.txt
+            echo
+            echo "This branch (read-ahead):"
+            row cold_head.txt
+          } | tee -a tensor_benchmark_report.md
+          grep -q "peak_rss_streamed_real ... ok" cold_head.txt
+
       # Independent reference: llama.cpp pinned to an official release tag and commit, built only
       # here, and cached until the tag or tools/llama_ref changes.
       - name: Cache the pinned llama.cpp build
@@ -230,6 +270,8 @@ jobs:
             gguf_stream_report.txt
             qwen2_parity.txt
             peak_resident.txt
+            cold_base.txt
+            cold_head.txt
             peak_streamed.txt
             qwen2_steps.tsv
             llama_ref.tsv
