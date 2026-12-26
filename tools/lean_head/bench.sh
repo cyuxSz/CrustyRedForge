@@ -8,8 +8,8 @@ prompts=tools/lean_head/prompts.tsv
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 report=lean_head_report.md
-head_row='| tables | kernel | draft | weights + index MiB | anonymous RSS MiB | peak RSS MiB | prefill ms/token | layers ms/token | head ms/token | decode ms/token | tokens per pass | rows read: mean / p50 / p95 / max | full scans | disk MiB read | load / build s |'
-rule='|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|'
+head_row='| tables | kernel | draft | weights + index MiB | anonymous RSS MiB | peak RSS MiB | prefill ms/token | layers ms/token | head ms/token | decode ms/token | decode tok/s | tokens per pass | rows read: mean / p50 / p95 / max | full scans | disk MiB read | load / build s |'
+rule='|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|'
 {
   echo "# LM head on disk, same tokens"
   echo
@@ -40,6 +40,31 @@ n=$(wc -l < "$tmp/full-ram")
 [ "$fail" = 0 ] && { echo; echo "Same tokens on the $n prompts."; } | tee -a "$report"
 
 # Timing: one prompt in five, configurations interleaved so that runner noise hits all of them.
+# One prompt, 16 tokens, each configuration in its own process: the measure used against llama.cpp.
+speed() { # tag, args...
+  local tag=$1
+  shift
+  run "one-$tag" --every 1000000 --threads 4 "$@"
+}
+table "Speed: 'The capital of France is' + 16 tokens, 4 threads, five rounds" | tee -a "$report"
+for round in 1 2 3 4 5; do
+  speed "ram-$round" --head ram
+  speed "rows8-$round" --head ram --kernel rows8
+  speed "lean-$round" --head lean --k 8 --dirs "$tmp/dirs" --kernel rows8
+  speed "file-$round" --head stream --embd disk --layers disk --kernel rows8
+done
+if [ -x target/native/release/examples/lean_head ]; then
+  table "The same, compiled for this CPU" | tee -a "$report"
+  portable=$bin
+  bin=target/native/release/examples/lean_head
+  for round in 1 2 3 4 5; do
+    speed "native-rows8-$round" --head ram --kernel rows8
+    speed "native-lean-$round" --head lean --k 8 --dirs "$tmp/dirs" --kernel rows8
+  done
+  bin=$portable
+fi
+for f in "$tmp"/one-*; do same one-ram-1 "$(basename "$f")"; done
+
 table "Each switch alone and combined, three rounds" | tee -a "$report"
 for round in 1 2 3; do
   run "ram-$round" --every 5 --head ram
@@ -69,6 +94,13 @@ if [ -x target/native/release/examples/lean_head ]; then
     run "lean-native-rows8-$round" --every 5 --head lean --kernel rows8 --k 8 --dirs "$tmp/dirs"
   done
   bin=$portable
+fi
+
+# LEAN_HEAD_QUICK=1 stops here.
+if [ "${LEAN_HEAD_QUICK:-0}" = 1 ]; then
+  for f in "$tmp"/ram-* "$tmp"/lean-*; do same ram-1 "$(basename "$f")"; done
+  [ -n "${GITHUB_STEP_SUMMARY:-}" ] && cat "$report" >> "$GITHUB_STEP_SUMMARY"
+  exit "$fail"
 fi
 
 # Drafts depend on the kind of text, so each kind is timed apart.

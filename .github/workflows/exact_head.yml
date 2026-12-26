@@ -81,6 +81,7 @@ jobs:
       - name: Before and after (interleaved rounds)
         env:
           LEAN_HEAD_CEILING: ${{ matrix.copy == 1 && 1 || 0 }}
+          LEAN_HEAD_QUICK: ${{ matrix.copy == 1 && 0 || 1 }}
         run: bash tools/lean_head/bench.sh models/real.gguf
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
