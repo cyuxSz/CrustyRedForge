@@ -621,12 +621,76 @@ pub struct Qwen2Model {
     output: Option<Matrix>,
 }
 
-/// Per-sequence KV cache.
+/// Per-sequence KV cache. It can sit on top of a frozen, shared prefix ([`KvCache::fork`]):
+/// positions `0..base` are read from the prefix and only `base..max_len` are stored here, so N
+/// sequences that share a prompt keep its K and V once instead of N times.
 pub struct KvCache {
+    /// Positions `base..max_len`, `kv_dim` values each, per layer.
     k: Vec<Vec<f32>>,
     v: Vec<Vec<f32>>,
+    prefix: Option<Arc<KvCache>>,
+    kv_dim: usize,
+    /// First position stored in `k`/`v` (the prefix length).
+    base: usize,
     max_len: usize,
     pub len: usize,
+}
+
+impl KvCache {
+    /// Upper bound on positions for [`KvCache::fork`], so a caller-supplied length can't ask for
+    /// an unbounded allocation (1 Mi positions is far past Qwen2.5's 32k context).
+    pub const MAX_POSITIONS: usize = 1 << 20;
+
+    /// A new cache whose first `prefix.len` positions are `prefix` (shared, read-only) and that
+    /// has room for `extra` positions of its own. Lossless: attention reads the same values in
+    /// the same order as from a private copy, so logits are bit-identical.
+    pub fn fork(prefix: &Arc<KvCache>, extra: usize) -> Result<KvCache, String> {
+        let kv_dim = prefix.kv_dim;
+        let max_len = prefix
+            .len
+            .checked_add(extra)
+            .ok_or("cache length overflow")?;
+        if max_len > Self::MAX_POSITIONS {
+            return Err(format!(
+                "cache of {max_len} positions exceeds {}",
+                Self::MAX_POSITIONS
+            ));
+        }
+        let per_layer = kv_dim.checked_mul(extra).ok_or("cache size overflow")?;
+        let layers = prefix.k.len();
+        Ok(KvCache {
+            k: vec![vec![0.0; per_layer]; layers],
+            v: vec![vec![0.0; per_layer]; layers],
+            prefix: Some(Arc::clone(prefix)),
+            kv_dim,
+            base: prefix.len,
+            max_len,
+            len: prefix.len,
+        })
+    }
+
+    /// Bytes of K and V stored in this cache, not counting a shared prefix.
+    pub fn own_bytes(&self) -> usize {
+        self.k.iter().chain(&self.v).map(|l| l.len() * 4).sum()
+    }
+
+    /// Calls `f(k, v, n)` for each stored run of positions `0..upto`, oldest first, where `k`
+    /// and `v` hold `n` positions of layer `li` back to back.
+    fn runs(
+        &self,
+        li: usize,
+        upto: usize,
+        kv_dim: usize,
+        f: &mut impl FnMut(&[f32], &[f32], usize),
+    ) {
+        if let Some(p) = &self.prefix {
+            p.runs(li, upto.min(self.base), kv_dim, f);
+        }
+        if upto > self.base {
+            let n = upto - self.base;
+            f(&self.k[li][..n * kv_dim], &self.v[li][..n * kv_dim], n);
+        }
+    }
 }
 
 fn meta_u(g: &GgufFile, key: &str) -> Result<usize, String> {
@@ -791,8 +855,9 @@ impl Qwen2Model {
         }
         self.rope(q, c.n_head, pos);
         self.rope(k, c.n_kv_head, pos);
-        cache.k[li][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(k);
-        cache.v[li][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(v);
+        let at = pos - cache.base;
+        cache.k[li][at * kv_dim..(at + 1) * kv_dim].copy_from_slice(k);
+        cache.v[li][at * kv_dim..(at + 1) * kv_dim].copy_from_slice(v);
     }
 
     /// Causal grouped-query attention of query `q` at `pos` over cache positions `0..=pos`.
@@ -810,29 +875,39 @@ impl Qwen2Model {
         let group = c.n_head / c.n_kv_head;
         let scale = 1.0 / (c.head_dim as f32).sqrt();
         let scores = &mut scores[..=pos];
+        let hd = c.head_dim;
         for hh in 0..c.n_head {
             let kvh = hh / group;
-            let qh = &q[hh * c.head_dim..(hh + 1) * c.head_dim];
+            let qh = &q[hh * hd..(hh + 1) * hd];
             let mut max = f32::NEG_INFINITY;
-            for (t, s) in scores.iter_mut().enumerate() {
-                let kt = &cache.k[li][t * kv_dim + kvh * c.head_dim..][..c.head_dim];
-                *s = qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale;
-                max = max.max(*s);
-            }
+            let mut t = 0;
+            cache.runs(li, pos + 1, kv_dim, &mut |ks, _, n| {
+                for j in 0..n {
+                    let kt = &ks[j * kv_dim + kvh * hd..][..hd];
+                    let s = qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale;
+                    scores[t] = s;
+                    max = max.max(s);
+                    t += 1;
+                }
+            });
             let mut sum = 0.0f32;
             for s in scores.iter_mut() {
                 *s = (*s - max).exp();
                 sum += *s;
             }
-            let out = &mut att[hh * c.head_dim..(hh + 1) * c.head_dim];
+            let out = &mut att[hh * hd..(hh + 1) * hd];
             out.fill(0.0);
-            for (t, s) in scores.iter().enumerate() {
-                let p = s / sum;
-                let vt = &cache.v[li][t * kv_dim + kvh * c.head_dim..][..c.head_dim];
-                for (a, b) in out.iter_mut().zip(vt) {
-                    *a += p * b;
+            let mut t = 0;
+            cache.runs(li, pos + 1, kv_dim, &mut |_, vs, n| {
+                for j in 0..n {
+                    let p = scores[t] / sum;
+                    let vt = &vs[j * kv_dim + kvh * hd..][..hd];
+                    for (a, b) in out.iter_mut().zip(vt) {
+                        *a += p * b;
+                    }
+                    t += 1;
                 }
-            }
+            });
         }
     }
 
@@ -1034,6 +1109,9 @@ impl Qwen2Model {
         KvCache {
             k: vec![vec![0.0; kv]; self.cfg.n_layer],
             v: vec![vec![0.0; kv]; self.cfg.n_layer],
+            prefix: None,
+            kv_dim: self.cfg.n_kv_head * self.cfg.head_dim,
+            base: 0,
             max_len,
             len: 0,
         }
@@ -2140,6 +2218,63 @@ mod tests {
         assert!(m.prefill(&[1], &mut c, Path::Reference, None).is_err());
     }
 
+    #[test]
+    fn shared_prefix_cache_is_bit_exact_and_stores_the_prefix_once() {
+        let (m, _) = load_tiny();
+        let be = CpuSwarBackend;
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let prompt = [5usize, 17, 33, 2, 64, 90, 11];
+        let tails: [&[usize]; 3] = [&[1, 2, 3], &[40], &[95, 0, 7, 8]];
+        for path in [Path::Reference, Path::Optimized(&be)] {
+            let mut shared = m.new_cache(prompt.len());
+            m.prefill(&prompt, &mut shared, path, None).unwrap();
+            let shared = Arc::new(shared);
+            for tail in tails {
+                let mut private = m.new_cache(prompt.len() + tail.len());
+                m.prefill(&prompt, &mut private, path, None).unwrap();
+                let mut forked = KvCache::fork(&shared, tail.len()).unwrap();
+                assert_eq!(forked.len, prompt.len());
+                for t in tail {
+                    let a = m.forward(*t, &mut private, path).unwrap();
+                    let b = m.forward(*t, &mut forked, path).unwrap();
+                    assert_eq!(bits(&a), bits(&b));
+                }
+                // Full: the fork has room for exactly its tail.
+                assert!(m.forward(1, &mut forked, path).is_err());
+                // Only the tail is stored in the fork.
+                assert_eq!(
+                    forked.own_bytes() * prompt.len(),
+                    shared.own_bytes() * tail.len()
+                );
+            }
+            // Batched prefill on a fork, and a fork of a fork.
+            let mut f1 = KvCache::fork(&shared, 3).unwrap();
+            let mut p1 = m.new_cache(prompt.len() + 3);
+            m.prefill(&prompt, &mut p1, path, None).unwrap();
+            let a = m.prefill(&[9, 10], &mut p1, path, None).unwrap();
+            let b = m.prefill(&[9, 10], &mut f1, path, None).unwrap();
+            assert_eq!(bits(&a), bits(&b));
+            let f1 = Arc::new(f1);
+            let mut f2 = KvCache::fork(&f1, 2).unwrap();
+            let a = m.forward(44, &mut p1, path).unwrap();
+            let b = m.forward(44, &mut f2, path).unwrap();
+            assert_eq!(bits(&a), bits(&b));
+        }
+        // An empty prefix and a zero-length fork.
+        let empty = Arc::new(m.new_cache(0));
+        let mut f = KvCache::fork(&empty, 2).unwrap();
+        let mut p = m.new_cache(2);
+        assert_eq!(
+            bits(&m.forward(3, &mut f, Path::Reference).unwrap()),
+            bits(&m.forward(3, &mut p, Path::Reference).unwrap())
+        );
+        let mut z = KvCache::fork(&empty, 0).unwrap();
+        assert_eq!(z.own_bytes(), 0);
+        assert!(m.forward(3, &mut z, Path::Reference).is_err());
+        assert!(KvCache::fork(&empty, usize::MAX).is_err());
+        assert!(KvCache::fork(&empty, KvCache::MAX_POSITIONS + 1).is_err());
+    }
+
     /// Real model run: `models/real.gguf` (Qwen2.5-0.5B-Instruct Q4_0) in the workspace root.
     /// Writes `tensor_benchmark_report.md` there. Skips when the file is absent.
     #[test]
@@ -2532,7 +2667,76 @@ mod tests {
             hash_res == hash_disk,
         );
         println!("{embd_section}");
-        let report = format!("{report}{mixed}{ab}{prefill}{embd_section}{diagnostics}");
+        // Shared prompt prefix, same run: N sequences continue one long prompt. Private caches
+        // each prefill the prompt and keep their own copy; forks of one shared cache prefill it
+        // once and keep only their tails. Lossless: tail logits must match bit for bit.
+        let plen = long_ids.len().min(128);
+        let prefix_ids = &long_ids[..plen];
+        let tails: Vec<&[usize]> = ab_seqs
+            .iter()
+            .take(4)
+            .map(|s| &s[..s.len().min(8)])
+            .collect();
+        let tail_tokens: usize = tails.iter().map(|t| t.len()).sum();
+        let (priv_hash, priv_bytes, priv_secs, sh_hash, sh_bytes, sh_secs) = with_pool(0, |pool| {
+            let path = Path::Optimized(&backend);
+            let hash_into = |h: &mut u64, v: Vec<f32>| {
+                for x in v {
+                    *h = (*h ^ u64::from(x.to_bits())).wrapping_mul(0x0100_0000_01b3);
+                }
+            };
+            let t0 = std::time::Instant::now();
+            let (mut ph, mut pb) = (0xcbf2_9ce4_8422_2325u64, 0usize);
+            for tail in &tails {
+                let mut c = m.new_cache(plen + tail.len());
+                for chunk in prefix_ids.chunks(64) {
+                    m.prefill(chunk, &mut c, path, Some(pool)).unwrap();
+                }
+                for t in *tail {
+                    hash_into(&mut ph, m.forward_pooled(*t, &mut c, path, pool).unwrap());
+                }
+                pb += c.own_bytes();
+            }
+            let ps = t0.elapsed().as_secs_f64();
+            let t1 = std::time::Instant::now();
+            let mut shared = m.new_cache(plen);
+            for chunk in prefix_ids.chunks(64) {
+                m.prefill(chunk, &mut shared, path, Some(pool)).unwrap();
+            }
+            let shared = Arc::new(shared);
+            let (mut sh, mut sb) = (0xcbf2_9ce4_8422_2325u64, shared.own_bytes());
+            for tail in &tails {
+                let mut c = KvCache::fork(&shared, tail.len()).unwrap();
+                for t in *tail {
+                    hash_into(&mut sh, m.forward_pooled(*t, &mut c, path, pool).unwrap());
+                }
+                sb += c.own_bytes();
+            }
+            (ph, pb, ps, sh, sb, t1.elapsed().as_secs_f64())
+        });
+        assert_eq!(
+            priv_hash, sh_hash,
+            "shared-prefix caches must give bit-identical logits"
+        );
+        let prefix_section = format!(
+            "\n## Shared prompt prefix in the KV cache (same run, {} sequences, {plen}-token prefix, {tail_tokens} tail tokens, optimized path, pool)\n\n\
+             | Metric | Private caches | One shared prefix + private tails |\n|---|---|---|\n\
+             | KV cache bytes | {:.2} MiB | {:.2} MiB ({:.1}× less) |\n\
+             | Wall time (prefill + tails) | {priv_secs:.2} s | {sh_secs:.2} s |\n\
+             | Tail logits bit-identical | | {} |\n\
+             KV per position for this model: {} bytes (f32, {} layers × K and V × {} values).\n",
+            tails.len(),
+            mib(priv_bytes),
+            mib(sh_bytes),
+            priv_bytes as f64 / sh_bytes.max(1) as f64,
+            priv_hash == sh_hash,
+            m.cfg.n_layer * 2 * m.cfg.n_kv_head * m.cfg.head_dim * 4,
+            m.cfg.n_layer,
+            m.cfg.n_kv_head * m.cfg.head_dim,
+        );
+        println!("{prefix_section}");
+        let report =
+            format!("{report}{mixed}{ab}{prefill}{embd_section}{prefix_section}{diagnostics}");
         std::fs::write(root.join("tensor_benchmark_report.md"), &report).unwrap();
         println!("{report}");
         assert!(
