@@ -57,6 +57,17 @@ pub struct Duel {
     pub compute_speedup: Option<f64>,
 }
 
+/// Speedup of a candidate from times taken in turns, one pair per round.
+pub fn paired_speedup(baseline: &[f64], candidate: &[f64]) -> Interval {
+    median_interval(
+        baseline
+            .iter()
+            .zip(candidate)
+            .map(|(b, c)| b / c.max(f64::EPSILON))
+            .collect(),
+    )
+}
+
 /// Interval of the median from order statistics: it assumes nothing about how times spread.
 fn median_interval(mut ratios: Vec<f64>) -> Interval {
     ratios.sort_by(f64::total_cmp);
@@ -88,7 +99,8 @@ fn median(sorted: &[f64]) -> f64 {
     }
 }
 
-fn verdict(speedup: &Interval) -> Verdict {
+/// Whether the whole interval is on one side of a tie.
+pub fn verdict(speedup: &Interval) -> Verdict {
     if speedup.low > 1.0 + MIN_EFFECT {
         Verdict::Faster
     } else if speedup.high < 1.0 - MIN_EFFECT {
@@ -107,13 +119,7 @@ struct Paired {
 
 impl Paired {
     fn speedup(&self) -> Interval {
-        median_interval(
-            self.baseline
-                .iter()
-                .zip(&self.candidate)
-                .map(|(b, c)| b / c.max(f64::EPSILON))
-                .collect(),
-        )
+        paired_speedup(&self.baseline, &self.candidate)
     }
 
     fn medians(&self) -> (f64, f64) {

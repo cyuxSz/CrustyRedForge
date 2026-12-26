@@ -2656,6 +2656,7 @@ dependencies = [
  "ctrlc",
  "redforge-core",
  "redforge-evolve",
+ "redforge-lang-js",
  "serde_json",
 ]
 
@@ -2681,6 +2682,15 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.24",
  "ureq",
+]
+
+[[package]]
+name = "redforge-lang-js"
+version = "1.6.0"
+dependencies = [
+ "redforge-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -124,7 +124,9 @@ fn modules_lists_what_is_missing_and_how_to_get_it() {
     let out = redforge_on_an_empty_machine(&home, &["modules"]);
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    for id in ["rust", "forge", "blood", "zig", "c", "rattle", "go", "ai"] {
+    for id in [
+        "rust", "forge", "blood", "zig", "c", "rattle", "go", "ai", "js",
+    ] {
         let line = stdout.lines().find(|l| l.split(' ').next() == Some(id));
         assert!(line.is_some(), "{id} is not listed:\n{stdout}");
     }
