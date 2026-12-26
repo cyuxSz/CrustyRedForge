@@ -968,6 +968,19 @@ impl KvCache {
         self.format
     }
 
+    /// This cache's own positions `base..upto` of layer `li` (not the prefix), if any.
+    fn own_run(
+        &self,
+        li: usize,
+        upto: usize,
+        kv_dim: usize,
+    ) -> Option<(KvRun<'_>, KvRun<'_>, usize)> {
+        (upto > self.base).then(|| {
+            let n = upto - self.base;
+            (self.k[li].run(n * kv_dim), self.v[li].run(n * kv_dim), n)
+        })
+    }
+
     /// Calls `f(k, v, n)` for each stored run of positions `0..upto`, oldest first, where `k`
     /// and `v` hold `n` positions of layer `li` back to back.
     fn runs(
@@ -1268,6 +1281,87 @@ impl Qwen2Model {
         }
     }
 
+    /// [`Self::attend`] for several queries whose caches are forks of the same prefix: each
+    /// prefix position's K and V are decoded once and used by every query, then each query
+    /// walks its own tail. Every query sees its positions in the same order and with the same
+    /// arithmetic as alone, so the result is bit-identical. Returns one output per item.
+    fn attend_shared(&self, li: usize, items: &[(&[f32], usize, &KvCache)]) -> Vec<Vec<f32>> {
+        let c = &self.cfg;
+        let kv_dim = c.n_kv_head * c.head_dim;
+        let group = c.n_head / c.n_kv_head;
+        let scale = 1.0 / (c.head_dim as f32).sqrt();
+        let hd = c.head_dim;
+        let Some(prefix) = items.first().and_then(|it| it.2.prefix.as_deref()) else {
+            return Vec::new();
+        };
+        let base = items[0].2.base;
+        let mut tmp = vec![0.0f32; hd];
+        let mut scores: Vec<Vec<f32>> = items.iter().map(|it| vec![0.0f32; it.1 + 1]).collect();
+        let mut outs: Vec<Vec<f32>> = items.iter().map(|_| vec![0.0f32; c.dim]).collect();
+        let mut maxs = vec![f32::NEG_INFINITY; items.len()];
+        let mut sums = vec![0.0f32; items.len()];
+        for hh in 0..c.n_head {
+            let kvh = hh / group;
+            maxs.fill(f32::NEG_INFINITY);
+            let mut t = 0;
+            prefix.runs(li, base, kv_dim, &mut |ks, _, n| {
+                for j in 0..n {
+                    let kt = ks.slice(j * kv_dim + kvh * hd, hd, &mut tmp);
+                    for (i, it) in items.iter().enumerate() {
+                        let qh = &it.0[hh * hd..(hh + 1) * hd];
+                        let s = qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale;
+                        scores[i][t] = s;
+                        maxs[i] = maxs[i].max(s);
+                    }
+                    t += 1;
+                }
+            });
+            for (i, it) in items.iter().enumerate() {
+                let qh = &it.0[hh * hd..(hh + 1) * hd];
+                if let Some((ks, _, n)) = it.2.own_run(li, it.1 + 1, kv_dim) {
+                    for j in 0..n {
+                        let kt = ks.slice(j * kv_dim + kvh * hd, hd, &mut tmp);
+                        let s = qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale;
+                        scores[i][base + j] = s;
+                        maxs[i] = maxs[i].max(s);
+                    }
+                }
+                let mut sum = 0.0f32;
+                for s in scores[i].iter_mut() {
+                    *s = (*s - maxs[i]).exp();
+                    sum += *s;
+                }
+                sums[i] = sum;
+                outs[i][hh * hd..(hh + 1) * hd].fill(0.0);
+            }
+            let mut t = 0;
+            prefix.runs(li, base, kv_dim, &mut |_, vs, n| {
+                for j in 0..n {
+                    let vt = vs.slice(j * kv_dim + kvh * hd, hd, &mut tmp);
+                    for (i, out) in outs.iter_mut().enumerate() {
+                        let p = scores[i][t] / sums[i];
+                        for (a, b) in out[hh * hd..(hh + 1) * hd].iter_mut().zip(vt) {
+                            *a += p * b;
+                        }
+                    }
+                    t += 1;
+                }
+            });
+            for (i, it) in items.iter().enumerate() {
+                if let Some((_, vs, n)) = it.2.own_run(li, it.1 + 1, kv_dim) {
+                    for j in 0..n {
+                        let p = scores[i][base + j] / sums[i];
+                        let vt = vs.slice(j * kv_dim + kvh * hd, hd, &mut tmp);
+                        for (a, b) in outs[i][hh * hd..(hh + 1) * hd].iter_mut().zip(vt) {
+                            *a += p * b;
+                        }
+                    }
+                }
+            }
+        }
+        outs
+    }
+
     /// Runs `tokens` at the cache's next positions as one batch and returns the logits of the
     /// last one. Each weight row is read once for the whole batch instead of once per token,
     /// and the LM head runs only for the last position. Bit-exact with [`Self::forward`] per
@@ -1405,15 +1499,59 @@ impl Qwen2Model {
                     caches[ci],
                 );
             }
-            for (p, &(ci, pos)) in slots.iter().enumerate() {
-                self.attend(
-                    li,
-                    pos,
-                    &q[p * dim..(p + 1) * dim],
-                    caches[ci],
-                    &mut scores,
-                    &mut att[p * dim..(p + 1) * dim],
-                );
+            // Rows whose distinct caches are forks of one shared prefix attend together, so
+            // the prefix's K and V are read once per step for all of them.
+            let mut done = vec![false; n];
+            for p in 0..n {
+                if done[p] {
+                    continue;
+                }
+                let (ci, pos) = slots[p];
+                let group: Vec<usize> = match &caches[ci].prefix {
+                    Some(pre) => (p..n)
+                        .filter(|&r| {
+                            let cr = slots[r].0;
+                            !done[r]
+                                && (r == p || cr != ci)
+                                && caches[cr]
+                                    .prefix
+                                    .as_ref()
+                                    .is_some_and(|x| Arc::ptr_eq(x, pre))
+                        })
+                        .collect(),
+                    None => vec![p],
+                };
+                let mut seen = Vec::with_capacity(group.len());
+                let group: Vec<usize> = group
+                    .into_iter()
+                    .filter(|r| {
+                        let cr = slots[*r].0;
+                        let fresh = !seen.contains(&cr);
+                        seen.push(cr);
+                        fresh
+                    })
+                    .collect();
+                if group.len() < 2 {
+                    self.attend(
+                        li,
+                        pos,
+                        &q[p * dim..(p + 1) * dim],
+                        caches[ci],
+                        &mut scores,
+                        &mut att[p * dim..(p + 1) * dim],
+                    );
+                    done[p] = true;
+                    continue;
+                }
+                let items: Vec<(&[f32], usize, &KvCache)> = group
+                    .iter()
+                    .map(|&r| (&q[r * dim..(r + 1) * dim], slots[r].1, &*caches[slots[r].0]))
+                    .collect();
+                let outs = self.attend_shared(li, &items);
+                for (&r, out) in group.iter().zip(outs) {
+                    att[r * dim..(r + 1) * dim].copy_from_slice(&out);
+                    done[r] = true;
+                }
             }
             match path {
                 Path::Mixed(_) => mm(l.wo.get()?, &att, None, n, Path::Reference, &mut o),
@@ -3237,6 +3375,73 @@ mod tests {
         }
     }
 
+    #[test]
+    fn forks_of_one_prefix_attend_together_bit_exactly() {
+        let (m, _) = load_tiny();
+        let be = CpuSwarBackend;
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let prompt = [5usize, 17, 33, 2, 64, 90];
+        for format in [KvFormat::F32, KvFormat::F16] {
+            for path in [Path::Reference, Path::Optimized(&be)] {
+                let mut sc = m.new_cache_with(prompt.len(), format);
+                m.prefill(&prompt, &mut sc, path, None).unwrap();
+                let shared = Arc::new(sc);
+                // Four forks whose tails have different lengths before the joint steps.
+                let warm: [&[usize]; 4] = [&[], &[1], &[2, 3], &[4, 5, 6]];
+                let mut forks: Vec<KvCache> = Vec::new();
+                let mut solos: Vec<KvCache> = Vec::new();
+                for w in warm {
+                    let mut f = KvCache::fork(&shared, 6).unwrap();
+                    let mut s = m.new_cache_with(prompt.len() + 6, format);
+                    m.prefill(&prompt, &mut s, path, None).unwrap();
+                    for t in w {
+                        m.forward(*t, &mut f, path).unwrap();
+                        m.forward(*t, &mut s, path).unwrap();
+                    }
+                    forks.push(f);
+                    solos.push(s);
+                }
+                for step in 0..2usize {
+                    let toks: Vec<usize> = (0..4).map(|i| (step * 13 + i * 29 + 7) % 96).collect();
+                    let mut refs: Vec<&mut KvCache> = forks.iter_mut().collect();
+                    let got = m.decode_batch(&toks, &mut refs, path, None).unwrap();
+                    for (i, s) in solos.iter_mut().enumerate() {
+                        assert_eq!(bits(&got[i]), bits(&m.forward(toks[i], s, path).unwrap()));
+                    }
+                }
+            }
+        }
+        // A mix: two forks of one prefix, one fork of another and a private cache.
+        let path = Path::Reference;
+        let mk = |ids: &[usize]| {
+            let mut c = m.new_cache(ids.len());
+            m.prefill(ids, &mut c, path, None).unwrap();
+            Arc::new(c)
+        };
+        let (pa, pb) = (mk(&[1, 2, 3]), mk(&[9, 8]));
+        let mut cs = [
+            KvCache::fork(&pa, 1).unwrap(),
+            KvCache::fork(&pb, 1).unwrap(),
+            KvCache::fork(&pa, 1).unwrap(),
+            m.new_cache(1),
+        ];
+        let mut refs: Vec<&mut KvCache> = cs.iter_mut().collect();
+        let got = m
+            .decode_batch(&[10, 11, 12, 13], &mut refs, path, None)
+            .unwrap();
+        let solo = |pre: &[usize], t: usize| {
+            let mut c = m.new_cache(pre.len() + 1);
+            if !pre.is_empty() {
+                m.prefill(pre, &mut c, path, None).unwrap();
+            }
+            m.forward(t, &mut c, path).unwrap()
+        };
+        assert_eq!(bits(&got[0]), bits(&solo(&[1, 2, 3], 10)));
+        assert_eq!(bits(&got[1]), bits(&solo(&[9, 8], 11)));
+        assert_eq!(bits(&got[2]), bits(&solo(&[1, 2, 3], 12)));
+        assert_eq!(bits(&got[3]), bits(&solo(&[], 13)));
+    }
+
     /// Real model run: `models/real.gguf` (Qwen2.5-0.5B-Instruct Q4_0) in the workspace root.
     /// Writes `tensor_benchmark_report.md` there. Skips when the file is absent.
     #[test]
@@ -3733,6 +3938,63 @@ mod tests {
             m.cfg.n_kv_head * m.cfg.head_dim,
         );
         println!("{prefix_section}");
+        // N sequences on one long shared prefix, decoded one at a time vs together. Together,
+        // each step reads every weight row once for all N and each prefix K/V once for all N.
+        let n_seq = 8usize.min(kept.len());
+        let steps = 8usize;
+        let starts: Vec<usize> = kept.iter().take(n_seq).map(|(seq, _)| seq[0]).collect();
+        let (one_tps, together_tps, same_tokens) = with_pool(0, |pool| {
+            let path = Path::Optimized(&backend);
+            let mut shared = m.new_cache(long_ids.len());
+            for chunk in long_ids.chunks(64) {
+                m.prefill(chunk, &mut shared, path, Some(pool)).unwrap();
+            }
+            let shared = Arc::new(shared);
+            let t0 = std::time::Instant::now();
+            let mut one: Vec<Vec<usize>> = Vec::new();
+            for &s0 in &starts {
+                let mut c = KvCache::fork(&shared, steps).unwrap();
+                let mut t = s0;
+                let mut out = Vec::new();
+                for _ in 0..steps {
+                    t = argmax(&m.forward_pooled(t, &mut c, path, pool).unwrap());
+                    out.push(t);
+                }
+                one.push(out);
+            }
+            let one_tps = (n_seq * steps) as f64 / t0.elapsed().as_secs_f64();
+            let mut forks: Vec<KvCache> = starts
+                .iter()
+                .map(|_| KvCache::fork(&shared, steps).unwrap())
+                .collect();
+            let mut toks = starts.clone();
+            let mut together: Vec<Vec<usize>> = vec![Vec::new(); n_seq];
+            let t1 = std::time::Instant::now();
+            for _ in 0..steps {
+                let mut refs: Vec<&mut KvCache> = forks.iter_mut().collect();
+                let out = m.decode_batch(&toks, &mut refs, path, Some(pool)).unwrap();
+                for (i, l) in out.iter().enumerate() {
+                    toks[i] = argmax(l);
+                    together[i].push(toks[i]);
+                }
+            }
+            let together_tps = (n_seq * steps) as f64 / t1.elapsed().as_secs_f64();
+            (one_tps, together_tps, one == together)
+        });
+        assert!(
+            same_tokens,
+            "decoding together must give the same greedy tokens"
+        );
+        let together_section = format!(
+            "\n## {n_seq} sequences on one {}-token shared prefix: decoded one at a time vs together (same run, {steps} greedy steps each, optimized path, pool)\n\n\
+             | Mode | tok/s (all sequences) |\n|---|---|\n\
+             | One sequence at a time | {one_tps:.2} |\n\
+             | All together (weights and prefix K/V read once per step) | {together_tps:.2} ({:+.1}%) |\n\
+             | Same greedy tokens | {same_tokens} |\n",
+            long_ids.len(),
+            100.0 * (together_tps / one_tps - 1.0),
+        );
+        println!("{together_section}");
         // Optional lossy KV format, off by default: the same teacher-forced positions with the
         // optimized path and an f16 KV cache, against the f64 reference and the f32-KV run.
         let (kv_hits, kv_same, kv_nll, kv_pos, kv_secs) = with_pool(0, |pool| {
@@ -3827,7 +4089,7 @@ mod tests {
         );
         println!("{weights_section}");
         let report = format!(
-            "{report}{mixed}{ab}{prefill}{embd_section}{prefix_section}{kv16_section}{weights_section}{diagnostics}"
+            "{report}{mixed}{ab}{prefill}{embd_section}{prefix_section}{together_section}{kv16_section}{weights_section}{diagnostics}"
         );
         std::fs::write(root.join("tensor_benchmark_report.md"), &report).unwrap();
         println!("{report}");
