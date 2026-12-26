@@ -13,7 +13,7 @@
 
 pub mod gguf;
 pub mod qwen2;
-pub mod wide;
+pub mod rows8;
 
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
@@ -52,6 +52,20 @@ pub fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
 }
 
+/// One raw `Q8_0` row against one input: an integer sum and one scale multiply per block.
+pub fn q8_0_row_dot(row: &[u8], xq: &[Q8Block]) -> f32 {
+    let mut total = 0.0f32;
+    for (b, xb) in row.as_chunks::<34>().0.iter().zip(xq) {
+        let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * f16_to_f32(xb.d_bits);
+        let mut acc = 0i32;
+        for (w, a) in b[2..].iter().zip(&xb.qs) {
+            acc += i32::from(*w as i8) * i32::from(*a);
+        }
+        total += d * acc as f32;
+    }
+    total
+}
+
 /// Deterministic `f32` to IEEE-754 binary16 (`f16`) helper for test/quantization setup.
 pub fn f32_to_f16(val: f32) -> u16 {
     let bits = val.to_bits();
@@ -82,12 +96,31 @@ pub trait ComputeBackend: Send + Sync {
     /// 4-bit block quantized dot product (`Q4_0 × Q8_0`, 32 elements per block).
     fn q4_0_dequant_dot(&self, q4_blocks: &[Q4Block], q8_blocks: &[Q8Block]) -> f32;
 
-    /// Consecutive `Q4_0` rows against one `Q8_0` input. Backends that reshape the input once
-    /// per call override it; the result must equal [`Self::q4_0_dequant_dot`] row by row.
-    fn q4_0_rows(&self, q4_blocks: &[Q4Block], q8_blocks: &[Q8Block], out: &mut [f32]) {
-        let bpr = q8_blocks.len();
-        for (r, o) in out.iter_mut().enumerate() {
-            *o = self.q4_0_dequant_dot(&q4_blocks[r * bpr..(r + 1) * bpr], q8_blocks);
+    /// Consecutive `Q4_0` rows against `n` inputs stored back to back:
+    /// `out[row * n + input]`. Backends override it to share work between rows or inputs; the
+    /// result must equal [`Self::q4_0_dequant_dot`] bit for bit.
+    fn q4_0_rows(&self, q4_blocks: &[Q4Block], xqs: &[Q8Block], n: usize, out: &mut [f32]) {
+        let bpr = xqs.len() / n.max(1);
+        for (r, dst) in out.chunks_mut(n.max(1)).enumerate() {
+            for (p, o) in dst.iter_mut().enumerate() {
+                *o = self.q4_0_dequant_dot(
+                    &q4_blocks[r * bpr..(r + 1) * bpr],
+                    &xqs[p * bpr..(p + 1) * bpr],
+                );
+            }
+        }
+    }
+
+    /// [`Self::q4_0_rows`] for raw `Q8_0` rows (34 bytes per block), equal to [`q8_0_row_dot`].
+    fn q8_0_rows(&self, raw: &[u8], xqs: &[Q8Block], n: usize, out: &mut [f32]) {
+        let bpr = xqs.len() / n.max(1);
+        for (r, dst) in out.chunks_mut(n.max(1)).enumerate() {
+            for (p, o) in dst.iter_mut().enumerate() {
+                *o = q8_0_row_dot(
+                    &raw[r * bpr * 34..(r + 1) * bpr * 34],
+                    &xqs[p * bpr..(p + 1) * bpr],
+                );
+            }
         }
     }
 
