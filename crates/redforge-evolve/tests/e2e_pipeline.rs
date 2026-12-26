@@ -1,14 +1,13 @@
 #![forbid(unsafe_code)]
 
 use redforge_core::compiler::compile_candidate;
+use redforge_core::contract::validate_repair_identity;
 use redforge_core::contract::{Backend, Language, extract_json_object, parse_and_validate_batch};
 use redforge_core::corpus::{Corpus, CorpusConfig, encode_frames};
 use redforge_core::oracle::{BaselineOracle, ScoreWeights, run_binary_once};
 use redforge_core::profiler::collect_hardware_profile;
 use redforge_evolve::ai_client::AiConfig;
-use redforge_evolve::loop_engine::{
-    LoopConfig, ProgressEvent, run_evolution_loop_with_progress, validate_repair_identity,
-};
+use redforge_evolve::loop_engine::{LoopConfig, ProgressEvent, run_evolution_loop_with_progress};
 use redforge_evolve::mcp::{McpServerState, handle_jsonrpc_line};
 use redforge_evolve::memory::EvolutionaryMemory;
 use serde_json::json;
