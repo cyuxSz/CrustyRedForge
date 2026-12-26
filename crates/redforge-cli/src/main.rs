@@ -5,7 +5,7 @@ use redforge_core::adapters::adapter_for;
 use redforge_core::ai_client::AiConfig;
 use redforge_core::arena::{ArenaConfig, run_arena, save_arena_json, save_arena_markdown};
 use redforge_core::compiler::{ToolchainStatus, clean_workspace, compile_candidate_with_toolchain};
-use redforge_core::contract::{Backend, Language};
+use redforge_core::contract::{Backend, Language, validate_source};
 use redforge_core::corpus::{Corpus, CorpusConfig, CorpusProfile};
 use redforge_core::loop_engine::{
     LoopConfig, OutputLanguage, ProgressEvent, SecurityProfile, run_evolution_loop_cancellable,
@@ -14,6 +14,7 @@ use redforge_core::loop_engine::{
 use redforge_core::mcp::run_mcp_stdio_server;
 use redforge_core::memory::EvolutionaryMemory;
 use redforge_core::oracle::{BaselineOracle, ScoreWeights};
+use redforge_core::sandbox::sandbox_status;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -117,6 +118,9 @@ enum Commands {
         candidates_file: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
+        /// Exit with an error unless every entry compiles, runs and matches the oracle (for CI)
+        #[arg(long)]
+        require_all: bool,
         #[arg(long, alias = "workspace", default_value = ".redforge_arena_tmp")]
         workdir: PathBuf,
         #[arg(long)]
@@ -164,6 +168,9 @@ enum Commands {
         /// Skip 2-stage Profile-Guided Optimization even if `llvm-profdata` is installed
         #[arg(long)]
         no_pgo: bool,
+        /// Exit with an error if any permutation fails or is skipped (for CI)
+        #[arg(long)]
+        require_all: bool,
         #[arg(long, alias = "workspace", default_value = ".redforge_sweep_tmp")]
         workdir: PathBuf,
         #[arg(long)]
@@ -266,6 +273,28 @@ fn parse_arena_entry(spec: &str) -> Result<(Language, Option<Backend>, PathBuf),
     Ok((lang, None, path))
 }
 
+/// Says on stderr when candidates will run with less isolation than the documentation promises.
+fn warn_about_isolation() {
+    if let Some(warning) = &sandbox_status().warning {
+        eprintln!("[SANDBOX] {warning}");
+    }
+}
+
+fn exit_if_unverified(what: &str, failures: &[String]) {
+    if failures.is_empty() {
+        return;
+    }
+    eprintln!(
+        "REDFORGE {}: {} not verified",
+        what.to_uppercase(),
+        failures.len()
+    );
+    for failure in failures {
+        eprintln!("- {failure}");
+    }
+    std::process::exit(1);
+}
+
 fn main() {
     let cli = Cli::parse();
     match cli.cmd {
@@ -302,10 +331,12 @@ fn main() {
             timeout_ms,
             candidates_file,
             dry_run,
+            require_all,
             workdir,
             report_json,
             report_md,
         } => {
+            warn_about_isolation();
             let parsed_langs = parse_lang_csv(&langs);
             let languages = if parsed_langs.is_empty() {
                 vec![Language::Rust, Language::Blood, Language::Zig, Language::C]
@@ -355,6 +386,9 @@ fn main() {
                     {
                         eprintln!("failed writing arena Markdown: {e}");
                     }
+                    if require_all {
+                        exit_if_unverified("arena", &report.failures());
+                    }
                 }
                 Err(e) => {
                     eprintln!("REDFORGE ARENA ERROR: {e}");
@@ -386,6 +420,7 @@ fn main() {
             report_json,
             export_champion,
         } => {
+            warn_about_isolation();
             let baseline_language = lang
                 .as_deref()
                 .and_then(Language::from_str_opt)
@@ -609,6 +644,7 @@ fn main() {
             security_profile,
             corpus_profile,
         } => {
+            warn_about_isolation();
             let tc = ToolchainStatus::detect();
             let base_lang = Language::from_path(&baseline);
             let cand_lang = Language::from_path(&candidate);
@@ -628,6 +664,10 @@ fn main() {
                 eprintln!("failed reading candidate: {e}");
                 std::process::exit(1);
             });
+            if let Err(reason) = validate_source(cand_lang, &cand_code, allow_unsafe) {
+                eprintln!("candidate rejected before compiling: {reason}");
+                std::process::exit(1);
+            }
 
             let base_art = compile_candidate_with_toolchain(
                 &workdir.join("baseline"),
@@ -778,10 +818,12 @@ fn main() {
             bench_scale,
             timeout_ms,
             no_pgo,
+            require_all,
             workdir,
             report_json,
             report_md,
         } => {
+            warn_about_isolation();
             let cfg = redforge_core::gate25::Gate25Config {
                 target_name: name,
                 source_path: target,
@@ -813,6 +855,9 @@ fn main() {
                         && let Err(e) = std::fs::write(&p, js)
                     {
                         eprintln!("failed writing sweep JSON: {e}");
+                    }
+                    if require_all {
+                        exit_if_unverified("sweep", &report.failures());
                     }
                 }
                 Err(e) => {

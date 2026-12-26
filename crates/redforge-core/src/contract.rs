@@ -806,18 +806,26 @@ pub fn validate_candidate(
         ));
     }
 
-    let scan_res = match c.language {
+    validate_source(c.language, &c.source_code, allow_unsafe_rust)
+        .map_err(|reason| ContractError::Violation(c.id.clone(), reason))
+}
+
+/// Gate 0 on source alone: rejects ambient I/O, clocks, processes, network and FFI before
+/// anything reaches a compiler. Every path that compiles a candidate goes through it.
+pub fn validate_source(
+    language: Language,
+    source_code: &str,
+    allow_unsafe: bool,
+) -> Result<(), String> {
+    match language {
         Language::Rust | Language::Blood | Language::Rattle => {
-            scan_source_for_violations(&c.source_code, c.language, allow_unsafe_rust)
+            scan_source_for_violations(source_code, language, allow_unsafe)?;
         }
         Language::Zig | Language::C | Language::Cpp => {
-            scan_systems_lang_violations(&c.source_code, c.language, allow_unsafe_rust)
+            scan_systems_lang_violations(source_code, language, allow_unsafe)?;
         }
-    };
-    if let Err(reason) = scan_res {
-        return Err(ContractError::Violation(c.id.clone(), reason));
     }
-    Ok(())
+    crate::source_guard::check_source(source_code, language, allow_unsafe)
 }
 
 /// Extracts the first balanced JSON object from raw LLM output, stripping optional
