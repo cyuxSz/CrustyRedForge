@@ -200,7 +200,9 @@ jobs:
 
       - name: Score the same token sequences with llama.cpp
         run: |
-          ./llama-ref-bin/llama_ref models/real.gguf qwen2_sequences.tsv llama_ref.tsv
+          # libllama's own RUNPATH points at the deleted build directory on a cache hit, and an
+          # executable's rpath does not cover its libraries' dependencies.
+          LD_LIBRARY_PATH="$PWD/llama-ref-bin" ./llama-ref-bin/llama_ref models/real.gguf qwen2_sequences.tsv llama_ref.tsv
           grep -c "^pos" llama_ref.tsv
 
       - name: Compare with llama.cpp (appends to tensor_benchmark_report.md)
