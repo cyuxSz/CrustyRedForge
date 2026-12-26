@@ -1169,10 +1169,19 @@ fn arena_multilanguage_differential_e2e_and_mcp_arena_tool() {
     let list_req = json!({"jsonrpc": "2.0", "id": 99, "method": "tools/list", "params": {}});
     let list_resp = handle_jsonrpc_line(&list_req.to_string(), &db, &mut state).expect("list");
     let tools = list_resp["result"]["tools"].as_array().expect("tools");
-    assert!(
-        tools.iter().any(|t| t["name"] == "redforge_run_arena"),
-        "MCP tools/list must advertise redforge_run_arena"
-    );
+    for name in ["redforge_run_evolve", "redforge_run_arena"] {
+        let tool = tools.iter().find(|t| t["name"] == name).expect("tool");
+        let props = &tool["inputSchema"]["properties"];
+        let profiles = props["corpus_profile"]["enum"].as_array().unwrap();
+        assert!(profiles.iter().any(|p| p == "tensor"));
+        if name == "redforge_run_arena" {
+            let modes = props["oracle_mode"]["enum"].as_array().unwrap();
+            assert!(modes.iter().any(|m| m == "float-tol"));
+            assert_eq!(props["oracle_mode"]["default"], "bit-exact");
+            assert_eq!(props["max_rel_err"]["default"], 1e-4);
+            assert_eq!(props["max_abs_err"]["default"], 1e-5);
+        }
+    }
     assert!(
         tools.iter().any(|t| t["name"] == "redforge_ingest_reviews"),
         "MCP tools/list must advertise redforge_ingest_reviews"
