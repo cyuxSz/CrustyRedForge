@@ -5,13 +5,14 @@
 use redforge_core::corpus::SplitMix64;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::HashSet;
 
 const FUZZED_CASES: usize = 300;
 /// Calls repeated until the engine has optimized the code.
 const WARM_UP_CASES: usize = 64;
 const WARM_UP_MS: u64 = 120;
 /// Text that breaks shortcuts: marks on their own, letters that change length or shape when they
-/// are lowercased, characters outside the basic plane and half of one (U+E000, see the driver).
+/// are lowercased, characters outside the basic plane and a lone surrogate (see mutate).
 const AWKWARD: [&str; 14] = [
     "\u{301}",
     "ñ",
@@ -56,11 +57,18 @@ pub(crate) struct Job {
     warm_up: Vec<Vec<Value>>,
     sample: Vec<Vec<Value>>,
     warm_up_ms: u64,
+    /// Whether every timed call has inputs the kernel did not get before.
+    #[serde(skip)]
+    unseen_sample: bool,
 }
 
 impl Job {
     pub(crate) fn calls(&self) -> usize {
         self.cases.len()
+    }
+
+    pub(crate) fn has_unseen_sample(&self) -> bool {
+        self.unseen_sample
     }
 }
 
@@ -97,6 +105,7 @@ fn change_texts(
 fn mutate(text: &mut String, rng: &mut SplitMix64) {
     let mut chars: Vec<char> = text.chars().collect();
     let at = rng.next_usize(chars.len() + 1);
+    let mut surrogate = None;
     match rng.next_usize(6) {
         0 => chars.truncate(at),
         1 => chars = text.to_uppercase().chars().collect(),
@@ -104,10 +113,20 @@ fn mutate(text: &mut String, rng: &mut SplitMix64) {
         3 => chars.extend_from_within(..at),
         _ => {
             let awkward = AWKWARD[rng.next_usize(AWKWARD.len())];
+            if awkward == "\u{E000}" {
+                surrogate = Some(at);
+            }
             chars.splice(at..at, awkward.chars());
         }
     }
-    *text = chars.into_iter().collect();
+    // Only fuzzed strings use escapes: double a literal marker and tag a lone surrogate.
+    text.clear();
+    for (i, ch) in chars.into_iter().enumerate() {
+        text.push(ch);
+        if ch == '\u{E000}' {
+            text.push(if surrogate == Some(i) { 's' } else { ch });
+        }
+    }
 }
 
 /// Same words in another order: a new input that costs about the same.
@@ -156,6 +175,7 @@ impl Cases {
             warm_up: Vec::new(),
             sample: Vec::new(),
             warm_up_ms: WARM_UP_MS,
+            unseen_sample: true,
         }
     }
 
@@ -165,10 +185,54 @@ impl Cases {
         job
     }
 
+    // Compare the arguments the kernel receives, including references to shared values.
+    fn resolved<'a>(&'a self, args: &'a [Value]) -> Vec<&'a Value> {
+        args.iter()
+            .map(|arg| {
+                arg.as_str()
+                    .and_then(|s| s.strip_prefix('$'))
+                    .and_then(|name| self.shared.get(name))
+                    .unwrap_or(arg)
+            })
+            .collect()
+    }
+
     pub(crate) fn bench_job(&self, seed: u64, sample: usize) -> Job {
         let mut job = self.job("bench");
         job.warm_up = self.vary(WARM_UP_CASES, seed ^ 1, shuffle_words);
         job.sample = self.vary(sample, seed, shuffle_words);
+
+        let mut seen: HashSet<_> = job
+            .cases
+            .iter()
+            .chain(&job.warm_up)
+            .map(|args| self.resolved(args))
+            .collect();
+        let mut suffix = seed % 10_000;
+        for args in &mut job.sample {
+            // Shuffling a short text can exhaust its permutations.
+            while seen.contains(&self.resolved(args)) {
+                let mut changed = false;
+                for arg in &mut *args {
+                    change_texts(arg, &self.shared, &mut |text| {
+                        if !changed {
+                            text.push_str(&format!(" {suffix}"));
+                            changed = true;
+                        }
+                    });
+                    if changed {
+                        break;
+                    }
+                }
+                if !changed {
+                    // Without text of its own there is nothing to vary: the report says so.
+                    job.unseen_sample = false;
+                    break;
+                }
+                suffix += 1;
+            }
+            seen.insert(self.resolved(args));
+        }
         job
     }
 }
@@ -187,6 +251,35 @@ mod tests {
         assert_eq!(job.calls(), 1 + FUZZED_CASES);
         assert!(job.cases.iter().all(|args| args[0] == "$docs"));
         assert!(job.cases[1..].iter().any(|args| args[1] != job.cases[0][1]));
+    }
+
+    #[test]
+    fn hot_samples_are_unique_even_for_one_word() {
+        let cases = Cases::parse(r#"{"cases":[["hello"]]}"#).unwrap();
+        let job = cases.bench_job(7, 128);
+        let mut seen: HashSet<_> = job.cases.iter().chain(&job.warm_up).collect();
+        assert!(job.has_unseen_sample());
+        assert!(job.sample.iter().all(|args| seen.insert(args)));
+    }
+
+    #[test]
+    fn samples_avoid_shared_values_after_resolution() {
+        let cases =
+            Cases::parse(r#"{"shared":{"s":"hello 7"},"cases":[["hello"],["$s"]]}"#).unwrap();
+        let job = cases.bench_job(7, 1);
+        assert_ne!(job.sample[0][0], "hello 7");
+    }
+
+    #[test]
+    fn repeated_samples_are_timed_but_not_called_unseen() {
+        for text in [
+            r#"{"shared":{"xs":[1,2]},"cases":[["$xs"]]}"#,
+            r#"{"cases":[[1],[2]]}"#,
+        ] {
+            let job = Cases::parse(text).unwrap().bench_job(7, 64);
+            assert!(!job.has_unseen_sample());
+            assert_eq!(job.sample.len(), 64);
+        }
     }
 
     #[test]

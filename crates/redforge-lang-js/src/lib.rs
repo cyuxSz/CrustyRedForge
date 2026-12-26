@@ -21,7 +21,11 @@ use cases::Job;
 use redforge_core::duel::{Interval, Verdict, paired_speedup, verdict};
 use redforge_core::sandbox::{RunPolicy, resolve_exe_path, run_isolated};
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::RandomState;
 use std::ffi::OsString;
+use std::fs::OpenOptions;
+use std::hash::{BuildHasher, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -89,6 +93,8 @@ pub struct JsReport {
     pub experimental: bool,
     pub node: String,
     pub checks: usize,
+    /// False when the cases have no text to vary, so the timed calls repeat inputs.
+    pub unseen_sample: bool,
     pub original: Readability,
     pub entries: Vec<JsEntry>,
     /// File of the winner. Missing when the original should stay.
@@ -127,6 +133,18 @@ impl Node {
     }
 }
 
+/// New directory in the shared temporary one that other users cannot guess or enter.
+fn private_dir() -> std::io::Result<PathBuf> {
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    let dir = std::env::temp_dir().join(format!("redforge_js_{:016x}", hasher.finish()));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&dir)?;
+    dir.canonicalize()
+}
+
 /// Copies of the driver and the kernels, removed at the end.
 struct Lab {
     dir: PathBuf,
@@ -143,24 +161,25 @@ impl Drop for Lab {
 impl Lab {
     fn open(timeout_ms: u64) -> Result<Self, String> {
         let node = Node::find()?;
-        let dir = std::env::temp_dir().join(format!(
-            "redforge_js_{}_{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let dir = dir.canonicalize().map_err(|e| e.to_string())?;
-        std::fs::write(dir.join("driver.mjs"), DRIVER).map_err(|e| e.to_string())?;
-        Ok(Self {
+        let dir = private_dir().map_err(|e| format!("creating a private directory: {e}"))?;
+        let lab = Self {
             dir,
             node,
             timeout_ms,
-        })
+        };
+        lab.add("driver.mjs", DRIVER)?;
+        Ok(lab)
     }
 
     fn add(&self, name: &str, source: &str) -> Result<PathBuf, String> {
         let path = self.dir.join(name);
-        std::fs::write(&path, source).map_err(|e| e.to_string())?;
+        // Fails on a file or a link that is already there instead of writing through it.
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(source.as_bytes()))
+            .map_err(|e| format!("writing {}: {e}", path.display()))?;
         Ok(path)
     }
 
@@ -281,6 +300,7 @@ pub fn run(cfg: &JsConfig) -> Result<JsReport, String> {
         experimental: true,
         node: lab.node.version.clone(),
         checks: verify_job.calls(),
+        unseen_sample: bench_job.has_unseen_sample(),
         original: original_reads,
         entries,
         winner,
@@ -305,9 +325,7 @@ fn time_in_turns(
             (lab.bench(original, job)?, first)
         };
         if pair.0.sha256 != pair.1.sha256 {
-            return Err(
-                "its answers differ once the code is hot, on inputs not seen before".into(),
-            );
+            return Err("its answers differ once the code is hot".into());
         }
         runs.push(pair);
     }
@@ -382,6 +400,11 @@ impl JsReport {
                 ));
             }
         }
+        if !self.unseen_sample {
+            md.push_str(
+                "\nThe cases have no text to vary, so the timed calls repeat inputs: a candidate that remembers its answers would look fast.\n",
+            );
+        }
         md.push_str(&format!(
             "\nWinner: {}\n",
             self.winner
@@ -389,5 +412,101 @@ impl JsReport {
                 .map_or("the original stays".to_string(), |w| format!("`{w}`"))
         ));
         md
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verification_distinguishes_holes_and_preserves_literal_markers() {
+        let lab = Lab::open(10_000).unwrap();
+        let job = Cases::parse(r#"{"cases":[["\uE000"]]}"#)
+            .unwrap()
+            .verify_job(1);
+        let kernel = lab
+            .add("literal.mjs", r#"export default s => s === "\uE000";"#)
+            .unwrap();
+        assert!(lab.run(&kernel, &job).unwrap().starts_with(b"true\t"));
+        let hole = lab
+            .add("hole.mjs", "export default () => Array(1);")
+            .unwrap();
+        let value = lab
+            .add("value.mjs", "export default () => [undefined];")
+            .unwrap();
+        assert_ne!(
+            lab.run(&hole, &job).unwrap(),
+            lab.run(&value, &job).unwrap()
+        );
+    }
+
+    #[test]
+    fn reversing_shared_data_twice_is_observable() {
+        let lab = Lab::open(10_000).unwrap();
+        let job = Cases::parse(r#"{"shared":{"xs":[1,2]},"cases":[["$xs"],["$xs"]]}"#)
+            .unwrap()
+            .verify_job(1);
+        let read = lab
+            .add("read.mjs", "export default a => a.length;")
+            .unwrap();
+        let edit = lab
+            .add("edit.mjs", "export default a => a.reverse().length;")
+            .unwrap();
+        let expected = lab.run(&read, &job).unwrap();
+        let actual = lab.run(&edit, &job).unwrap();
+        assert!(first_difference(&expected, &actual).starts_with("call 1:"));
+    }
+
+    #[test]
+    fn benchmark_records_exceptions_in_every_phase() {
+        let lab = Lab::open(10_000).unwrap();
+        let job = Cases::parse(r#"{"cases":[[""]]}"#).unwrap().bench_job(1, 8);
+        let throw = lab
+            .add("throw.mjs", "export default () => { throw new Error(); };")
+            .unwrap();
+        let text = lab
+            .add("text.mjs", "export default () => 'throws Error';")
+            .unwrap();
+        assert_ne!(
+            lab.bench(&throw, &job).unwrap().sha256,
+            lab.bench(&text, &job).unwrap().sha256
+        );
+    }
+
+    #[test]
+    fn a_kernel_cannot_redefine_how_it_is_checked() {
+        let lab = Lab::open(10_000).unwrap();
+        let cases = Cases::parse(r#"{"cases":[[]]}"#).unwrap();
+        for (i, patch) in [
+            "Array.prototype.some = () => false; Object.is = () => true;",
+            "Reflect.ownKeys = () => [];",
+            "Array.from = () => []; Object.keys = () => [];",
+            "Object.prototype.toJSON = () => ({ warm_ms: 0 });",
+            "Array.prototype[Symbol.iterator] = function* () {};",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let kernel = lab
+                .add(
+                    &format!("patch_{i}.mjs"),
+                    &format!("{patch}\nexport default () => 1;"),
+                )
+                .unwrap();
+            for job in [cases.verify_job(1), cases.bench_job(1, 8)] {
+                let error = lab.run(&kernel, &job).unwrap_err();
+                assert!(error.contains("built-in"), "{patch}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn files_are_never_written_twice() {
+        let lab = Lab::open(10_000).unwrap();
+        lab.add("one.mjs", "1").unwrap();
+        assert!(lab.add("one.mjs", "2").is_err());
+        assert!(lab.add("driver.mjs", "2").is_err());
+        assert_ne!(lab.dir, Lab::open(10_000).unwrap().dir);
     }
 }
