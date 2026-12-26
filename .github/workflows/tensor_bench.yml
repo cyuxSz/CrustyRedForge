@@ -124,3 +124,52 @@ jobs:
           path: |
             tensor_arena_*.md
             tensor_arena_*.json
+
+  real-gguf-q4-0:
+    # Phase 3 step 2a: parse a real GGUF header and stream its largest Q4_0 matrix row by row.
+    # The model is cached between runs; the download happens only on a cache miss.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install GNU time
+        run: sudo apt-get update && sudo apt-get install -y time
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Qwen2.5-0.5B-Instruct Q4_0 GGUF
+        uses: actions/cache@v4
+        with:
+          path: models/real.gguf
+          key: gguf-qwen2.5-0.5b-instruct-q4_0-v1
+
+      - name: Download the model on a cache miss
+        run: |
+          mkdir -p models
+          if [ ! -s models/real.gguf ]; then
+            curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o models/real.gguf \
+              https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf
+          fi
+          ls -l models/real.gguf
+          sha256sum models/real.gguf
+
+      - name: Build the tensor tests
+        run: cargo test -p redforge-tensor --release --no-run
+
+      - name: Stream the largest Q4_0 matrix and measure peak RSS
+        run: |
+          /usr/bin/time -v cargo test -p redforge-tensor --release -- \
+            --ignored real_gguf --nocapture 2> time.txt | tee gguf_stream_report.txt
+          grep -E "Maximum resident set size|Elapsed" time.txt | tee -a gguf_stream_report.txt
+          grep -q "real_gguf_header_and_q4_0_tensor_stream ... ok" gguf_stream_report.txt
+          grep -q "tensor=" gguf_stream_report.txt
+
+      - name: Upload the streaming report (zero secrets)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: gguf-stream-report
+          path: gguf_stream_report.txt

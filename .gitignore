@@ -13,3 +13,4 @@
 redforge_report.json
 exported_champion.*
 .DS_Store
+/models/

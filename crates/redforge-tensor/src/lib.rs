@@ -11,6 +11,8 @@
 //! - [`run_greedy_parity_suite`]: deterministic 50-prompt (`temperature = 0.0`) tiny MoE + Ternary +
 //!   Q4_0 transformer block parity & throughput harness runnable inside headless CPU CI.
 
+pub mod gguf;
+
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
