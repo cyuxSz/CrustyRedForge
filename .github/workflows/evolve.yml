@@ -45,34 +45,14 @@ jobs:
         with:
           components: llvm-tools
 
-      - name: Install Blood v0.0.23
+      - name: Install Blood, Forge and Zig (pinned versions, SHA-256 checked)
         run: |
-          if [ ! -x "$HOME/.blood/bin/blood" ] || ! "$HOME/.blood/bin/blood" --version 2>/dev/null | grep -q "0.0.23"; then
-            curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.23/tools/install/install.sh
-            sh install.sh --version 0.0.23
-            rm -f install.sh
-          fi
-          echo "$HOME/.blood/bin" >> $GITHUB_PATH
+          ./scripts/install_toolchains.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Install Forge compiler
-        run: |
-          if [ ! -x "$HOME/.forge/bin/forge" ]; then
-            curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh
-          fi
-          echo "$HOME/.forge/bin" >> $GITHUB_PATH
-
-      - name: Install Zig 0.14.0
-        run: |
-          mkdir -p "$HOME/.local/bin"
-          if [ ! -x "$HOME/.local/zig-linux-x86_64-0.14.0/zig" ]; then
-            curl -fsSL https://ziglang.org/download/0.14.0/zig-linux-x86_64-0.14.0.tar.xz -o /tmp/zig.tar.xz
-            tar -xf /tmp/zig.tar.xz -C "$HOME/.local"
-            rm -f /tmp/zig.tar.xz
-          fi
-          ln -sf "$HOME/.local/zig-linux-x86_64-0.14.0/zig" "$HOME/.local/bin/zig"
-          echo "$HOME/.local/bin" >> $GITHUB_PATH
-
-      - name: Run Unit + Multi-Language, Security & Gate 2.5 E2E Tests (39 tests)
+      - name: Run Unit + Multi-Language, Security & Gate 2.5 E2E Tests
         run: cargo test --workspace
 
       - name: Build redforge-cli
@@ -86,7 +66,9 @@ jobs:
       - name: Version & Doctor check
         run: |
           ./target/release/redforge --version
-          ./target/release/redforge doctor
+          ./target/release/redforge doctor | tee doctor.json
+          # The benchmarks below only mean something if candidates really run isolated.
+          jq -e '.sandbox == "bwrap+prlimit"' doctor.json
 
       - name: Run 6-Way Strict Multi-Language Arena (Rust Forge/LLVM · Blood v0.0.23 · Zig · C · C++)
         run: |
@@ -103,6 +85,7 @@ jobs:
             --corpus-profile security \
             --bench-runs 5 \
             --bench-scale 6 \
+            --require-all \
             --report-json arena_report.json \
             --report-md arena_report.md
 
@@ -115,6 +98,7 @@ jobs:
             --corpus-profile security \
             --bench-runs 5 \
             --bench-scale 6 \
+            --require-all \
             --report-json gate25_sweep.json \
             --report-md gate25_sweep.md
 
@@ -124,16 +108,20 @@ jobs:
           REDFORGE_API_URL: ${{ secrets.REDFORGE_API_URL }}
           REDFORGE_API_KEY: ${{ secrets.REDFORGE_API_KEY }}
           REDFORGE_MODEL: ${{ secrets.REDFORGE_MODEL }}
+          # Inputs reach the shell as variables, never as part of the script.
+          TARGET_FILE: ${{ inputs.target_file || 'examples/kernels/rust_baseline/src/main.rs' }}
+          GENERATIONS: ${{ inputs.generations || '2' }}
+          FORCE_DRY_RUN: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run == true }}
         run: |
-          DRY_FLAG=""
-          if [ "${{ github.event_name != 'workflow_dispatch' || inputs.dry_run == true }}" = "true" ] || [ -z "$REDFORGE_API_KEY" ]; then
-            DRY_FLAG="--dry-run"
+          dry_run=()
+          if [ "$FORCE_DRY_RUN" = "true" ] || [ -z "$REDFORGE_API_KEY" ]; then
+            dry_run=(--dry-run)
           fi
           ./target/release/redforge evolve \
-            --target "${{ inputs.target_file || 'examples/kernels/rust_baseline/src/main.rs' }}" \
+            --target="$TARGET_FILE" \
             --name "ci_kernel" \
             --explore rust,blood,zig,c \
-            --generations "${{ inputs.generations || '2' }}" \
+            --generations="$GENERATIONS" \
             --max-repairs 2 \
             --corpus-profile security \
             --keep-gens 2 \
@@ -141,7 +129,7 @@ jobs:
             --db redforge_memory.db \
             --report-json redforge_report.json \
             --export-champion exported_champion.rs \
-            $DRY_FLAG
+            "${dry_run[@]}"
 
       - name: Verify Internal Build Cleaner, Blood Store GC & SQLite Memory
         run: |
