@@ -774,6 +774,15 @@ pub struct SequenceParity {
     pub opt_secs: f64,
 }
 
+/// One teacher-forced position: both paths' argmax and NLL of the actual next token.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StepRecord {
+    pub ref_argmax: usize,
+    pub opt_argmax: usize,
+    pub nll_ref: f64,
+    pub nll_opt: f64,
+}
+
 /// Greedy-decodes `n_new` tokens with the reference path, then replays the same sequence through
 /// the optimized path and compares the next-token argmax, the logits and the NLL at every step.
 /// Returns the reference continuation and the parity counters.
@@ -782,7 +791,7 @@ pub fn greedy_parity(
     prompt: &[usize],
     n_new: usize,
     backend: &dyn ComputeBackend,
-) -> Result<(Vec<usize>, SequenceParity), String> {
+) -> Result<(Vec<usize>, SequenceParity, Vec<StepRecord>), String> {
     if prompt.is_empty() {
         return Err("empty prompt".into());
     }
@@ -809,6 +818,7 @@ pub fn greedy_parity(
         ref_secs,
         opt_secs: 0.0,
     };
+    let mut steps = Vec::with_capacity(total - 1);
     let t1 = std::time::Instant::now();
     for pos in 0..total - 1 {
         let l = model.forward(seq[pos], &mut cache, Path::Optimized(backend))?;
@@ -820,11 +830,18 @@ pub fn greedy_parity(
             .iter()
             .zip(r)
             .fold(p.max_logit_abs_err, |m, (a, b)| m.max((a - b).abs()));
-        p.nll_ref += nll(r, next);
-        p.nll_opt += nll(&l, next);
+        let step = StepRecord {
+            ref_argmax: argmax(r),
+            opt_argmax: argmax(&l),
+            nll_ref: nll(r, next),
+            nll_opt: nll(&l, next),
+        };
+        p.nll_ref += step.nll_ref;
+        p.nll_opt += step.nll_opt;
+        steps.push(step);
     }
     p.opt_secs = t1.elapsed().as_secs_f64();
-    Ok((seq[prompt.len()..].to_vec(), p))
+    Ok((seq[prompt.len()..].to_vec(), p, steps))
 }
 
 #[cfg(test)]
@@ -1067,7 +1084,19 @@ mod tests {
             ),
             (2, 64, 16, 2, 96)
         );
-        let (cont, p) = greedy_parity(&m, &[3, 4, 5], 6, &CpuSwarBackend).unwrap();
+        let (cont, p, steps) = greedy_parity(&m, &[3, 4, 5], 6, &CpuSwarBackend).unwrap();
+        assert_eq!(steps.len(), p.positions);
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|s| s.ref_argmax == s.opt_argmax)
+                .count(),
+            p.argmax_matches
+        );
+        assert_eq!(
+            &cont[..],
+            &steps[2..].iter().map(|s| s.ref_argmax).collect::<Vec<_>>()[..]
+        );
         assert_eq!((cont.len(), p.positions), (6, 8));
         assert!(p.nll_ref.is_finite() && p.nll_opt.is_finite());
         let mut c = m.new_cache(1);
@@ -1184,10 +1213,19 @@ mod tests {
             (0usize, 0usize, 0f32, 0f64, 0f64, 0f64, 0f64, 0usize);
         let mut rows = String::new();
         let mut first = String::new();
+        let (mut seq_tsv, mut steps_tsv) = (String::new(), String::new());
         for (i, text) in prompts.iter().enumerate() {
             let ids = tok.encode(text).unwrap();
             ptoks += ids.len();
-            let (cont, p) = greedy_parity(&m, &ids, n_new, &backend).unwrap();
+            let (cont, p, steps) = greedy_parity(&m, &ids, n_new, &backend).unwrap();
+            let all: Vec<String> = ids.iter().chain(&cont).map(|t| t.to_string()).collect();
+            seq_tsv.push_str(&format!("{i}\t{text}\t{}\n", all.join(" ")));
+            for (k, st) in steps.iter().enumerate() {
+                steps_tsv.push_str(&format!(
+                    "{i}\t{k}\t{}\t{}\t{:.9}\t{:.9}\n",
+                    st.ref_argmax, st.opt_argmax, st.nll_ref, st.nll_opt
+                ));
+            }
             let out = tok.decode(&cont).replace('\n', " ").replace('|', "/");
             if i == 0 {
                 first = out.clone();
@@ -1208,6 +1246,8 @@ mod tests {
             rs += p.ref_secs;
             os += p.opt_secs;
         }
+        std::fs::write(root.join("qwen2_sequences.tsv"), &seq_tsv).unwrap();
+        std::fs::write(root.join("qwen2_steps.tsv"), &steps_tsv).unwrap();
         let (ppl_ref, ppl_opt) = ((nr / pos as f64).exp(), (no / pos as f64).exp());
         let pct = 100.0 * hits as f64 / pos as f64;
         let hwm = vm_hwm_kib().map_or("n/a".to_string(), |k| format!("{:.0}", k as f64 / 1024.0));
@@ -1247,5 +1287,82 @@ mod tests {
             "reference continuation of the first prompt: {first:?}"
         );
         assert!(pct >= 90.0, "parity {pct:.2}%");
+    }
+
+    /// Compares both paths with llama.cpp on the same token sequences. Needs `qwen2_steps.tsv`
+    /// (from `real_qwen2_greedy_parity_report`) and `llama_ref.tsv` (from `tools/llama_ref`) in
+    /// the workspace root; appends a section to `tensor_benchmark_report.md`.
+    #[test]
+    #[ignore = "needs qwen2_steps.tsv and llama_ref.tsv"]
+    fn llama_cpp_comparison_report() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (Ok(ours), Ok(theirs)) = (
+            std::fs::read_to_string(root.join("qwen2_steps.tsv")),
+            std::fs::read_to_string(root.join("llama_ref.tsv")),
+        ) else {
+            println!("comparison inputs not found; skipping");
+            return;
+        };
+        let mut llama: HashMap<(usize, usize), (usize, f64)> = HashMap::new();
+        let (mut tok_same, mut tok_total) = (0usize, 0usize);
+        for line in theirs.lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            match f.first() {
+                Some(&"tok") if f.len() >= 3 => {
+                    tok_total += 1;
+                    tok_same += usize::from(f[2] == "1");
+                }
+                Some(&"pos") if f.len() == 5 => {
+                    llama.insert(
+                        (f[1].parse().unwrap(), f[2].parse().unwrap()),
+                        (f[3].parse().unwrap(), f[4].parse().unwrap()),
+                    );
+                }
+                _ => {}
+            }
+        }
+        let (mut n, mut ref_hit, mut opt_hit) = (0usize, 0usize, 0usize);
+        let (mut nll_r, mut nll_o, mut nll_l) = (0f64, 0f64, 0f64);
+        for line in ours.lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            assert_eq!(f.len(), 6, "bad qwen2_steps.tsv line");
+            let key = (f[0].parse().unwrap(), f[1].parse().unwrap());
+            let (l_arg, l_nll) = *llama.get(&key).expect("llama.cpp is missing a position");
+            let (r_arg, o_arg): (usize, usize) = (f[2].parse().unwrap(), f[3].parse().unwrap());
+            n += 1;
+            ref_hit += usize::from(r_arg == l_arg);
+            opt_hit += usize::from(o_arg == l_arg);
+            nll_r += f[4].parse::<f64>().unwrap();
+            nll_o += f[5].parse::<f64>().unwrap();
+            nll_l += l_nll;
+        }
+        assert!(
+            n > 0 && n == llama.len(),
+            "{n} positions here, {} from llama.cpp",
+            llama.len()
+        );
+        let ppl = |s: f64| (s / n as f64).exp();
+        let (pr, po, pl) = (ppl(nll_r), ppl(nll_o), ppl(nll_l));
+        let pct = |h: usize| 100.0 * h as f64 / n as f64;
+        let section = format!(
+            "\n## Independent reference: llama.cpp (CPU, same token sequences)\n\n\
+             | Metric | Value |\n|---|---|\n\
+             | Positions compared | {n} |\n\
+             | Tokenizer: prompts with the same ids as llama.cpp | {tok_same}/{tok_total} |\n\
+             | Next-token argmax, optimized vs llama.cpp | {opt_hit}/{n} ({:.2}%) |\n\
+             | Next-token argmax, f64 reference vs llama.cpp | {ref_hit}/{n} ({:.2}%) |\n\
+             | Perplexity: llama.cpp / optimized / f64 reference | {pl:.4} / {po:.4} / {pr:.4} |\n\
+             | ppl_delta optimized vs llama.cpp | {:.4} |\n\
+             | ppl_delta f64 reference vs llama.cpp | {:.4} |\n",
+            pct(opt_hit),
+            pct(ref_hit),
+            (po - pl).abs(),
+            (pr - pl).abs(),
+        );
+        let mut report =
+            std::fs::read_to_string(root.join("tensor_benchmark_report.md")).unwrap_or_default();
+        report.push_str(&section);
+        std::fs::write(root.join("tensor_benchmark_report.md"), report).unwrap();
+        println!("{section}");
     }
 }

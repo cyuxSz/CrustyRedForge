@@ -15,3 +15,7 @@ exported_champion.*
 .DS_Store
 /models/
 /tensor_benchmark_report.md
+/qwen2_sequences.tsv
+/qwen2_steps.tsv
+/llama_ref.tsv
+/llama-ref-bin/
