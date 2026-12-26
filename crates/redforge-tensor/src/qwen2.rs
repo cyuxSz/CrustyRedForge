@@ -869,6 +869,22 @@ pub struct StepRecord {
     pub opt_argmax: usize,
     pub nll_ref: f64,
     pub nll_opt: f64,
+    /// Reference top-1 minus top-2 logit: how close the reference itself was to a tie.
+    pub ref_margin: f32,
+}
+
+/// Largest logit minus the second largest.
+pub fn top2_margin(v: &[f32]) -> f32 {
+    let (mut a, mut b) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for x in v {
+        if *x > a {
+            b = a;
+            a = *x;
+        } else if *x > b {
+            b = *x;
+        }
+    }
+    a - b
 }
 
 /// Greedy-decodes `n_new` tokens with the reference path, then replays the same sequence through
@@ -940,6 +956,7 @@ pub fn greedy_parity_paths(
                 opt_argmax: argmax(&l),
                 nll_ref: nll(r, next),
                 nll_opt: nll(&l, next),
+                ref_margin: top2_margin(r),
             };
             p.nll_ref += step.nll_ref;
             p.nll_opt += step.nll_opt;
@@ -1222,6 +1239,13 @@ mod tests {
     }
 
     #[test]
+    fn top2_margin_handles_ties_and_order() {
+        assert_eq!(top2_margin(&[1.0, 3.0, 2.5]), 0.5);
+        assert_eq!(top2_margin(&[3.0, 3.0, 1.0]), 0.0);
+        assert_eq!(top2_margin(&[-1.0, -4.0]), 3.0);
+    }
+
+    #[test]
     fn mixed_path_runs_and_sits_between_reference_and_optimized() {
         let (m, _) = load_tiny();
         let b = CpuSwarBackend;
@@ -1409,6 +1433,7 @@ mod tests {
         let mut rows = String::new();
         let mut first = String::new();
         let (mut mix_hits, mut mix_nll, mut mix_secs) = (0usize, 0f64, 0f64);
+        let mut miss_margins: Vec<f32> = Vec::new();
         let (mut seq_tsv, mut steps_tsv) = (String::new(), String::new());
         for (i, text) in prompts.iter().enumerate() {
             let ids = tok.encode(text).unwrap();
@@ -1422,6 +1447,9 @@ mod tests {
             .unwrap();
             let (mp, _) = runs.pop().unwrap();
             let (p, steps) = runs.pop().unwrap();
+            for st in steps.iter().filter(|st| st.ref_argmax != st.opt_argmax) {
+                miss_margins.push(st.ref_margin);
+            }
             mix_hits += mp.argmax_matches;
             mix_nll += mp.nll_opt;
             mix_secs += mp.opt_secs;
@@ -1533,6 +1561,7 @@ mod tests {
              | Prompts × new tokens | {} × {n_new} |\n\
              | Positions compared | {pos} |\n\
              | Greedy next-token parity | {hits}/{pos} ({pct:.2}%) |\n\
+             | Mismatches where the reference top-1/top-2 margin was < 0.25 / < 1.0 logit | {} / {} of {} (largest margin {:.3}) |\n\
              | Max logit abs error | {err:.4} |\n\
              | Perplexity (reference / optimized) | {ppl_ref:.4} / {ppl_opt:.4} |\n\
              | ppl_delta | {:.4} |\n\
@@ -1547,6 +1576,10 @@ mod tests {
              Not covered yet: an independent reference implementation (e.g. llama.cpp), batched prefill, \
              `I2_S`/BitNet weights and MoE expert offloading.\n",
             prompts.len(),
+            miss_margins.iter().filter(|m| **m < 0.25).count(),
+            miss_margins.iter().filter(|m| **m < 1.0).count(),
+            miss_margins.len(),
+            miss_margins.iter().fold(0f32, |a, m| a.max(*m)),
             (ppl_opt - ppl_ref).abs(),
             pos as f64 / rs.max(1e-9),
             pos as f64 / os.max(1e-9),
