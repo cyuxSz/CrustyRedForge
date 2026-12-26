@@ -2,7 +2,7 @@ name: Optional AVX2 kernels (real model, CPU)
 
 on:
   push:
-    branches: ["claude/simd-module"]
+    branches: ["claude/packed-kernel"]
   workflow_dispatch:
 
 permissions:
@@ -53,5 +53,29 @@ jobs:
               https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf
           fi
           echo "7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed  models/real.gguf" | sha256sum -c -
+      # Independent reference: llama.cpp pinned to an official release tag and commit, built only
+      # here, and cached until the tag or tools/llama_ref changes.
+      - name: Cache the pinned llama.cpp build
+        id: llama-cache
+        uses: actions/cache@v4
+        with:
+          path: llama-ref-bin
+          key: llama-cpp-b13717-e7f360d9-v2-${{ runner.os }}-${{ hashFiles('tools/llama_ref/llama_ref.cpp') }}
+
+      - name: Build llama.cpp b13717 and tools/llama_ref (cache miss only)
+        if: steps.llama-cache.outputs.cache-hit != 'true'
+        run: |
+          git -c advice.detachedHead=false clone -q --depth 1 --branch b13717 https://github.com/ggml-org/llama.cpp /tmp/llama.cpp
+          test "$(git -C /tmp/llama.cpp rev-parse HEAD)" = e7f360d90a42e0fc26b1e0b539f67c044a0a7a71
+          cmake -S /tmp/llama.cpp -B /tmp/llama-build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+            -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_OPENSSL=OFF -DGGML_NATIVE=OFF
+          cmake --build /tmp/llama-build --target llama -j"$(nproc)"
+          mkdir -p llama-ref-bin
+          cp -L /tmp/llama-build/bin/*.so* llama-ref-bin/  # real files: the cache does not keep symlinks
+          g++ -O2 -std=c++17 -Wall -Wextra -Werror tools/llama_ref/llama_ref.cpp \
+            -I/tmp/llama.cpp/include -I/tmp/llama.cpp/ggml/include -Lllama-ref-bin \
+            -lllama -lggml -lggml-base '-Wl,-rpath,$ORIGIN' -o llama-ref-bin/llama_ref
+
       - run: cargo build -p redforge-simd --release --example lean_head
       - run: bash tools/simd/bench.sh models/real.gguf

@@ -1,7 +1,7 @@
 //! Greedy decoding of `tools/lean_head/prompts.tsv` with the LM head in RAM or left on disk.
 //!
 //! `lean_head MODEL PROMPTS [--head ram|lean|stream] [--kernel swar|rows8] [--dirs FILE] [--k N]
-//!  [--embd ram|disk] [--layers ram|disk] [--draft N] [--min-ngram N] [--kind NAME] [--threads N] [--spin MICROS] [--save-dirs FILE] [--tokens OUT] [--every N]`
+//!  [--embd ram|disk] [--layers ram|disk] [--draft N] [--min-ngram N] [--kind NAME] [--threads N] [--spin MICROS] [--pack yes|no] [--save-dirs FILE] [--tokens OUT] [--every N]`
 //!
 //! One process per configuration, so the RSS figures belong to it alone. `--save-dirs` computes
 //! the directions from a built-in text and exits; the file only changes speed, never the tokens.
@@ -95,7 +95,7 @@ pub fn run(extra: &dyn Fn(&str) -> Option<&'static dyn ComputeBackend>) -> Res<(
     let mut r = std::io::BufReader::new(std::fs::File::open(&model)?);
     let g = GgufFile::read_header(&mut r, &lim)?;
     let tok = Tokenizer::from_gguf(&g)?;
-    let m = Qwen2Model::load_streaming(
+    let mut m = Qwen2Model::load_streaming(
         &g,
         std::fs::File::open(&model)?,
         &lim,
@@ -105,6 +105,9 @@ pub fn run(extra: &dyn Fn(&str) -> Option<&'static dyn ComputeBackend>) -> Res<(
             head: head_mode != "ram",
         },
     )?;
+    if get("--pack", "no") == "yes" {
+        m.pack();
+    }
     let load = t0.elapsed();
 
     if let Some(out) = opt.get("--save-dirs") {
@@ -232,7 +235,7 @@ pub fn run(extra: &dyn Fn(&str) -> Option<&'static dyn ComputeBackend>) -> Res<(
     };
     let ms = |d: Duration, n: usize| 1e3 * d.as_secs_f64() / n.max(1) as f64;
     println!(
-        "| {}{}{} | {} | {} | {:.1} | {:.1} | {:.1} | {:.2} | {:.2} | {:.2} | {:.2} | **{:.1}** | {:.2} | {:.0} / {} / {} / {} | {full} | {:.1} | {:.2} / {:.2} |",
+        "| {}{}{} | {}{} | {} | {:.1} | {:.1} | {:.1} | {:.2} | {:.2} | {:.2} | {:.2} | **{:.1}** | {:.2} | {:.0} / {} / {} / {} | {full} | {:.1} | {:.2} / {:.2} | {:.1} |",
         match head_mode.as_str() {
             "ram" => "head in RAM".to_string(),
             "lean" => format!("head on disk, k={k}"),
@@ -241,6 +244,11 @@ pub fn run(extra: &dyn Fn(&str) -> Option<&'static dyn ComputeBackend>) -> Res<(
         if embd_disk { ", embedding on disk" } else { "" },
         if layers_disk { ", layers on disk" } else { "" },
         backend.name(),
+        if get("--pack", "no") == "yes" {
+            " packed"
+        } else {
+            ""
+        },
         max_draft,
         (m.resident_bytes() + head.as_ref().map_or(0, LeanHead::resident_bytes)) as f64 / 1048576.0,
         rss_ready,
@@ -258,6 +266,8 @@ pub fn run(extra: &dyn Fn(&str) -> Option<&'static dyn ComputeBackend>) -> Res<(
         (disk_reads() - io0) as f64 / 1048576.0,
         load.as_secs_f64(),
         build.as_secs_f64(),
+        // Prompt and new tokens over the whole time, as tools/llama_ref counts them.
+        (prompt_toks + decoded) as f64 / wall.as_secs_f64().max(1e-9),
     );
     eprintln!(
         "decoded {decoded}, passes {passes}, drafted {drafted}, wall {:.1} s",

@@ -5,6 +5,7 @@
 //! a layer are read once per token, and the hardware alone brings them too late.
 
 use crate::{LANES, Q8_BYTES};
+use redforge_tensor::packed::CELL_BYTES;
 use redforge_tensor::{Q4Block, Q8Block, f16_to_f32};
 use std::arch::x86_64::*;
 
@@ -213,4 +214,116 @@ fn load_u16(b: &[u16; LANES]) -> __m128i {
 fn load_i32(b: &[i32; LANES]) -> __m256i {
     // SAFETY: the reference is valid for 32 bytes and the load has no alignment.
     unsafe { _mm256_loadu_si256(b.as_ptr().cast()) }
+}
+
+/// Inputs that share the reading of the weights of a packed group.
+const TOGETHER: usize = 4;
+
+/// 32 bytes of a cell.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn load_cell(c: &[u8; CELL_BYTES], at: usize) -> __m256i {
+    let b: Option<&[u8; 32]> = c[at..].first_chunk();
+    match b {
+        // SAFETY: the reference is valid for 32 bytes and the load has no alignment.
+        Some(b) => unsafe { _mm256_loadu_si256(b.as_ptr().cast()) },
+        None => _mm256_setzero_si256(),
+    }
+}
+
+/// The four bytes `at` of an input, repeated for the eight rows.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn four(x: &Q8Block, at: usize) -> __m256i {
+    _mm256_set1_epi32(i32::from_le_bytes([
+        x.qs[at] as u8,
+        x.qs[at + 1] as u8,
+        x.qs[at + 2] as u8,
+        x.qs[at + 3] as u8,
+    ]))
+}
+
+impl Kernel<'_> {
+    /// Eight rows of a packed group, `out[row * n + input]`. False when a scale of the rows is not
+    /// finite; `out` is then not written.
+    ///
+    /// The nibbles stay unsigned and the zero point is taken out at the end of the block. Then a
+    /// 16-bit lane gets eight products pairs of at most `2 · 15 · 128`, 30 720 in total, so a whole
+    /// block is added in 16 bits and only its sum is widened.
+    #[target_feature(enable = "avx2,f16c")]
+    pub fn packed_group(&self, cells: &[[u8; CELL_BYTES]], out: &mut [f32]) -> bool {
+        let infinite = _mm_set1_epi16(0x7C00);
+        let mut bad = _mm_setzero_si128();
+        for cell in &cells[..self.bpr] {
+            let e = _mm_and_si128(_mm256_castsi256_si128(load_cell(cell, 0)), infinite);
+            bad = _mm_or_si128(bad, _mm_cmpeq_epi16(e, infinite));
+        }
+        if _mm_movemask_epi8(bad) != 0 {
+            return false;
+        }
+        let mut p = 0;
+        while p + TOGETHER <= self.n {
+            self.packed::<TOGETHER>(cells, p, out);
+            p += TOGETHER;
+        }
+        while p < self.n {
+            self.packed::<1>(cells, p, out);
+            p += 1;
+        }
+        true
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,f16c")]
+    fn packed<const N: usize>(&self, cells: &[[u8; CELL_BYTES]], first: usize, out: &mut [f32]) {
+        let (low, ones) = (_mm256_set1_epi8(15), _mm256_set1_epi16(1));
+        let mut total = [_mm256_setzero_ps(); N];
+        let at = |p: usize| (first + p) * self.bpr..(first + p + 1) * self.bpr;
+        let x: [&[Q8Block]; N] = std::array::from_fn(|p| &self.xqs[at(p)]);
+        let dx: [&[f32]; N] = std::array::from_fn(|p| &self.x_scale[at(p)]);
+        let zero: [&[i32]; N] = std::array::from_fn(|p| &self.zero[at(p)]);
+        for (b, cell) in cells[..self.bpr].iter().enumerate() {
+            if first == 0 {
+                // A cell is a little over two cache lines.
+                for line in [0, 64, 128] {
+                    prefetch(&cell[line]);
+                }
+            }
+            let mut sum = [_mm256_setzero_si256(); N];
+            for k in 0..4 {
+                let v = load_cell(cell, 16 + 32 * k);
+                let lo = _mm256_and_si256(v, low);
+                let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(v), low);
+                for (sum, x) in sum.iter_mut().zip(x) {
+                    let a = _mm256_maddubs_epi16(lo, four(&x[b], 4 * k));
+                    let c = _mm256_maddubs_epi16(hi, four(&x[b], 4 * k + 16));
+                    *sum = _mm256_add_epi16(*sum, _mm256_add_epi16(a, c));
+                }
+            }
+            let d = _mm256_cvtph_ps(_mm256_castsi256_si128(load_cell(cell, 0)));
+            for p in 0..N {
+                let v = _mm256_madd_epi16(sum[p], ones);
+                let v = _mm256_cvtepi32_ps(_mm256_sub_epi32(v, _mm256_set1_epi32(zero[p][b])));
+                let d = _mm256_mul_ps(d, _mm256_set1_ps(dx[p][b]));
+                total[p] = _mm256_add_ps(total[p], _mm256_mul_ps(d, v));
+            }
+        }
+        for (p, total) in total.into_iter().enumerate() {
+            let mut t = [0.0f32; LANES];
+            // SAFETY: `t` is valid for 32 bytes and the store has no alignment.
+            unsafe { _mm256_storeu_ps(t.as_mut_ptr(), total) };
+            for (row, t) in out.chunks_exact_mut(self.n).zip(t) {
+                row[first + p] = t;
+            }
+        }
+    }
+}
+
+/// A packed group as bytes.
+pub fn cells(group: &[Q4Block]) -> &[[u8; CELL_BYTES]] {
+    const { assert!(size_of::<[Q4Block; LANES]>() == CELL_BYTES) }
+    let (cells, _) = group.as_chunks::<LANES>();
+    // SAFETY: eight `repr(C)` blocks have exactly the size of a cell and no padding, any byte is a
+    // valid `u8`, and `u8` has no alignment.
+    unsafe { std::slice::from_raw_parts(cells.as_ptr().cast(), cells.len()) }
 }

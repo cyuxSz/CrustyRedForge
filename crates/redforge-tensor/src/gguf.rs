@@ -628,6 +628,25 @@ pub fn decode_q4_0(raw: &[u8], out: &mut Vec<Q4Block>) {
     }
 }
 
+/// The largest `|x|`, ignoring NaN, eight lanes at a time.
+fn max_abs(x: &[f32; 32]) -> f32 {
+    let mut m = [0.0f32; 8];
+    for c in x.as_chunks::<8>().0 {
+        for (m, v) in m.iter_mut().zip(c) {
+            // Unlike `f32::max`, this is one SIMD instruction, and NaN never wins either.
+            *m = if v.abs() > *m { v.abs() } else { *m };
+        }
+    }
+    m.into_iter().fold(0.0, f32::max)
+}
+
+/// `v.round().clamp(-127.0, 127.0) as i8` without a call per value: adding the largest number
+/// below one half and dropping the fraction rounds halves away from zero, as `round` does.
+fn round_to_i8(v: f32) -> i8 {
+    const HALF: f32 = 0.5f32.next_down();
+    (v + HALF.copysign(v)).clamp(-127.0, 127.0) as i32 as i8
+}
+
 /// Reference `Q8_0` activation quantization (`d = max|x| / 127`, round to nearest).
 /// `x.len()` must be a multiple of 32; a trailing partial block is ignored.
 pub fn quantize_row_q8_0(x: &[f32]) -> Vec<Q8Block> {
@@ -635,12 +654,11 @@ pub fn quantize_row_q8_0(x: &[f32]) -> Vec<Q8Block> {
         .0
         .iter()
         .map(|chunk| {
-            let amax = chunk.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
-            let d = amax / 127.0;
+            let d = max_abs(chunk) / 127.0;
             let id = if d > 0.0 { 1.0 / d } else { 0.0 };
             let mut qs = [0i8; 32];
             for (q, v) in qs.iter_mut().zip(chunk) {
-                *q = (v * id).round().clamp(-127.0, 127.0) as i8;
+                *q = round_to_i8(v * id);
             }
             Q8Block {
                 d_bits: crate::f32_to_f16(d),
@@ -655,6 +673,33 @@ mod tests {
     use super::*;
     use crate::{CpuSwarBackend, ScalarReferenceBackend, f16_to_f32, f32_to_f16};
     use std::io::Cursor as IoCursor;
+
+    #[test]
+    fn the_fast_rounding_is_the_same_as_round() {
+        let check = |v: f32| {
+            let want = v.round().clamp(-127.0, 127.0) as i8;
+            assert_eq!(round_to_i8(v), want, "{v:e}");
+        };
+        // Every float around each half and each integer, a dense sweep, and the odd ones.
+        for i in -260..=260 {
+            let mut v = i as f32 / 2.0;
+            for _ in 0..64 {
+                v = v.next_down();
+            }
+            for _ in 0..128 {
+                check(v);
+                v = v.next_up();
+            }
+        }
+        for bits in (0..=u32::MAX).step_by(9_973) {
+            check(f32::from_bits(bits));
+        }
+        let mut x = [0.25f32; 32];
+        assert_eq!(max_abs(&x), 0.25);
+        x[13] = -3.0;
+        x[14] = f32::NAN;
+        assert_eq!(max_abs(&x), 3.0);
+    }
 
     /// Minimal GGUF v3 writer for tests.
     struct Writer {

@@ -24,6 +24,7 @@ fn groups_of_rows_equal_the_one_row_kernels_bit_for_bit() {
         (9, 28, 1),
         (17, 5, 4),
         (40, 152, 2),
+        (16, 28, 9),
     ] {
         for case in 0..5 {
             // 0 and 1: extreme digits; 3: any f16, infinities and NaN included; 4: tiny scales.
@@ -80,6 +81,12 @@ fn groups_of_rows_equal_the_one_row_kernels_bit_for_bit() {
             CpuSwarBackend.q4_0_rows(&q4, &x, n, &mut a);
             avx2.q4_0_rows(&q4, &x, n, &mut b);
             check("q4_0", &a, &b);
+            let mut packed = q4.clone();
+            redforge_tensor::packed::pack(&mut packed, bpr);
+            avx2.q4_0_packed_rows(&packed, &x, n, &mut b);
+            check("packed q4_0", &a, &b);
+            CpuSwarBackend.q4_0_packed_rows(&packed, &x, n, &mut b);
+            check("packed q4_0 by the default", &a, &b);
             CpuSwarBackend.q8_0_rows(&raw, &x, n, &mut a);
             avx2.q8_0_rows(&raw, &x, n, &mut b);
             check("q8_0", &a, &b);
