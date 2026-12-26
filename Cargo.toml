@@ -5,6 +5,14 @@ members = [
     "crates/redforge-cli",
     "crates/redforge-ui",
     "crates/redforge-tensor",
+    "crates/redforge-simd",
+]
+# redforge-simd has unsafe code, so it is only built when asked for (-p redforge-simd).
+default-members = [
+    "crates/redforge-core",
+    "crates/redforge-cli",
+    "crates/redforge-ui",
+    "crates/redforge-tensor",
 ]
 
 [workspace.package]

@@ -56,7 +56,13 @@ fn draft(ids: &[usize], min_n: usize, max: usize) -> &[usize] {
     &[]
 }
 
+#[allow(dead_code)] // unused when another crate's example includes this file
 fn main() -> Res<()> {
+    run(&|_| None)
+}
+
+/// The example, with `extra` as the source of the kernels that this crate does not have.
+pub fn run(extra: &dyn Fn(&str) -> Option<&'static dyn ComputeBackend>) -> Res<()> {
     let mut args = std::env::args().skip(1);
     let model = args.next().ok_or("missing MODEL")?;
     let prompts = args.next().ok_or("missing PROMPTS")?;
@@ -77,11 +83,10 @@ fn main() -> Res<()> {
     let min_n: usize = get("--min-ngram", "2").parse()?;
     let only = get("--kind", "");
     let every: usize = get("--every", "1").parse::<usize>()?.max(1);
-    let rows8 = CpuRows8Backend;
-    let swar = CpuSwarBackend;
-    let backend: &dyn ComputeBackend = match get("--kernel", "swar").as_str() {
-        "rows8" => &rows8,
-        _ => &swar,
+    let backend: &'static dyn ComputeBackend = match get("--kernel", "swar").as_str() {
+        "rows8" => &CpuRows8Backend,
+        "swar" => &CpuSwarBackend,
+        other => extra(other).ok_or_else(|| format!("no kernel {other} here"))?,
     };
     let path = Path::Optimized(backend);
 
@@ -129,7 +134,12 @@ fn main() -> Res<()> {
             None => Vec::new(),
         };
         let (src, rows, cols) = FileRows::open(&g, std::fs::File::open(&model)?)?;
-        Some(LeanHead::build(src, rows, cols, m.embedding(), dirs)?)
+        let head = LeanHead::build(src, rows, cols, m.embedding(), dirs)?;
+        // The SWAR runs keep the head's own kernel, as in the earlier measurements.
+        Some(match backend.name() {
+            "cpu-avx2" => head.with_kernel(backend),
+            _ => head,
+        })
     } else {
         None
     };

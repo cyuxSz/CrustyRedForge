@@ -1,0 +1,11 @@
+[package]
+name = "redforge-simd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Optional CPU kernels with AVX2 for redforge-tensor. The only crate of the workspace with unsafe code; nothing depends on it."
+
+[dependencies]
+redforge-tensor = { path = "../redforge-tensor" }

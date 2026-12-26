@@ -1,0 +1,57 @@
+name: Optional AVX2 kernels (real model, CPU)
+
+on:
+  push:
+    branches: ["claude/simd-module"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo clippy -p redforge-simd -p redforge-tensor --all-targets -- -D warnings
+      - run: cargo test -p redforge-simd -p redforge-tensor --release
+      - name: No crate depends on the one with unsafe code, nor the core on the tensor library
+        run: |
+          for c in core cli ui tensor; do
+            if cargo tree -p "redforge-$c" -e normal,build,dev | grep redforge-simd; then
+              echo "redforge-$c depends on redforge-simd"; exit 1
+            fi
+          done
+          if cargo tree -p redforge-core -e normal,build,dev | grep redforge-tensor; then
+            echo "the core depends on the tensor library"; exit 1
+          fi
+          grep -q "forbid(unsafe_code)" crates/redforge-tensor/src/lib.rs
+
+  bench:
+    # Several copies, because each runner can be a different CPU.
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3, 4]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Qwen2.5-0.5B-Instruct Q4_0 GGUF
+        uses: actions/cache@v4
+        with:
+          path: models/real.gguf
+          key: gguf-qwen2.5-0.5b-instruct-q4_0-v1
+      - name: Download the model on a cache miss
+        run: |
+          mkdir -p models
+          if [ ! -s models/real.gguf ]; then
+            curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o models/real.gguf \
+              https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf
+          fi
+          echo "7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed  models/real.gguf" | sha256sum -c -
+      - run: cargo build -p redforge-simd --release --example lean_head
+      - run: bash tools/simd/bench.sh models/real.gguf
