@@ -1,14 +1,14 @@
 //! Greedy decoding of `tools/lean_head/prompts.tsv` with the LM head in RAM or left on disk.
 //!
 //! `lean_head MODEL PROMPTS [--head ram|lean|stream] [--kernel swar|rows8] [--dirs FILE] [--k N]
-//!  [--embd ram|disk] [--layers ram|disk] [--draft N] [--min-ngram N] [--kind NAME] [--threads N] [--save-dirs FILE] [--tokens OUT] [--every N]`
+//!  [--embd ram|disk] [--layers ram|disk] [--draft N] [--min-ngram N] [--kind NAME] [--threads N] [--spin MICROS] [--save-dirs FILE] [--tokens OUT] [--every N]`
 //!
 //! One process per configuration, so the RSS figures belong to it alone. `--save-dirs` computes
 //! the directions from a built-in text and exits; the file only changes speed, never the tokens.
 
 use redforge_tensor::gguf::{GgufFile, GgufLimits};
 use redforge_tensor::qwen2::lean_head::{FileRows, LeanHead, directions, states};
-use redforge_tensor::qwen2::{Path, Qwen2Model, Streaming, Tokenizer, argmax, with_pool};
+use redforge_tensor::qwen2::{Path, Qwen2Model, Streaming, Tokenizer, argmax, with_pool_spin};
 use redforge_tensor::rows8::CpuRows8Backend;
 use redforge_tensor::{ComputeBackend, CpuSwarBackend};
 use std::collections::BTreeMap;
@@ -71,6 +71,7 @@ fn main() -> Res<()> {
     let layers_disk = get("--layers", "ram") == "disk";
     let k: usize = get("--k", "8").parse()?;
     let threads: usize = get("--threads", "0").parse()?;
+    let spin = Duration::from_micros(get("--spin", "50").parse()?);
     let embd_disk = get("--embd", "ram") == "disk";
     let max_draft: usize = get("--draft", "0").parse()?;
     let min_n: usize = get("--min-ngram", "2").parse()?;
@@ -142,7 +143,7 @@ fn main() -> Res<()> {
     let mut dump = String::new();
     let io0 = disk_reads();
     let wall = Instant::now();
-    with_pool(threads, |pool| -> Res<()> {
+    with_pool_spin(threads, spin, |pool| -> Res<()> {
         let mut pick = |h: &[f32]| -> Res<usize> {
             let t = Instant::now();
             let id = match &head {
