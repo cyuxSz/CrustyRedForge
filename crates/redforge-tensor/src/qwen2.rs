@@ -672,6 +672,28 @@ impl Weight {
     }
 }
 
+/// Where a pass takes its layer matrices from.
+enum Feed<'s> {
+    /// Each matrix when its matmul needs it.
+    Direct,
+    /// A thread reads them ahead, in [`Layer::in_order`] order.
+    Ahead(mpsc::Receiver<(&'s Weight, Result<MatRef<'s>, String>)>),
+}
+
+impl<'s> Feed<'s> {
+    fn get(&self, w: &'s Weight) -> Result<MatRef<'s>, String> {
+        match self {
+            Self::Direct => w.get(),
+            Self::Ahead(rx) => match rx.recv() {
+                // The order is checked, so a matmul can never run on another matrix.
+                Ok((sent, m)) if std::ptr::eq(sent, w) => m,
+                Ok(_) => Err("layer matrices were read out of order".into()),
+                Err(_) => Err("the weight reader stopped".into()),
+            },
+        }
+    }
+}
+
 /// Bytes of one tensor of `ty` with `rows × cols` values, for the types the runner reads.
 fn tensor_bytes(ty: GgmlType, rows: usize, cols: usize) -> Result<usize, String> {
     if matches!(ty, GgmlType::Q4_0 | GgmlType::Q8_0) && !cols.is_multiple_of(32) {
@@ -701,6 +723,21 @@ struct Layer {
     w_gate: Weight,
     w_up: Weight,
     w_down: Weight,
+}
+
+impl Layer {
+    /// The matrices in the order a pass uses them.
+    fn in_order(&self) -> [&Weight; 7] {
+        [
+            &self.wq,
+            &self.wk,
+            &self.wv,
+            &self.wo,
+            &self.w_gate,
+            &self.w_up,
+            &self.w_down,
+        ]
+    }
 }
 
 /// A seekable byte source that can move between threads (a `File`, or a `Cursor` in tests).
@@ -1133,6 +1170,13 @@ impl Qwen2Model {
             };
         }
         let kv_dim = n_kv_head * head_dim;
+        // Every layer has its own tensors, so a larger count is a lie: refuse it before reserving.
+        if n_layer > g.tensors.len() {
+            return Err(format!(
+                "{n_layer} layers but only {} tensors",
+                g.tensors.len()
+            ));
+        }
         let mut layers = Vec::with_capacity(n_layer);
         for i in 0..n_layer {
             let p = format!("blk.{i}");
@@ -1209,6 +1253,35 @@ impl Qwen2Model {
             out_norm,
             output,
             head_evicted: has_head && !keep_head,
+        })
+    }
+
+    /// Runs `pass` with a [`Feed`] over the layer matrices. When some of them stay in the file, a
+    /// second thread reads the next ones while the current matmul runs. Same bytes, same decode,
+    /// same order, so results are bit-identical. At most three matrices are in RAM at once: the
+    /// one in use, one waiting and one just read.
+    fn with_feed<'s, R>(&'s self, pass: impl FnOnce(&Feed<'s>) -> R) -> R {
+        let streamed = self
+            .layers
+            .iter()
+            .flat_map(Layer::in_order)
+            .any(|w| matches!(w, Weight::OnDisk(_)));
+        if !streamed {
+            return pass(&Feed::Direct);
+        }
+        std::thread::scope(|s| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            s.spawn(move || {
+                for w in self.layers.iter().flat_map(Layer::in_order) {
+                    // The pass stopped early (an error): nothing else to read.
+                    if tx.send((w, w.get())).is_err() {
+                        return;
+                    }
+                }
+            });
+            // Owned here, so the reader is released before the scope waits for it.
+            let feed = Feed::Ahead(rx);
+            pass(&feed)
         })
     }
 
@@ -1471,72 +1544,82 @@ impl Qwen2Model {
         let mut gate = vec![0.0f32; n * ffn];
         let mut up = vec![0.0f32; n * ffn];
         let mut scores = vec![0.0f32; slots.iter().map(|s| s.1 + 1).max().unwrap_or(1)];
-        for (li, l) in self.layers.iter().enumerate() {
-            for p in 0..n {
-                rmsnorm(
-                    &x[p * dim..(p + 1) * dim],
-                    &l.attn_norm,
-                    c.rms_eps,
-                    &mut h[p * dim..(p + 1) * dim],
+        self.with_feed(|feed| -> Result<(), String> {
+            for (li, l) in self.layers.iter().enumerate() {
+                for p in 0..n {
+                    rmsnorm(
+                        &x[p * dim..(p + 1) * dim],
+                        &l.attn_norm,
+                        c.rms_eps,
+                        &mut h[p * dim..(p + 1) * dim],
+                    );
+                }
+                let hq = quant(&h);
+                mm(feed.get(&l.wq)?, &h, hq.as_deref(), n, path, &mut q);
+                mm(feed.get(&l.wk)?, &h, hq.as_deref(), n, path, &mut k);
+                mm(feed.get(&l.wv)?, &h, hq.as_deref(), n, path, &mut v);
+                for (p, &(ci, pos)) in slots.iter().enumerate() {
+                    self.qkv_post(
+                        li,
+                        pos,
+                        &mut q[p * dim..(p + 1) * dim],
+                        &mut k[p * kv_dim..(p + 1) * kv_dim],
+                        &mut v[p * kv_dim..(p + 1) * kv_dim],
+                        caches[ci],
+                    );
+                }
+                for (p, &(ci, pos)) in slots.iter().enumerate() {
+                    self.attend(
+                        li,
+                        pos,
+                        &q[p * dim..(p + 1) * dim],
+                        caches[ci],
+                        &mut scores,
+                        &mut att[p * dim..(p + 1) * dim],
+                    );
+                }
+                match path {
+                    Path::Mixed(_) => mm(feed.get(&l.wo)?, &att, None, n, Path::Reference, &mut o),
+                    _ => mm(
+                        feed.get(&l.wo)?,
+                        &att,
+                        quant(&att).as_deref(),
+                        n,
+                        path,
+                        &mut o,
+                    ),
+                }
+                for (a, b) in x.iter_mut().zip(&o) {
+                    *a += b;
+                }
+                for p in 0..n {
+                    rmsnorm(
+                        &x[p * dim..(p + 1) * dim],
+                        &l.ffn_norm,
+                        c.rms_eps,
+                        &mut h[p * dim..(p + 1) * dim],
+                    );
+                }
+                let hq = quant(&h);
+                mm(feed.get(&l.w_gate)?, &h, hq.as_deref(), n, path, &mut gate);
+                mm(feed.get(&l.w_up)?, &h, hq.as_deref(), n, path, &mut up);
+                for (g, u) in gate.iter_mut().zip(&up) {
+                    *g = *g / (1.0 + (-*g).exp()) * u;
+                }
+                mm(
+                    feed.get(&l.w_down)?,
+                    &gate,
+                    quant(&gate).as_deref(),
+                    n,
+                    path,
+                    &mut o,
                 );
+                for (a, b) in x.iter_mut().zip(&o) {
+                    *a += b;
+                }
             }
-            let hq = quant(&h);
-            mm(l.wq.get()?, &h, hq.as_deref(), n, path, &mut q);
-            mm(l.wk.get()?, &h, hq.as_deref(), n, path, &mut k);
-            mm(l.wv.get()?, &h, hq.as_deref(), n, path, &mut v);
-            for (p, &(ci, pos)) in slots.iter().enumerate() {
-                self.qkv_post(
-                    li,
-                    pos,
-                    &mut q[p * dim..(p + 1) * dim],
-                    &mut k[p * kv_dim..(p + 1) * kv_dim],
-                    &mut v[p * kv_dim..(p + 1) * kv_dim],
-                    caches[ci],
-                );
-            }
-            for (p, &(ci, pos)) in slots.iter().enumerate() {
-                self.attend(
-                    li,
-                    pos,
-                    &q[p * dim..(p + 1) * dim],
-                    caches[ci],
-                    &mut scores,
-                    &mut att[p * dim..(p + 1) * dim],
-                );
-            }
-            match path {
-                Path::Mixed(_) => mm(l.wo.get()?, &att, None, n, Path::Reference, &mut o),
-                _ => mm(l.wo.get()?, &att, quant(&att).as_deref(), n, path, &mut o),
-            }
-            for (a, b) in x.iter_mut().zip(&o) {
-                *a += b;
-            }
-            for p in 0..n {
-                rmsnorm(
-                    &x[p * dim..(p + 1) * dim],
-                    &l.ffn_norm,
-                    c.rms_eps,
-                    &mut h[p * dim..(p + 1) * dim],
-                );
-            }
-            let hq = quant(&h);
-            mm(l.w_gate.get()?, &h, hq.as_deref(), n, path, &mut gate);
-            mm(l.w_up.get()?, &h, hq.as_deref(), n, path, &mut up);
-            for (g, u) in gate.iter_mut().zip(&up) {
-                *g = *g / (1.0 + (-*g).exp()) * u;
-            }
-            mm(
-                l.w_down.get()?,
-                &gate,
-                quant(&gate).as_deref(),
-                n,
-                path,
-                &mut o,
-            );
-            for (a, b) in x.iter_mut().zip(&o) {
-                *a += b;
-            }
-        }
+            Ok(())
+        })?;
         Ok(x)
     }
 
@@ -1595,20 +1678,34 @@ impl Qwen2Model {
         let Some(Weight::OnDisk(d)) = &self.output else {
             return Err("the LM head is tied to an embedding that is not in RAM".into());
         };
-        let mut part = Vec::new();
-        let mut r0 = 0;
-        while r0 < d.rows {
-            let r1 = (r0 + Self::HEAD_BLOCK_ROWS).min(d.rows);
-            let block = d.read_rows(r0, r1)?;
-            part.resize(n * (r1 - r0), 0.0);
-            run(MatRef::Shared(Arc::new(block)), &mut part);
-            for p in 0..n {
-                out[p * d.rows + r0..p * d.rows + r1]
-                    .copy_from_slice(&part[p * (r1 - r0)..(p + 1) * (r1 - r0)]);
+        // The next block is read while the current one is multiplied, as in [`Self::with_feed`].
+        std::thread::scope(|s| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            s.spawn(move || {
+                for r0 in (0..d.rows).step_by(Self::HEAD_BLOCK_ROWS) {
+                    let r1 = (r0 + Self::HEAD_BLOCK_ROWS).min(d.rows);
+                    if tx.send((r0, r1, d.read_rows(r0, r1))).is_err() {
+                        return;
+                    }
+                }
+            });
+            let mut part = Vec::new();
+            let mut done = 0;
+            for (r0, r1, block) in rx {
+                part.resize(n * (r1 - r0), 0.0);
+                run(MatRef::Shared(Arc::new(block?)), &mut part);
+                for p in 0..n {
+                    out[p * d.rows + r0..p * d.rows + r1]
+                        .copy_from_slice(&part[p * (r1 - r0)..(p + 1) * (r1 - r0)]);
+                }
+                done = r1;
             }
-            r0 = r1;
-        }
-        Ok(())
+            if done == d.rows {
+                Ok(())
+            } else {
+                Err("the weight reader stopped".into())
+            }
+        })
     }
 
     /// Whether the token embedding is read from the file per token.
@@ -1818,7 +1915,10 @@ impl Qwen2Model {
             return Err("the LM head is not in RAM; use lean_head".into());
         }
         let x = self.hidden_impl(token, cache, path, &mut probe, pool, None)?;
-        let logits = self.head_logits(&x, path, pool)?;
+        let logits = self
+            .head_logits(&x, path, pool)
+            // The layers already advanced the cache; a pass that fails must not.
+            .inspect_err(|_| cache.len -= 1)?;
         if let Some(p) = probe {
             let whole;
             let head = match (self.resident_head(), &self.output) {
@@ -1904,71 +2004,74 @@ impl Qwen2Model {
             Path::Optimized(_) | Path::Mixed(_) => Some(quantize_row_q8_0(x)),
             Path::Reference => None,
         };
-        for (li, l) in self.layers.iter().enumerate() {
-            rmsnorm(&x, &l.attn_norm, c.rms_eps, &mut h);
-            if let Some(f) = observe.as_deref_mut() {
-                f(li, 0, &mut h);
+        self.with_feed(|feed| -> Result<(), String> {
+            for (li, l) in self.layers.iter().enumerate() {
+                rmsnorm(&x, &l.attn_norm, c.rms_eps, &mut h);
+                if let Some(f) = observe.as_deref_mut() {
+                    f(li, 0, &mut h);
+                }
+                let hq = quant(&h);
+                mv(feed.get(&l.wq)?, &h, hq.as_deref(), path, &mut q);
+                mv(feed.get(&l.wk)?, &h, hq.as_deref(), path, &mut k);
+                mv(feed.get(&l.wv)?, &h, hq.as_deref(), path, &mut v);
+                if let Some(p) = probe.as_deref_mut() {
+                    Self::probe_site(l.wq.get()?.get(), &h, 0, p);
+                    Self::probe_site(l.wk.get()?.get(), &h, 1, p);
+                    Self::probe_site(l.wv.get()?.get(), &h, 2, p);
+                }
+                self.qkv_post(li, pos, &mut q, &mut k, &mut v, cache);
+                self.attend(li, pos, &q, cache, &mut scores, &mut att);
+                if let Some(f) = observe.as_deref_mut() {
+                    f(li, 1, &mut att);
+                }
+                match path {
+                    Path::Mixed(_) => mv(feed.get(&l.wo)?, &att, None, Path::Reference, &mut o),
+                    _ => mv(feed.get(&l.wo)?, &att, quant(&att).as_deref(), path, &mut o),
+                }
+                for (a, b) in x.iter_mut().zip(&o) {
+                    *a += b;
+                }
+                if let Some(p) = probe.as_deref_mut() {
+                    Self::probe_site(l.wo.get()?.get(), &att, 3, p);
+                    p.residuals.push(x.clone());
+                }
+                rmsnorm(&x, &l.ffn_norm, c.rms_eps, &mut h);
+                if let Some(f) = observe.as_deref_mut() {
+                    f(li, 2, &mut h);
+                }
+                let hq = quant(&h);
+                mv(feed.get(&l.w_gate)?, &h, hq.as_deref(), path, &mut gate);
+                mv(feed.get(&l.w_up)?, &h, hq.as_deref(), path, &mut up);
+                if let Some(p) = probe.as_deref_mut() {
+                    Self::probe_site(l.w_gate.get()?.get(), &h, 4, p);
+                    Self::probe_site(l.w_up.get()?.get(), &h, 5, p);
+                }
+                for (g, u) in gate.iter_mut().zip(&up) {
+                    *g = *g / (1.0 + (-*g).exp()) * u;
+                }
+                if let Some(f) = observe.as_deref_mut() {
+                    f(li, 3, &mut gate);
+                }
+                mv(
+                    feed.get(&l.w_down)?,
+                    &gate,
+                    quant(&gate).as_deref(),
+                    path,
+                    &mut o,
+                );
+                for (a, b) in x.iter_mut().zip(&o) {
+                    *a += b;
+                }
+                if let Some(p) = probe.as_deref_mut() {
+                    Self::probe_site(l.w_down.get()?.get(), &gate, 6, p);
+                    p.residuals.push(x.clone());
+                }
+                if let Some(f) = observe.as_deref_mut() {
+                    f(li, 4, &mut x);
+                }
             }
-            let hq = quant(&h);
-            mv(l.wq.get()?, &h, hq.as_deref(), path, &mut q);
-            mv(l.wk.get()?, &h, hq.as_deref(), path, &mut k);
-            mv(l.wv.get()?, &h, hq.as_deref(), path, &mut v);
-            if let Some(p) = probe.as_deref_mut() {
-                Self::probe_site(l.wq.get()?.get(), &h, 0, p);
-                Self::probe_site(l.wk.get()?.get(), &h, 1, p);
-                Self::probe_site(l.wv.get()?.get(), &h, 2, p);
-            }
-            self.qkv_post(li, pos, &mut q, &mut k, &mut v, cache);
-            self.attend(li, pos, &q, cache, &mut scores, &mut att);
-            if let Some(f) = observe.as_deref_mut() {
-                f(li, 1, &mut att);
-            }
-            match path {
-                Path::Mixed(_) => mv(l.wo.get()?, &att, None, Path::Reference, &mut o),
-                _ => mv(l.wo.get()?, &att, quant(&att).as_deref(), path, &mut o),
-            }
-            for (a, b) in x.iter_mut().zip(&o) {
-                *a += b;
-            }
-            if let Some(p) = probe.as_deref_mut() {
-                Self::probe_site(l.wo.get()?.get(), &att, 3, p);
-                p.residuals.push(x.clone());
-            }
-            rmsnorm(&x, &l.ffn_norm, c.rms_eps, &mut h);
-            if let Some(f) = observe.as_deref_mut() {
-                f(li, 2, &mut h);
-            }
-            let hq = quant(&h);
-            mv(l.w_gate.get()?, &h, hq.as_deref(), path, &mut gate);
-            mv(l.w_up.get()?, &h, hq.as_deref(), path, &mut up);
-            if let Some(p) = probe.as_deref_mut() {
-                Self::probe_site(l.w_gate.get()?.get(), &h, 4, p);
-                Self::probe_site(l.w_up.get()?.get(), &h, 5, p);
-            }
-            for (g, u) in gate.iter_mut().zip(&up) {
-                *g = *g / (1.0 + (-*g).exp()) * u;
-            }
-            if let Some(f) = observe.as_deref_mut() {
-                f(li, 3, &mut gate);
-            }
-            mv(
-                l.w_down.get()?,
-                &gate,
-                quant(&gate).as_deref(),
-                path,
-                &mut o,
-            );
-            for (a, b) in x.iter_mut().zip(&o) {
-                *a += b;
-            }
-            if let Some(p) = probe.as_deref_mut() {
-                Self::probe_site(l.w_down.get()?.get(), &gate, 6, p);
-                p.residuals.push(x.clone());
-            }
-            if let Some(f) = observe.as_deref_mut() {
-                f(li, 4, &mut x);
-            }
-        }
+            Ok(())
+        })?;
         rmsnorm(&x.clone(), &self.out_norm, c.rms_eps, &mut x);
         cache.len += 1;
         Ok(x)
@@ -3303,6 +3406,75 @@ mod tests {
         let cut = r.into_inner()[..g.data_offset as usize].to_vec();
         let short = Qwen2Model::load_streaming(&g, Cursor::new(cut), &lim, all);
         assert!(short.is_err(), "norms and head are still read at load");
+    }
+
+    #[test]
+    fn a_read_error_in_the_middle_of_a_pass_is_returned() {
+        /// Fails every read that starts at or after `from` once `armed`.
+        struct Breaks {
+            inner: Cursor<Vec<u8>>,
+            from: u64,
+            armed: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Read for Breaks {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.armed.load(std::sync::atomic::Ordering::SeqCst)
+                    && self.inner.position() >= self.from
+                {
+                    return Err(std::io::Error::other("disk gone"));
+                }
+                self.inner.read(buf)
+            }
+        }
+        impl Seek for Breaks {
+            fn seek(&mut self, p: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(p)
+            }
+        }
+        let bytes = tiny_model();
+        let lim = GgufLimits::default();
+        let g = GgufFile::read_header(&mut Cursor::new(bytes.clone()), &lim).unwrap();
+        let all = Streaming {
+            embedding: true,
+            layers: true,
+            head: true,
+        };
+        for name in [
+            "blk.0.attn_k.weight",
+            "blk.1.ffn_up.weight",
+            "output.weight",
+        ] {
+            let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let src = Breaks {
+                inner: Cursor::new(bytes.clone()),
+                from: g.data_offset + g.tensor(name).unwrap().offset,
+                armed: Arc::clone(&armed),
+            };
+            let m = Qwen2Model::load_streaming(&g, src, &lim, all).unwrap();
+            let mut c = m.new_cache(4);
+            m.forward(3, &mut c, Path::Reference).unwrap();
+            armed.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(m.forward(4, &mut c, Path::Reference).is_err(), "{name}");
+            assert!(
+                m.prefill(&[4, 5], &mut c, Path::Reference, None).is_err(),
+                "{name}"
+            );
+            assert_eq!(c.len, 1, "a failed pass must not advance the cache");
+        }
+    }
+
+    #[test]
+    fn a_layer_count_without_tensors_is_refused_before_reserving() {
+        let lim = GgufLimits::default();
+        let mut r = Cursor::new(tiny_model());
+        let mut g = GgufFile::read_header(&mut r, &lim).unwrap();
+        for (k, v) in &mut g.metadata {
+            if k == "qwen2.block_count" {
+                *v = GgufValue::U64(u64::MAX / 2);
+            }
+        }
+        let e = Qwen2Model::load(&g, &mut r, &lim).err().unwrap();
+        assert!(e.contains("layers but only"), "{e}");
     }
 
     /// Loads the real model (`streamed`: embedding and layer matrices left in the file), decodes

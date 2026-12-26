@@ -139,6 +139,8 @@ fn main() -> Res<()> {
     let text = std::fs::read_to_string(&prompts)?;
     let (mut layers, mut heads, mut prefill) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     let (mut decoded, mut full, mut passes, mut drafted, mut prompt_toks) = (0, 0, 0, 0, 0);
+    // Everything after the first token of each prompt, wall time: what a reader of the text sees.
+    let (mut after_first, mut later) = (Duration::ZERO, 0usize);
     let mut reads: Vec<usize> = Vec::new();
     let mut dump = String::new();
     let io0 = disk_reads();
@@ -176,6 +178,7 @@ fn main() -> Res<()> {
             prefill += t.elapsed();
             ids.push(pick(&hs[hs.len() - m.cfg.dim..])?);
             decoded += 1;
+            let (t_after, had) = (Instant::now(), ids.len());
             while ids.len() < end {
                 let d = draft(&ids, min_n, max_draft.min(end - ids.len() - 1)).to_vec();
                 let mut batch = vec![ids[ids.len() - 1]];
@@ -197,6 +200,8 @@ fn main() -> Res<()> {
                 // The newest token has no K and V yet; rejected positions are overwritten.
                 cache.len = ids.len() - 1;
             }
+            after_first += t_after.elapsed();
+            later += ids.len() - had;
             let s: Vec<String> = ids.iter().map(ToString::to_string).collect();
             dump.push_str(&s.join(" "));
             dump.push('\n');
@@ -217,7 +222,7 @@ fn main() -> Res<()> {
     };
     let ms = |d: Duration, n: usize| 1e3 * d.as_secs_f64() / n.max(1) as f64;
     println!(
-        "| {}{}{} | {} | {} | {:.1} | {:.1} | {:.1} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.0} / {} / {} / {} | {full} | {:.1} | {:.2} / {:.2} |",
+        "| {}{}{} | {} | {} | {:.1} | {:.1} | {:.1} | {:.2} | {:.2} | {:.2} | {:.2} | **{:.1}** | {:.2} | {:.0} / {} / {} / {} | {full} | {:.1} | {:.2} / {:.2} |",
         match head_mode.as_str() {
             "ram" => "head in RAM".to_string(),
             "lean" => format!("head on disk, k={k}"),
@@ -234,6 +239,7 @@ fn main() -> Res<()> {
         ms(layers, decoded),
         ms(heads, decoded),
         ms(layers + heads, decoded),
+        later as f64 / after_first.as_secs_f64().max(1e-9),
         decoded as f64 / passes.max(1) as f64,
         mean,
         at(50),
