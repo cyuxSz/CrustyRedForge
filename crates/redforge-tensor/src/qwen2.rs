@@ -1643,6 +1643,38 @@ mod tests {
     }
 
     #[test]
+    fn greedy_text_is_the_same_with_the_head_read_from_the_file() {
+        use lean_head::{FileRows, LeanHead, directions, states};
+        let bytes = tiny_model();
+        let file = std::env::temp_dir().join(format!("lean-head-{}.gguf", std::process::id()));
+        std::fs::write(&file, &bytes).unwrap();
+        let lim = GgufLimits::default();
+        let mut r = std::fs::File::open(&file).unwrap();
+        let g = GgufFile::read_header(&mut r, &lim).unwrap();
+        let ram = Qwen2Model::load(&g, &mut r, &lim).unwrap();
+        let lean = Qwen2Model::load_without_head(&g, &mut r, &lim).unwrap();
+        assert!(lean.resident_bytes() < ram.resident_bytes());
+        let b = CpuSwarBackend;
+        let path = Path::Optimized(&b);
+        // The evicted model must refuse to use the embedding as if the head were tied.
+        assert!(lean.forward(3, &mut lean.new_cache(1), path).is_err());
+        let dirs = directions(&states(&lean, &[3, 4, 5, 6], path).unwrap(), 2);
+        let (src, rows, cols) = FileRows::open(&g, std::fs::File::open(&file).unwrap()).unwrap();
+        let head = LeanHead::build(src, rows, cols, lean.embedding(), dirs).unwrap();
+        for first in 0..rows {
+            let (mut c1, mut c2) = (ram.new_cache(12), lean.new_cache(12));
+            let (mut a, mut t) = (first, first);
+            for _ in 0..12 {
+                a = argmax(&ram.forward(a, &mut c1, path).unwrap());
+                let h = lean.forward_hidden(t, &mut c2, path, None, None).unwrap();
+                t = head.greedy(&h).unwrap().0;
+                assert_eq!(a, t);
+            }
+        }
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
     fn reference_forward_is_deterministic_and_uses_the_cache() {
         let (m, _) = load_tiny();
         let mut c1 = m.new_cache(4);
