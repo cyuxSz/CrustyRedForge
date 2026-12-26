@@ -181,7 +181,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: llama-ref-bin
-          key: llama-cpp-b13717-e7f360d9-${{ runner.os }}-${{ hashFiles('tools/llama_ref/llama_ref.cpp') }}
+          key: llama-cpp-b13717-e7f360d9-v2-${{ runner.os }}-${{ hashFiles('tools/llama_ref/llama_ref.cpp') }}
 
       - name: Build llama.cpp b13717 and tools/llama_ref (cache miss only)
         if: steps.llama-cache.outputs.cache-hit != 'true'
@@ -193,7 +193,7 @@ jobs:
             -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_OPENSSL=OFF -DGGML_NATIVE=OFF
           cmake --build /tmp/llama-build --target llama -j"$(nproc)"
           mkdir -p llama-ref-bin
-          cp -P /tmp/llama-build/bin/*.so* llama-ref-bin/
+          cp -L /tmp/llama-build/bin/*.so* llama-ref-bin/  # real files: the cache does not keep symlinks
           g++ -O2 -std=c++17 -Wall -Wextra -Werror tools/llama_ref/llama_ref.cpp \
             -I/tmp/llama.cpp/include -I/tmp/llama.cpp/ggml/include -Lllama-ref-bin \
             -lllama -lggml -lggml-base '-Wl,-rpath,$ORIGIN' -o llama-ref-bin/llama_ref
