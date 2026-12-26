@@ -212,9 +212,9 @@ jobs:
           sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
           disk=$(dd if=models/real.gguf of=/dev/null bs=4M iflag=direct 2>&1 | tail -1 | sed -E 's/.*, ([0-9.]+ [kMG]?B\/s)$/\1/')
           {
-            echo "cpu\t$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ *//')"
-            echo "threads\t$(nproc)"
-            echo "disk\t$disk"
+            printf 'cpu\t%s\n' "$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ *//')"
+            printf 'threads\t%s\n' "$(nproc)"
+            printf 'disk\t%s\n' "$disk"
           } > runner_facts.tsv
           cat runner_facts.tsv
           test "$(wc -l < ram_curve_rows.tsv)" -eq 10
@@ -258,15 +258,19 @@ jobs:
           set -o pipefail
           run() { LD_LIBRARY_PATH="$PWD/llama-ref-bin" ./llama-ref-bin/llama_ref --bench models/real.gguf "The capital of France is" 16 "$@"; }
           cat models/real.gguf > /dev/null
-          echo "llama_mmap_warm\t$(run | grep '^bench' | cut -f2-)" >> llama_bench.tsv
-          echo "llama_load_warm\t$(run nommap | grep '^bench' | cut -f2-)" >> llama_bench.tsv
+          printf 'llama_mmap_warm\t%s\n' "$(run | grep '^bench' | cut -f2-)" >> llama_bench.tsv
+          printf 'llama_load_warm\t%s\n' "$(run nommap | grep '^bench' | cut -f2-)" >> llama_bench.tsv
+          # Memory-mapped under memory caps with the page cache dropped: the forge's
+          # everything-in-the-file peak + 48 MiB, then 128 and 256 MiB.
           peak=$(awk -F'\t' '$1 == "all_file_warm" { print $2 }' ram_curve_rows.tsv)
-          limit=$(( peak / 1024 + 48 ))
-          sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
-          line=$(sudo systemd-run --scope --quiet -p MemoryMax=${limit}M -p MemorySwapMax=0 \
-            sudo -u "$USER" env LD_LIBRARY_PATH="$PWD/llama-ref-bin" ./llama-ref-bin/llama_ref --bench models/real.gguf "The capital of France is" 16 \
-            | grep '^bench' | cut -f2-) || line="failed"
-          echo "llama_mmap_capped\t$line" >> llama_bench.tsv
+          for limit in $(( peak / 1024 + 48 )) 128 256; do
+            sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
+            out=$(sudo systemd-run --scope --quiet -p MemoryMax=${limit}M -p MemorySwapMax=0 \
+              sudo -u "$USER" env LD_LIBRARY_PATH="$PWD/llama-ref-bin" ./llama-ref-bin/llama_ref --bench models/real.gguf "The capital of France is" 16 2>&1) && rc=0 || rc=$?
+            line=$(printf '%s\n' "$out" | grep '^bench' | cut -f2-)
+            [ -n "$line" ] || line="failed (exit $rc)"
+            printf 'llama_mmap_capped_%s\t%s\n' "$limit" "$line" >> llama_bench.tsv
+          done
           cat llama_bench.tsv
 
       - name: Compare with llama.cpp (appends to tensor_benchmark_report.md)
@@ -322,19 +326,21 @@ jobs:
                   print b "\t" peak[b] "\t" warm[b] "\t" cold[b] "\t" proj(bytes[b], warm[b], 7000) > "forge_modes.tsv" }
               }' ram_curve_rows.tsv
             awk -F'\t' -v ref="$ref_ids" -v lq="argmax $largmax with the forge; perplexity llama.cpp / forge / f64 $lppl" '
-              BEGIN { d["llama_mmap_warm"] = "llama.cpp b13717, memory-mapped (default)"; d["llama_load_warm"] = "llama.cpp b13717, fully loaded (no mmap)"; d["llama_mmap_capped"] = "llama.cpp b13717, memory-mapped, page cache dropped, same memory cap as the forge row with everything in the file" }
-              { if ($2 == "failed" || $2 == "") { printf "| %s | failed | | | | | | | |\n", d[$1]; next }
+              BEGIN { d["llama_mmap_warm"] = "llama.cpp b13717, memory-mapped (default)"; d["llama_load_warm"] = "llama.cpp b13717, fully loaded (no mmap)" }
+              { name = d[$1]; capped = ($1 ~ /^llama_mmap_capped_/)
+                if (capped) { cap = $1; sub(/^llama_mmap_capped_/, "", cap); name = "llama.cpp b13717, memory-mapped, page cache dropped, memory cap " cap " MiB" }
+                if ($2 ~ /^failed/ || $2 == "") { printf "| %s | %s | | | | | | | |\n", name, $2; next }
                 same = ($4 == ref) ? "same tokens as the forge" : "different tokens from the forge"
-                if ($1 == "llama_mmap_capped") printf "| %s | %.0f | | %.2f | | | | | %s; %s |\n", d[$1], $3 / 1024, $2, lq, same
-                else printf "| %s | %.0f | %.2f | | | | | | %s; %s |\n", d[$1], $3 / 1024, $2, lq, same }' llama_bench.tsv
+                if (capped) printf "| %s | %.0f | | %.2f | | | | | %s; %s |\n", name, $3 / 1024, $2, lq, same
+                else printf "| %s | %.0f | %.2f | | | | | | %s; %s |\n", name, $3 / 1024, $2, lq, same }' llama_bench.tsv
             echo
             awk -F'\t' '
-              { name[NR] = $1; peak[NR] = $2; warm[NR] = $3; cold[NR] = $4; p7[NR] = $5; if ($1 == "all_ram") { fw = $3 } }
+              { name[NR] = $1; peak[NR] = $2; warm[NR] = $3; cold[NR] = $4; p7[NR] = $5; if ($1 == "all_ram") { fw = $3; fc = $4 } }
               END {
                 bw = ""; bc = ""; b20 = ""; bp = ""
                 for (i = 1; i <= NR; i++) {
                   if (bw == "" && warm[i] >= 0.95 * fw) bw = name[i] " (" int(peak[i]) " MiB)"
-                  if (bc == "" && cold[i] >= 0.95 * fw) bc = name[i] " (" int(peak[i]) " MiB)"
+                  if (bc == "" && cold[i] >= 0.95 * fc) bc = name[i] " (" int(peak[i]) " MiB)"
                   if (b20 == "" && warm[i] >= 20) b20 = name[i] " (" int(peak[i]) " MiB)"
                   if (bp == "" && p7[i] >= 0.95 * fw) bp = name[i] " (" int(peak[i]) " MiB)"
                 }
@@ -346,11 +352,11 @@ jobs:
                 for (i = 1; i <= NR; i++) if (name[i] != "all_ram" && warm[i] >= 0.97 * fw) all3 = all3 (all3 == "" ? "" : ", ") name[i] " (" int(peak[i]) " MiB, " warm[i] " tok/s)"
                 print "- Better on all three against everything in RAM (less RAM, tok/s within 3% or higher, same exact logits): **" (all3 == "" ? "none" : all3) "**."
                 lw = ""
-                while ((getline line < "llama_bench.tsv") > 0) { split(line, f, "\t"); if (f[1] == "llama_mmap_warm" && f[2] != "failed") { lt = f[2]; lp = f[3] / 1024; lw = 1 } }
+                while ((getline line < "llama_bench.tsv") > 0) { split(line, f, "\t"); if (f[1] == "llama_mmap_warm" && f[2] !~ /^failed/) { lt = f[2]; lp = f[3] / 1024; lw = 1 } }
                 if (lw) {
                   vs = ""
                   for (i = 1; i <= NR; i++) if (peak[i] < lp && warm[i] >= lt) vs = vs (vs == "" ? "" : ", ") name[i]
-                  print "- Better than llama.cpp (memory-mapped) on RAM and tok/s at once: **" (vs == "" ? "none yet: llama.cpp decodes at " lt " tok/s with " int(lp) " MiB" : vs) "**. Quality: the forge matches its own f64 reference exactly in RAM use; against llama.cpp see the argmax and perplexity above."
+                  print "- Better than llama.cpp (memory-mapped) on RAM and tok/s at once: **" (vs == "" ? "none yet: llama.cpp decodes at " lt " tok/s with " int(lp) " MiB" : vs) "**. Quality: every forge row gives the same logits; for llama.cpp, see its argmax agreement and perplexity in the Quality column."
                 }
               }' forge_modes.tsv
           } | tee -a tensor_benchmark_report.md tee_table.md
