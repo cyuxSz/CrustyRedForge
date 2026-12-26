@@ -18,6 +18,7 @@ pub enum Method {
     Archive {
         url: &'static str,
         sha256: &'static str,
+        unpacks_to: &'static str,
         dir: &'static str,
         bin: &'static str,
     },
@@ -77,8 +78,21 @@ const TOOLCHAINS: &[Toolchain] = &[
         method: Method::Archive {
             url: "https://ziglang.org/download/0.14.0/zig-linux-x86_64-0.14.0.tar.xz",
             sha256: "473ec26806133cf4d1918caf1a410f8403a13d979726a9045b421b685031a982",
+            unpacks_to: "zig-linux-x86_64-0.14.0",
             dir: "zig-linux-x86_64-0.14.0",
             bin: "zig",
+        },
+    },
+    Toolchain {
+        id: "go",
+        name: "Go 1.27.5",
+        needed_for: "go",
+        method: Method::Archive {
+            url: "https://go.dev/dl/go1.27.5.linux-amd64.tar.gz",
+            sha256: "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91",
+            unpacks_to: "go",
+            dir: "go-1.27.5",
+            bin: "bin/go",
         },
     },
     Toolchain {
@@ -108,6 +122,7 @@ pub fn find(name: &str) -> Option<&'static Toolchain> {
     let id = match wanted.as_str() {
         "rs" | "cargo" => "rust",
         "cpp" | "c++" | "cxx" | "clang" | "gcc" => "c",
+        "golang" => "go",
         other => other,
     };
     TOOLCHAINS.iter().find(|t| t.id == id)
@@ -125,6 +140,7 @@ impl Toolchain {
             "blood" => tc.blood_version.clone(),
             "zig" => tc.zig_version.clone(),
             "c" => tc.clang_version.clone().or_else(|| tc.gcc_version.clone()),
+            "go" => tc.go_version.clone(),
             "rattle" => tc.rattle_version.clone(),
             _ => None,
         }
@@ -271,7 +287,12 @@ fn install_from(plan: &Plan, work: &Path) -> Result<(), String> {
                 "official installer",
             )
         }
-        Method::Archive { dir, bin, .. } => {
+        Method::Archive {
+            unpacks_to,
+            dir,
+            bin,
+            ..
+        } => {
             run(
                 Command::new("tar")
                     .arg("-xf")
@@ -284,7 +305,7 @@ fn install_from(plan: &Plan, work: &Path) -> Result<(), String> {
             let target = local.join(dir);
             if !target.exists() {
                 fs::create_dir_all(&local).map_err(|e| e.to_string())?;
-                fs::rename(work.join(dir), &target)
+                fs::rename(work.join(unpacks_to), &target)
                     .map_err(|e| format!("moving into {}: {e}", target.display()))?;
             }
             link(&target.join(bin), &plan.bin_dir())

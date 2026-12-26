@@ -168,6 +168,9 @@ fn arena_with_a_relative_workspace_verifies_every_installed_language() {
     if tc.zig_available {
         entries.push((Language::Zig, None, source("zig_candidate/src/main.zig")));
     }
+    if tc.go_available {
+        entries.push((Language::Go, None, source("go_candidate/src/main.go")));
+    }
     if tc.clang_available || tc.gcc_available {
         entries.push((Language::C, None, source("c_candidate/src/main.c")));
         entries.push((Language::Cpp, None, source("cpp_candidate/src/main.cpp")));

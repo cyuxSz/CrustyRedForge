@@ -452,6 +452,7 @@ impl eframe::App for RedforgeApp {
                                 OutputLanguage::C => "OUT: C",
                                 OutputLanguage::Cpp => "OUT: C++",
                                 OutputLanguage::Rattle => "OUT: RATTLE",
+                                OutputLanguage::Go => "OUT: GO",
                             };
                             let out_btn = egui::Button::new(
                                 RichText::new(out_label)
@@ -469,7 +470,8 @@ impl eframe::App for RedforgeApp {
                                     OutputLanguage::Zig => OutputLanguage::C,
                                     OutputLanguage::C => OutputLanguage::Cpp,
                                     OutputLanguage::Cpp => OutputLanguage::Rattle,
-                                    OutputLanguage::Rattle => OutputLanguage::Auto,
+                                    OutputLanguage::Rattle => OutputLanguage::Go,
+                                    OutputLanguage::Go => OutputLanguage::Auto,
                                 };
                             }
                             let clean_btn = egui::Button::new(
