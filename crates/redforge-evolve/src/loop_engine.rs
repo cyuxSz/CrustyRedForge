@@ -971,7 +971,7 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
             .collect(),
         None => beam.iter().collect(),
     };
-    let confirmed = confirm_champion(cfg, &oracle, &original, &finalists)?;
+    let confirmed = confirm_champion(cfg, &oracle, &original, &finalists, is_cancelled)?;
     let best = &confirmed.entry;
     let outcome = LoopOutcome {
         target_name: cfg.target_name.clone(),
@@ -1009,6 +1009,7 @@ fn confirm_champion(
     oracle: &BaselineOracle,
     original: &BeamEntry,
     finalists: &[&BeamEntry],
+    is_cancelled: impl Fn() -> bool,
 ) -> Result<Confirmed, String> {
     let translation = cfg
         .output_language
@@ -1017,6 +1018,9 @@ fn confirm_champion(
     let mut discarded = Vec::new();
     let mut ground = None;
     for &finalist in finalists {
+        if is_cancelled() {
+            break;
+        }
         let Some(build) = &finalist.build else {
             break;
         };
@@ -1030,6 +1034,9 @@ fn confirm_champion(
                 cfg.timeout_ms,
             )?),
         };
+        if is_cancelled() {
+            break;
+        }
         let result = ground.duel(
             &build.checked_bin,
             &build.release_bin,

@@ -290,6 +290,23 @@ fn benchmark_binary_with_file(
     ))
 }
 
+fn baseline_policy(language: Language) -> Result<RunPolicy, String> {
+    let mut policy = RunPolicy::for_gate2(language);
+    if let Some(value) = std::env::var_os("REDFORGE_BASELINE_MAX_STDOUT_BYTES") {
+        policy.max_stdout_bytes = value
+            .to_str()
+            .and_then(|s| s.parse().ok())
+            .filter(|&n| n > 0)
+            .ok_or("REDFORGE_BASELINE_MAX_STDOUT_BYTES must be a positive byte count")?;
+    }
+    Ok(policy)
+}
+
+fn scaled_policy(policy: RunPolicy, bytes: usize, scale: usize) -> Result<RunPolicy, String> {
+    let expected = bytes.checked_mul(scale).ok_or("output size overflow")?;
+    Ok(policy.expecting_stdout(expected))
+}
+
 impl BaselineOracle {
     #[allow(clippy::too_many_arguments)]
     pub fn establish(
@@ -335,7 +352,7 @@ impl BaselineOracle {
         let gate1_wire = corpus.encode_wire();
         let shared_gate1_in = TempInputFile::create(&gate1_wire);
 
-        let base_policy = RunPolicy::for_gate2(language);
+        let base_policy = baseline_policy(language)?;
         let expected_raw = if scale == 1 {
             None
         } else {
@@ -350,6 +367,10 @@ impl BaselineOracle {
             Some(cap.stdout)
         };
 
+        let bench_policy = match &expected_raw {
+            Some(raw) => scaled_policy(base_policy, raw.len(), scale)?,
+            None => base_policy,
+        };
         let bench_wire = scale_wire_stream(&gate1_wire, scale);
         let shared_bench_in = if scale == 1 {
             None
@@ -373,7 +394,7 @@ impl BaselineOracle {
             iterations,
             timeout_ms,
             Vec::new(),
-            base_policy,
+            bench_policy,
         )?;
 
         let expected_bench_sha256 = sha256_hex(&bench_raw);
@@ -405,6 +426,33 @@ impl BaselineOracle {
             shared_gate1_in,
             shared_bench_in,
         })
+    }
+
+    /// Keep the single-size duel if the optional larger run misses its deadline.
+    pub(crate) fn prepare_large_duel(&mut self, scale: usize) -> Result<(), String> {
+        let policy = scaled_policy(self.baseline_policy, self.expected_raw.len(), scale)?;
+        let wire = scale_wire_stream(&self.gate1_wire, scale);
+        let file = TempInputFile::create(&wire);
+        let run = match &file {
+            Some(tf) => run_binary_once_from_file_with_policy(
+                &self.binary_path,
+                tf,
+                self.timeout_ms,
+                policy,
+            ),
+            None => run_binary_once_with_policy(&self.binary_path, &wire, self.timeout_ms, policy),
+        };
+        let cap = match run {
+            Ok(cap) => cap,
+            Err(e) if e.starts_with("timeout exceeded (") => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        self.expected_bench_sha256 = sha256_hex(&cap.stdout);
+        self.expected_bench_len = cap.stdout.len();
+        self.bench_wire = wire;
+        self.shared_bench_in = file;
+        self.bench_scale = scale;
+        Ok(())
     }
 
     /// One run on the exact corpus or on the scaled one: the original without `language`, else a
@@ -827,6 +875,16 @@ pub fn compute_score_delta_with_quality(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scaled_stdout_budget_tracks_the_answer_without_clipping() {
+        let mib = 1024 * 1024;
+        let policy = RunPolicy::default();
+        let scaled = scaled_policy(policy, 40 * mib, 8).unwrap();
+        assert_eq!(scaled.max_stdout_bytes, 641 * mib);
+        assert_eq!(policy.expecting_stdout(10).max_stdout_bytes, mib + 20);
+        assert!(scaled_policy(policy, usize::MAX, 2).is_err());
+    }
 
     #[test]
     fn score_delta_rewards_faster_smaller_candidate() {

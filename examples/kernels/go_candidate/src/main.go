@@ -52,10 +52,7 @@ func summarize(frame []byte) (count, sum, hash uint64) {
 	}
 	for key < len(frame) {
 		end := len(frame)
-		if n := bytes.IndexByte(frame[key:], ';'); n >= 0 {
-			end = key + n
-		}
-		if n := bytes.IndexByte(frame[key:end], '\n'); n >= 0 {
+		if n := bytes.IndexAny(frame[key:], ";\n"); n >= 0 {
 			end = key + n
 		}
 		if n := bytes.IndexByte(frame[key:end], '='); n >= 0 {

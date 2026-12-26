@@ -540,6 +540,12 @@ fn mcp_initialize_version_and_tools_list_advertise_v110_options() {
         .expect("eval properties");
     assert!(eval_props.contains_key("security_profile"));
     assert!(eval_props.contains_key("bench_scale"));
+    assert!(
+        eval_props["backend"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("go"))
+    );
 }
 
 #[test]
@@ -703,6 +709,9 @@ fn main() -> io::Result<()> {
         "loop must stop cleanly right after Gen 1 when cancelled"
     );
     assert!(partial.best_source_code.is_some());
+    assert!(partial.confirmation.is_none());
+    assert!(partial.discarded_finalists.is_empty());
+    assert_eq!(partial.best_source_path.as_ref(), Some(&baseline));
 
     // OutputLanguage::Blood preservation across beam_width=1 truncation (when Blood v0.0.23 is installed)
     let tc = redforge_core::compiler::ToolchainStatus::detect();

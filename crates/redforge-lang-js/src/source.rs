@@ -94,6 +94,8 @@ fn lex(src: &str) -> Lexed<'_> {
     let mut starts: Vec<usize> = Vec::new();
     // Brace depth inside each open `${ }`; its own `}` goes back to template text.
     let mut templates: Vec<usize> = Vec::new();
+    let mut control_parens = Vec::new();
+    let mut after_condition = false;
     let mut i = 0usize;
     while i < n {
         let b = bytes[i];
@@ -114,7 +116,7 @@ fn lex(src: &str) -> Lexed<'_> {
                 i = src[i + 2..].find("*/").map_or(n, |e| i + 2 + e + 2);
                 continue;
             }
-            b'/' if regex_can_start(toks.last()) => {
+            b'/' if after_condition || regex_can_start(toks.last()) => {
                 i = regex_end(bytes, i);
                 Tok::Literal
             }
@@ -164,6 +166,16 @@ fn lex(src: &str) -> Lexed<'_> {
                 i += 1;
                 Tok::Punct(b)
             }
+        };
+        after_condition = match tok {
+            Tok::Punct(b'(') => {
+                let control = matches!(toks.last(), Some(Tok::Ident("if" | "while" | "for")))
+                    && !matches!(toks.as_slice(), [.., Tok::Punct(b'.' | b'#'), _]);
+                control_parens.push(control);
+                false
+            }
+            Tok::Punct(b')') => control_parens.pop().unwrap_or(false),
+            _ => false,
         };
         toks.push(tok);
         starts.push(start);
@@ -377,6 +389,7 @@ mod tests {
     fn pure_kernels_pass_and_ambient_ones_do_not() {
         for ok in [
             "export default function f(s) { return s.toLowerCase(); }",
+            "export default function f(s) { if ((s)) /* ok */ /process/.test(s); return s; }",
             "const RE = /[\"'`/]process/g;\nexport default (s) => s.replace(RE, '');",
             "// fetch the window\nexport default function f(o) { return `${o.self} process ${o.a ? `${o.b}` : ''}`; }",
             "export default function f(a) { return { window: a.location, date: a / 2 / 3 }; }",
@@ -387,6 +400,9 @@ mod tests {
             "import fs from 'node:fs'; export default function f() {}",
             "export default function f() { return import('node:fs'); }",
             "export default function f() { return process.env; }",
+            "export default (s) => (s) / process.x / 2;",
+            "export default (s) => s.if() / process.x / 2;",
+            "class A { #if() { return 1; } f() { return this.#if() / process.x / 2; } } export default () => 1;",
             "export default function f() { return globalThis['process']; }",
             "export default function f() { return `${process.env.HOME}`; }",
             "export default function f() { return Date.now(); }",
