@@ -1,0 +1,111 @@
+name: CrustyRedForge Q4_0 Quantizer Lab
+
+# Quantizes the original Qwen2.5-0.5B-Instruct weights (Apache-2.0) with several recipes and scores
+# each against the original model. Model files stay in the runner and its cache: only Markdown and
+# TSV reports are uploaded.
+on:
+  pull_request:
+    branches: [claude/gguf-streaming]
+    paths:
+      - ".github/workflows/tensor_quant.yml"
+      - "crates/redforge-tensor/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Everything the lab reads, under one cache key.
+  LAB_CACHE: quant-lab-inputs-v1
+
+jobs:
+  inputs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Cache the original weights, the official Q4_0 file and WikiText-2
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: ${{ env.LAB_CACHE }}
+
+      - name: Download on a cache miss
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p models
+          get() { curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$1" "$2"; }
+          HF=https://huggingface.co
+          get models/orig.safetensors "$HF/Qwen/Qwen2.5-0.5B-Instruct/resolve/7ae557604adf67be50417f59c2c2f167def9a775/model.safetensors"
+          get models/real.gguf "$HF/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf"
+          get models/wikitext.zip "$HF/datasets/ggml-org/ci/resolve/main/wikitext-2-raw-v1.zip"
+          unzip -o -j models/wikitext.zip '*/wiki.valid.raw' '*/wiki.test.raw' -d models
+
+      - name: Check the pinned hashes
+        run: |
+          # The original weights, the official Q4_0 file and the two WikiText-2 splits.
+          sha256sum -c - <<'SUMS'
+          fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe  models/orig.safetensors
+          7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed  models/real.gguf
+          4cd0f6876d07a413aa911261ff6d363c72d757d47f0fdd6015702014c89cb9c7  models/wiki.valid.raw
+          173c87a53759e0201f33e0ccf978e510c2042d7f2cb78229d9a50d79b9e7dd08  models/wiki.test.raw
+          SUMS
+
+  lab:
+    needs: inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: normalized-static
+            args: --recipes imxll,ncd4,ncd4/0.1,cd4/0.1 --calib models/mixed.txt
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache/restore@v4
+        with:
+          path: models
+          key: ${{ env.LAB_CACHE }}
+          fail-on-cache-miss: true
+
+      - name: Build
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+        run: |
+          grep -m1 "model name" /proc/cpuinfo
+          cargo build --release -p redforge-tensor --example quant_lab
+          cat $(git ls-files 'crates/redforge-core/src/*.rs' 'examples/kernels/*.rs') > models/code.txt
+          # Calibration text of two kinds; none of it is in code.txt or in WikiText-2 test.
+          { head -n 1900 models/wiki.valid.raw; cat $(git ls-files 'crates/redforge-cli/src/*.rs' 'crates/redforge-ui/src/*.rs'); } > models/mixed.txt
+          wc -c models/code.txt models/mixed.txt
+
+      - name: Quantize and score
+        run: |
+          /usr/bin/time -v ./target/release/examples/quant_lab \
+            --orig models/orig.safetensors --gguf models/real.gguf \
+            --eval wiki=models/wiki.test.raw --eval code=models/code.txt \
+            --eval prompts=crates/redforge-tensor/examples/prompts.txt \
+            --eval-seqs 16 ${{ matrix.args }} --calib models/wiki.valid.raw --calib-seqs 48 \
+            --out quant_lab_${{ matrix.name }}.md --tsv quant_lab_${{ matrix.name }}.tsv
+          cat quant_lab_${{ matrix.name }}.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the reports (text only, never a model file)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: quant-lab-${{ matrix.name }}
+          path: |
+            quant_lab_*.md
+            quant_lab_*.tsv
+
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo fmt -p redforge-tensor -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test -p redforge-tensor --release
