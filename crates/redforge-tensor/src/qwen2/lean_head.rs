@@ -692,7 +692,7 @@ pub fn states(
     tokens: &[usize],
     path: Path<'_>,
 ) -> Result<Vec<Vec<f32>>, String> {
-    let mut cache = m.new_cache(tokens.len());
+    let mut cache = m.new_cache(tokens.len())?;
     tokens
         .iter()
         .map(|t| m.forward_hidden(*t, &mut cache, path, None, None))

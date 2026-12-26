@@ -95,6 +95,7 @@ pub fn run(extra: &dyn Fn(&str) -> Option<&'static dyn ComputeBackend>) -> Res<(
     let mut r = std::io::BufReader::new(std::fs::File::open(&model)?);
     let g = GgufFile::read_header(&mut r, &lim)?;
     let tok = Tokenizer::from_gguf(&g)?;
+    let embd_disk = embd_disk || (lean && g.tensor("output.weight").is_none());
     let mut m = Qwen2Model::load_streaming(
         &g,
         std::fs::File::open(&model)?,
@@ -183,14 +184,16 @@ pub fn run(extra: &dyn Fn(&str) -> Option<&'static dyn ComputeBackend>) -> Res<(
             let raw = f.next().ok_or("bad prompt line")?;
             let prompt = raw.replace("\\n", "\n").replace("\\\\", "\\");
             let mut ids = tok.encode(&prompt)?;
-            let end = ids.len() + n;
+            let end = ids.len().checked_add(n).ok_or("token count overflow")?;
             prompt_toks += ids.len();
-            let mut cache = m.new_cache(end);
+            let mut cache = m.new_cache(end)?;
             let t = Instant::now();
             let hs = m.hidden_batch(&ids, &mut cache, path, Some(pool))?;
             prefill += t.elapsed();
-            ids.push(pick(&hs[hs.len() - m.cfg.dim..])?);
-            decoded += 1;
+            if n > 0 {
+                ids.push(pick(&hs[hs.len() - m.cfg.dim..])?);
+                decoded += 1;
+            }
             let (t_after, had) = (Instant::now(), ids.len());
             while ids.len() < end {
                 let d = draft(&ids, min_n, max_draft.min(end - ids.len() - 1)).to_vec();

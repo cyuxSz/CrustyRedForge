@@ -83,8 +83,15 @@ fn groups_of_rows_equal_the_one_row_kernels_bit_for_bit() {
             check("q4_0", &a, &b);
             let mut packed = q4.clone();
             redforge_tensor::packed::pack(&mut packed, bpr);
+            let reset = |out: &mut [f32]| {
+                for (dst, &expected) in out.iter_mut().zip(&a) {
+                    *dst = if expected == 0.0 { 1.0 } else { 0.0 };
+                }
+            };
+            reset(&mut b);
             avx2.q4_0_packed_rows(&packed, &x, n, &mut b);
             check("packed q4_0", &a, &b);
+            reset(&mut b);
             CpuSwarBackend.q4_0_packed_rows(&packed, &x, n, &mut b);
             check("packed q4_0 by the default", &a, &b);
             CpuSwarBackend.q8_0_rows(&raw, &x, n, &mut a);
