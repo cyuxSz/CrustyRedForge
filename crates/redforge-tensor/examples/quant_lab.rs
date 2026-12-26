@@ -18,7 +18,7 @@ use redforge_tensor::quantize::{
     B, Codes, DiagWeight, OutTensor, q4_bytes, q4_ref, q4_rows_diag, q8_rows, solve_rows,
     write_gguf,
 };
-use redforge_tensor::qwen2::{Path, Qwen2Config, Qwen2Model, Tokenizer, argmax};
+use redforge_tensor::qwen2::{Path, Qwen2Config, Qwen2Model, Tokenizer, argmax, with_pool};
 use redforge_tensor::safetensors::SafeTensors;
 use redforge_tensor::{CpuSwarBackend, Q4Block, f16_to_f32};
 use std::collections::BTreeMap;
@@ -32,6 +32,8 @@ type Res<T> = Result<T, String>;
 /// Scored positions of each sequence, as `from..to`.
 type Spans = Vec<(usize, usize)>;
 
+/// Marks the rung of the ladder that weighs as much as the official file, for `--write`.
+const SAME_SIZE: &str = "same size";
 /// Tokens evaluated per batch, in sequences.
 const BATCH_SEQS: usize = 4;
 
@@ -1158,8 +1160,13 @@ impl Ctx {
             while next < steps.len()
                 && after as f64 > low as f64 + steps[next] * (full - low) as f64
             {
+                let last = if next + 1 == steps.len() {
+                    format!(", {SAME_SIZE}")
+                } else {
+                    String::new()
+                };
                 out.push((
-                    format!("{name}, shared Q8_0 table + {upgraded} matrices in Q8_0"),
+                    format!("{name}, shared Q8_0 table + {upgraded} matrices in Q8_0{last}"),
                     c.clone(),
                 ));
                 next += 1;
@@ -1171,32 +1178,46 @@ impl Ctx {
     }
 }
 
-/// Runs `path` through the integer kernels, one token at a time, and compares the logits with the
-/// batched evaluator's.
-fn check_kernels(ctx: &Ctx, cand: &Cand, path: &str, ids: &[usize]) -> Res<String> {
+/// Scores the file at `path` through the integer kernels, one token at a time, exactly as
+/// [`Ctx::compare`] scores a candidate through the batched evaluator.
+fn score_kernels(
+    ctx: &Ctx,
+    path: &str,
+    seqs: &[Vec<usize>],
+    reference: &[f32],
+    table: &Packed,
+    spans: &[(usize, usize)],
+) -> Res<Vec<Score>> {
     let lim = GgufLimits::default();
     let mut r = BufReader::new(File::open(path).map_err(|e| format!("{:?}", e.kind()))?);
     let g = GgufFile::read_header(&mut r, &lim).map_err(|e| e.to_string())?;
     let m = Qwen2Model::load(&g, &mut r, &lim)?;
     let c = ctx.orig.cfg;
-    let e = cand.embd.dense();
-    let h = ctx.hidden(&[ids.to_vec()], &e, None, |l, s| Some(&cand.layers[l][s]))?;
-    let head = ctx.head_weight(&cand.head.as_ref().map_or(e, Data::dense), true);
-    let l = apply(&head, &h, &fake_q8(&h, c.dim));
-    let mut cache = m.new_cache(ids.len());
-    let (mut same, mut worst, n) = (0, 0.0f32, ids.len().min(48));
-    for (t, id) in ids.iter().enumerate().take(n) {
-        let k = m.forward(*id, &mut cache, Path::Optimized(&CpuSwarBackend))?;
-        let b = &l[t * c.vocab..(t + 1) * c.vocab];
-        same += usize::from(argmax(&k) == argmax(b));
-        worst = k
-            .iter()
-            .zip(b)
-            .fold(worst, |w, (x, y)| w.max((x - y).abs()));
-    }
-    Ok(format!(
-        "Integer kernels on the written file, against the batched evaluator: {same}/{n} same top-1, largest logit difference {worst:.4}\n\n"
-    ))
+    with_pool(0, |pool| {
+        seqs.iter()
+            .zip(spans)
+            .enumerate()
+            .map(|(i, (ids, &(from, to)))| {
+                let mut cache = m.new_cache(to);
+                let mut l = Vec::with_capacity((to - from) * c.vocab);
+                for (t, id) in ids[..to].iter().enumerate() {
+                    let k =
+                        m.forward_pooled(*id, &mut cache, Path::Optimized(&CpuSwarBackend), pool)?;
+                    if t >= from {
+                        l.extend(k);
+                    }
+                }
+                let at = i * ids.len();
+                let mut r = vec![0.0f32; (to - from) * c.vocab];
+                matmul(
+                    &reference[(at + from) * c.dim..(at + to) * c.dim],
+                    table,
+                    &mut r,
+                );
+                Ok(score(&r, &l, &ids[from + 1..to + 1], c.vocab))
+            })
+            .collect()
+    })
 }
 
 /// Loads the matrices of the official GGUF.
@@ -1530,11 +1551,12 @@ fn main() -> Res<()> {
         report.push_str(&line);
         cands.extend(more);
     }
+    let mut written: Vec<(String, String, usize)> = Vec::new();
     for w in opt.get("--write").into_iter().flatten() {
         let (name, path) = w.split_once('=').ok_or("--write recipe=path")?;
         let c = cands
             .iter()
-            .find(|c| c.0 == name)
+            .find(|c| c.0 == name || (name == SAME_SIZE && c.0.ends_with(SAME_SIZE)))
             .ok_or_else(|| format!("no recipe {name}"))?;
         let n = ctx.write(&g, &c.1, path)?;
         let line = format!(
@@ -1543,10 +1565,7 @@ fn main() -> Res<()> {
         );
         print!("{line}");
         report.push_str(&line);
-        let ids = sample(&tok, &text(&one("--calib")?)?, 1, ctx.seq)?;
-        let line = check_kernels(&ctx, &c.1, path, &ids[0])?;
-        print!("{line}");
-        report.push_str(&line);
+        written.push((name.to_owned(), path.to_owned(), c.1.bytes()));
     }
 
     let table = ctx.orig.embd()?;
@@ -1616,6 +1635,13 @@ fn main() -> Res<()> {
             };
             let r = ctx.compare(&seqs, &reference, &ptable, &h, &head, &spans);
             done(label, c.bytes(), &r, &mut sec);
+        }
+        // The short text also goes through the real kernels, from the files just written.
+        if name == "prompts" {
+            for (label, path, bytes) in &written {
+                let r = score_kernels(&ctx, path, &seqs, &reference, &ptable, &spans)?;
+                done(&format!("{label} (integer kernels)"), *bytes, &r, &mut sec);
+            }
         }
         eprintln!("{name}: {:.0} s", t.elapsed().as_secs_f64());
         report.push_str(&sec);

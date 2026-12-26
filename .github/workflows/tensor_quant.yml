@@ -5,7 +5,7 @@ name: CrustyRedForge Q4_0 Quantizer Lab
 # TSV reports are uploaded.
 on:
   pull_request:
-    branches: [claude/gguf-streaming]
+    branches: [claude/gguf-streaming, claude/quantizer]
     paths:
       - ".github/workflows/tensor_quant.yml"
       - "crates/redforge-tensor/**"
@@ -16,14 +16,14 @@ permissions:
 
 env:
   # Everything the lab reads, under one cache key.
-  LAB_CACHE: quant-lab-inputs-v1
+  LAB_CACHE: quant-lab-inputs-v2
 
 jobs:
   inputs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - name: Cache the original weights, the official Q4_0 file and WikiText-2
+      - name: Cache the original weights, the official Q4_0 file and the texts
         id: cache
         uses: actions/cache@v4
         with:
@@ -40,27 +40,40 @@ jobs:
           get models/real.gguf "$HF/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf"
           get models/wikitext.zip "$HF/datasets/ggml-org/ci/resolve/main/wikitext-2-raw-v1.zip"
           unzip -o -j models/wikitext.zip '*/wiki.valid.raw' '*/wiki.test.raw' -d models
+          rm models/wikitext.zip
+          # Two texts unlike the calibration one: C++ from llama.cpp (MIT) and Spanish news, blogs
+          # and reviews from UD_Spanish-GSD (CC BY-SA 4.0). They are only read, never republished.
+          RAW=https://raw.githubusercontent.com
+          for f in llama-context llama-graph llama-vocab; do
+            get "/tmp/$f.cpp" "$RAW/ggml-org/llama.cpp/e7f360d90a42e0fc26b1e0b539f67c044a0a7a71/src/$f.cpp"
+          done
+          cat /tmp/llama-context.cpp /tmp/llama-graph.cpp /tmp/llama-vocab.cpp > models/cpp.txt
+          get models/es.conllu "$RAW/UniversalDependencies/UD_Spanish-GSD/r2.15/es_gsd-ud-dev.conllu"
 
       - name: Check the pinned hashes
         run: |
-          # The original weights, the official Q4_0 file and the two WikiText-2 splits.
           sha256sum -c - <<'SUMS'
           fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe  models/orig.safetensors
           7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed  models/real.gguf
           4cd0f6876d07a413aa911261ff6d363c72d757d47f0fdd6015702014c89cb9c7  models/wiki.valid.raw
           173c87a53759e0201f33e0ccf978e510c2042d7f2cb78229d9a50d79b9e7dd08  models/wiki.test.raw
+          a1cb44299b1d350316d73f019197aebbc635e08501a98b1f57c638ee9d8dc4c8  models/cpp.txt
+          d5018974cb6a4adb03435f76ac4914a388f4fc763b35b6c4a6a2dc27874b0dff  models/es.conllu
           SUMS
 
+  # Same size as the official file, 48 sequences of each text.
   lab:
     needs: inputs
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: normalized-static
-            args: --recipes imxll,ncd4,ncd4/0.1,cd4/0.1 --calib models/mixed.txt
+          - name: static
+            args: --recipes imxll,cd4
+          - name: residual
+            args: --recipes res4/0.1,res4/0.3
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -71,23 +84,24 @@ jobs:
           fail-on-cache-miss: true
 
       - name: Build
-        env:
-          RUSTFLAGS: -C target-cpu=x86-64-v3
         run: |
           grep -m1 "model name" /proc/cpuinfo
-          cargo build --release -p redforge-tensor --example quant_lab
-          cat $(git ls-files 'crates/redforge-core/src/*.rs' 'examples/kernels/*.rs') > models/code.txt
-          # Calibration text of two kinds; none of it is in code.txt or in WikiText-2 test.
+          RUSTFLAGS="-C target-cpu=x86-64-v3" CARGO_TARGET_DIR=target/lab \
+            cargo build --release -p redforge-tensor --example quant_lab
+          # Calibration text of two kinds; none of the texts that are scored is in it.
           { head -n 1900 models/wiki.valid.raw; cat $(git ls-files 'crates/redforge-cli/src/*.rs' 'crates/redforge-ui/src/*.rs'); } > models/mixed.txt
-          wc -c models/code.txt models/mixed.txt
+          grep '^# text = ' models/es.conllu | sed 's/^# text = //' > models/es.txt
+          wc -c models/*.txt
+          sha256sum models/mixed.txt
 
       - name: Quantize and score
         run: |
-          /usr/bin/time -v ./target/release/examples/quant_lab \
+          /usr/bin/time -v target/lab/release/examples/quant_lab \
             --orig models/orig.safetensors --gguf models/real.gguf \
-            --eval wiki=models/wiki.test.raw --eval code=models/code.txt \
+            --calib models/mixed.txt --calib-seqs 128 --eval-seqs 48 \
+            --eval prose=models/wiki.test.raw --eval cpp=models/cpp.txt --eval spanish=models/es.txt \
             --eval prompts=crates/redforge-tensor/examples/prompts.txt \
-            --eval-seqs 16 ${{ matrix.args }} --calib models/wiki.valid.raw --calib-seqs 48 \
+            ${{ matrix.args }} \
             --out quant_lab_${{ matrix.name }}.md --tsv quant_lab_${{ matrix.name }}.tsv
           cat quant_lab_${{ matrix.name }}.md >> "$GITHUB_STEP_SUMMARY"
 
@@ -96,6 +110,91 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: quant-lab-${{ matrix.name }}
+          path: |
+            quant_lab_*.md
+            quant_lab_*.tsv
+
+  # Size against quality, and the two files that matter through the integer kernels and llama.cpp.
+  ladder:
+    needs: inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache/restore@v4
+        with:
+          path: models
+          key: ${{ env.LAB_CACHE }}
+          fail-on-cache-miss: true
+
+      - name: Build
+        run: |
+          grep -m1 "model name" /proc/cpuinfo
+          RUSTFLAGS="-C target-cpu=x86-64-v3" CARGO_TARGET_DIR=target/lab \
+            cargo build --release -p redforge-tensor --example quant_lab
+          # Calibration text of two kinds; none of the texts that are scored is in it.
+          { head -n 1900 models/wiki.valid.raw; cat $(git ls-files 'crates/redforge-cli/src/*.rs' 'crates/redforge-ui/src/*.rs'); } > models/mixed.txt
+          grep '^# text = ' models/es.conllu | sed 's/^# text = //' > models/es.txt
+          wc -c models/*.txt
+          sha256sum models/mixed.txt
+
+      - name: Quantize, climb the ladder and score
+        run: |
+          /usr/bin/time -v target/lab/release/examples/quant_lab \
+            --orig models/orig.safetensors --gguf models/real.gguf \
+            --calib models/mixed.txt --calib-seqs 128 --eval-seqs 24 \
+            --eval prose=models/wiki.test.raw --eval cpp=models/cpp.txt --eval spanish=models/es.txt \
+            --eval prompts=crates/redforge-tensor/examples/prompts.txt \
+            --recipes cd4 --mix cd4 --write cd4=models/cd4.gguf --write "same size=models/same.gguf" \
+            --out quant_lab_ladder.md --tsv quant_lab_ladder.tsv
+          cat quant_lab_ladder.md >> "$GITHUB_STEP_SUMMARY"
+          ls -l models/*.gguf
+          rm models/orig.safetensors
+
+      - name: Cache the pinned llama.cpp build
+        id: llama-cache
+        uses: actions/cache@v4
+        with:
+          path: llama-ref-bin
+          key: llama-cpp-b13717-e7f360d9-v2-${{ runner.os }}-${{ hashFiles('tools/llama_ref/llama_ref.cpp') }}
+
+      - name: Build llama.cpp b13717 and tools/llama_ref (cache miss only)
+        if: steps.llama-cache.outputs.cache-hit != 'true'
+        run: |
+          git -c advice.detachedHead=false clone -q --depth 1 --branch b13717 https://github.com/ggml-org/llama.cpp /tmp/llama.cpp
+          test "$(git -C /tmp/llama.cpp rev-parse HEAD)" = e7f360d90a42e0fc26b1e0b539f67c044a0a7a71
+          cmake -S /tmp/llama.cpp -B /tmp/llama-build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+            -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_OPENSSL=OFF -DGGML_NATIVE=OFF
+          cmake --build /tmp/llama-build --target llama -j"$(nproc)"
+          mkdir -p llama-ref-bin
+          cp -L /tmp/llama-build/bin/*.so* llama-ref-bin/  # real files: the cache does not keep symlinks
+          g++ -O2 -std=c++17 -Wall -Wextra -Werror tools/llama_ref/llama_ref.cpp \
+            -I/tmp/llama.cpp/include -I/tmp/llama.cpp/ggml/include -Lllama-ref-bin \
+            -lllama -lggml -lggml-base '-Wl,-rpath,$ORIGIN' -o llama-ref-bin/llama_ref
+
+      # The three files in one runner, so their speeds can be compared.
+      - name: Speed, greedy parity and llama.cpp for each file
+        run: |
+          mv models/real.gguf models/official.gguf
+          for f in official cd4 same; do
+            cp models/$f.gguf models/real.gguf
+            cargo test -q -p redforge-tensor --release -- --ignored real_qwen2 --nocapture > parity.txt
+            grep -q "test result: ok. 1 passed" parity.txt
+            LD_LIBRARY_PATH="$PWD/llama-ref-bin" ./llama-ref-bin/llama_ref models/real.gguf qwen2_sequences.tsv llama_ref.tsv
+            cargo test -q -p redforge-tensor --release -- --ignored llama_cpp_comparison --nocapture > /dev/null
+            { echo "### $f.gguf"; echo; echo "| Metric | Value |"; echo "|---|---|"
+              grep -E "^\| (Greedy next-token parity|Max logit|Perplexity|ppl_delta|Reference tok/s|Optimized tok/s|Weights resident|Peak RSS|Next-token argmax|Tokenizer)" tensor_benchmark_report.md
+              echo; } | tee -a quant_lab_files.md
+          done
+          cat quant_lab_files.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the reports (text only, never a model file)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: quant-lab-ladder
           path: |
             quant_lab_*.md
             quant_lab_*.tsv
