@@ -104,7 +104,7 @@ pub fn handle_jsonrpc_line(
                     },
                     {
                         "name": "redforge_evaluate_candidate",
-                        "description": "Compile a Rust, Blood, Zig, C, C++, or Rattle candidate, verify bit-for-bit (ASan+UBSan or ReleaseSafe in strict mode), benchmark it, and persist results to SQLite memory.",
+                        "description": "Compile a Rust, Blood, Zig, C, C++, Go, or Rattle candidate, verify bit-for-bit (ASan+UBSan or ReleaseSafe in strict mode), benchmark it, and persist results to SQLite memory.",
                         "inputSchema": {
                             "type": "object",
                             "required": ["baseline_path", "candidate_code", "language", "backend"],
@@ -112,7 +112,7 @@ pub fn handle_jsonrpc_line(
                                 "baseline_path": { "type": "string" },
                                 "candidate_code": { "type": "string" },
                                 "language": { "type": "string", "enum": ["rust", "blood", "zig", "c", "cpp", "rattle", "go"] },
-                                "backend": { "type": "string", "enum": ["forge", "llvm", "blood", "zig-safe", "zig-fast", "clang", "gcc", "rattle-proved", "rattle-unproved"] },
+                                "backend": { "type": "string", "enum": ["forge", "llvm", "blood", "zig-safe", "zig-fast", "clang", "gcc", "rattle-proved", "rattle-unproved", "go"] },
                                 "target_name": { "type": "string", "default": "mcp_kernel" },
                                 "strategy": { "type": "string", "default": "mcp_candidate" },
                                 "hypothesis": { "type": "string", "default": "Agent-proposed optimization via MCP" },
