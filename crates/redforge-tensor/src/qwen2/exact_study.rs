@@ -678,7 +678,7 @@ fn real_exact_extras() {
     let Some((m, tok, root)) = load_real() else {
         return;
     };
-    let b = crate::wide::CpuWideBackend;
+    let b = crate::rows8::CpuRows8Backend;
     let path = Path::Optimized(&b);
     let nl = m.cfg.n_layer;
     let texts = std::fs::read_to_string(root.join("tools/lean_head/prompts.tsv")).unwrap();
