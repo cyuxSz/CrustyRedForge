@@ -779,6 +779,7 @@ fn real_exact_extras() {
         "| none | 0 | {:.4} | 100% |\n",
         (base_nll / n_pos as f64).exp()
     ));
+    println!("base perplexity {:.4}", (base_nll / n_pos as f64).exp());
     #[derive(Clone, Copy)]
     enum Lossy {
         Ffn(f32),

@@ -2,7 +2,7 @@
 //!
 //! Hypothesis: the forge is limited by arithmetic, not by memory (about 3 GB/s read per core), so
 //! the kernel should give LLVM the shape of an integer SIMD multiply. `nibble · i8` fits `i16`
-//! (15 · 128 · 2 = 3840 for the pair that shares a byte), and the `-8` zero point is one
+//! (15 · 128 · 4 = 7680 for the four that share a 16-bit word), and the `-8` zero point is one
 //! subtraction per block, precomputed from the input. The block sum is the same integer as
 //! [`crate::CpuSwarBackend`]'s and the `f32` accumulation order is the same, so results are equal
 //! bit for bit.
@@ -14,45 +14,51 @@ use crate::{ComputeBackend, CpuSwarBackend, Q4Block, Q8Block, f16_to_f32};
 pub struct WideBlock {
     d: f32,
     zero: i32,
-    lo: [i16; 16],
-    hi: [i16; 16],
+    /// Inputs of the four nibbles of each 16-bit weight word, from the lowest nibble up.
+    n: [[i16; 8]; 4],
 }
 
 pub fn widen(x: &[Q8Block]) -> Vec<WideBlock> {
     x.iter()
         .map(|b| {
-            let mut w = WideBlock {
+            let at = |o: usize| std::array::from_fn(|j| i16::from(b.qs[o + 2 * j]));
+            WideBlock {
                 d: f16_to_f32(b.d_bits),
                 zero: 8 * b.qs.iter().map(|q| i32::from(*q)).sum::<i32>(),
-                lo: [0; 16],
-                hi: [0; 16],
-            };
-            for j in 0..16 {
-                w.lo[j] = i16::from(b.qs[j]);
-                w.hi[j] = i16::from(b.qs[16 + j]);
+                n: [at(0), at(16), at(1), at(17)],
             }
-            w
         })
         .collect()
 }
 
-#[inline]
+#[inline(never)]
 pub fn q4_wide_dot(row: &[Q4Block], x: &[WideBlock]) -> f32 {
     let mut total = 0.0f32;
     for (w, b) in row.iter().zip(x) {
         let d_w = f16_to_f32(w.d_bits);
-        if !d_w.is_finite() || !b.d.is_finite() {
-            continue;
+        let mut q = [0u16; 8];
+        for (v, p) in q.iter_mut().zip(w.qs.as_chunks::<2>().0) {
+            *v = u16::from_le_bytes(*p);
         }
-        let mut t = [0i16; 16];
-        for j in 0..16 {
-            t[j] = i16::from(w.qs[j] & 15) * b.lo[j] + i16::from(w.qs[j] >> 4) * b.hi[j];
+        let mut t = [0i16; 8];
+        for j in 0..8 {
+            let v = q[j];
+            // Wrapping is never reached; it only keeps LLVM on 16-bit multiplies.
+            t[j] = ((v & 15) as i16)
+                .wrapping_mul(b.n[0][j])
+                .wrapping_add((((v >> 4) & 15) as i16).wrapping_mul(b.n[1][j]))
+                .wrapping_add((((v >> 8) & 15) as i16).wrapping_mul(b.n[2][j]))
+                .wrapping_add(((v >> 12) as i16).wrapping_mul(b.n[3][j]));
         }
         let mut s = 0i32;
         for v in &t {
             s += i32::from(*v);
         }
-        total += (d_w * b.d) * (s - b.zero) as f32;
+        // A non-finite scale adds nothing, as in the SWAR kernel; a select, not a branch.
+        let d = d_w * b.d;
+        let term = d * (s - b.zero) as f32;
+        let ok = d_w.is_finite() & b.d.is_finite();
+        total += if ok { term } else { 0.0 };
     }
     total
 }
