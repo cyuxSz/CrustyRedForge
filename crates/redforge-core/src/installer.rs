@@ -62,12 +62,12 @@ const TOOLCHAINS: &[Toolchain] = &[
     },
     Toolchain {
         id: "blood",
-        name: "Blood 0.0.23",
+        name: "Blood 0.0.24",
         needed_for: "blood",
         method: Method::Script {
-            url: "https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh",
-            sha256: "efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3",
-            version: "0.0.23",
+            url: "https://raw.githubusercontent.com/anomalyco/blood/v0.0.24/tools/install/install.sh",
+            sha256: "274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3",
+            version: "0.0.24",
             bin_dir: ".blood/bin",
         },
     },

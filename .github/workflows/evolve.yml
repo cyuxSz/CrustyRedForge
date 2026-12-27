@@ -76,7 +76,7 @@ jobs:
           # The benchmarks below only mean something if candidates really run isolated.
           jq -e '.sandbox == "bwrap+prlimit"' doctor.json
 
-      - name: Run 6-Way Strict Multi-Language Arena (Rust Forge/LLVM · Blood v0.0.23 · Zig · C · C++)
+      - name: Run 6-Way Strict Multi-Language Arena (Rust Forge/LLVM · Blood v0.0.24 · Zig · C · C++)
         run: |
           ./target/release/redforge arena \
             --target examples/kernels/rust_baseline/src/main.rs \

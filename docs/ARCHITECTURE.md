@@ -24,7 +24,7 @@
         ┌──────────────────────────────────────────────────────────────────────┐
         │  Pluggable LanguageAdapter Registry (`adapters.rs`)                  │
         │  - RustAdapter   : Forge native / LLVM (`-F unsafe-code` in strict)  │
-        │  - BloodAdapter  : v0.0.23 `caps: [.Stdio]` + `blood check/profile`  │
+        │  - BloodAdapter  : v0.0.24 `caps: [.Stdio]` + `blood check/profile`  │
         │  - ZigAdapter    : 2-stage `-OReleaseSafe` (G1) -> `-OReleaseFast`   │
         │  - C/CppAdapter  : 2-stage ASan+UBSan (G1) -> `-O3 -DNDEBUG -s` (G2) │
         │  - RattleAdapter : `rattle-proved` (strict) vs `unproved` (relaxed)  │

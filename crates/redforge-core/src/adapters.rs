@@ -185,7 +185,7 @@ impl LanguageAdapter for BloodAdapter {
     }
 
     fn prompt_rules(&self) -> &'static str {
-        "Blood (v0.0.23): package.blood locks `caps: [.Stdio]` + `test_caps: []`; write `namespace`, `pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError }`, `Vec` is in prelude (NO `std.collections`), indices are `u64` (NO `.to_usize()` / NO `as` casts — use `.to_u8()`/`.to_u32()`/`.to_u64()`), `@overflow(wrap)`, `[u8]` views (`v.view_of()`, `v.get_view(i)`), `std.SecureMap` for untrusted keys, NO `std.perf`, `dbg(...)`, `std.os`, `std.ffi`, or `extern`."
+        "Blood (v0.0.24): package.blood locks `caps: [.Stdio]` + `test_caps: []`; write `namespace`, `pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError }`, `Vec` is in prelude (NO `std.collections`), indices are `u64` (NO `.to_usize()` / NO `as` casts — use `.to_u8()`/`.to_u32()`/`.to_u64()`), `@overflow(wrap)`, `[u8]` views (`v.view_of()`, `v.get_view(i)`), `std.SecureMap` for untrusted keys, NO `std.perf`, `dbg(...)`, `std.os`, `std.ffi`, or `extern`."
     }
 
     fn compile(

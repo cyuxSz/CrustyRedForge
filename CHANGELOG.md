@@ -11,6 +11,7 @@
 - Unix supervision terminates process groups on interruption, timeout, excess output or lingering pipes.
 - Inside bubblewrap, a fork probe controls whether a 512-task limit applies.
 - `clean` and MCP check workspace ownership before removing builds, including `g25_*` directories. A folder that already held files is never marked as ours.
+- `setup blood` installs Blood 0.0.24.
 - Windows peak memory measurement clears the environment of both PowerShell and the measured process.
 - Strict model and batch runs require working bubblewrap unless explicitly allowed with `--allow-unsandboxed` or MCP `allow_unsandboxed: true`.
 - MCP measurements report `sandbox` and `sandbox_warning`, including on errors.

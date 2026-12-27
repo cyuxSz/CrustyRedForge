@@ -12,7 +12,7 @@ and benchmark latency, Peak RSS, binary size, hardware/Blood profiles, and AI to
 [![CI](https://img.shields.io/github/actions/workflow/status/cyuxSz/CrustyRedForge/evolve.yml?branch=main&style=flat-square&label=CI%20evolve-linux&color=22c55e)](https://github.com/cyuxSz/CrustyRedForge/actions/workflows/evolve.yml)
 [![Release](https://img.shields.io/badge/release-v1.6.0-dc2626?style=flat-square)](https://github.com/cyuxSz/CrustyRedForge/releases/tag/v1.6.0)
 [![Rust](https://img.shields.io/badge/Rust-forbid(unsafe__code)-111318?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
-[![Blood](https://img.shields.io/badge/Blood-v0.0.23-b91c1c?style=flat-square)](https://github.com/anomalyco/blood/releases/tag/v0.0.23)
+[![Blood](https://img.shields.io/badge/Blood-v0.0.24-b91c1c?style=flat-square)](https://github.com/anomalyco/blood/releases/tag/v0.0.24)
 [![Zig](https://img.shields.io/badge/Zig-0.14.0-f7a41d?style=flat-square&logo=zig&logoColor=white)](https://ziglang.org/)
 [![Forge](https://img.shields.io/badge/Forge-v0.2.4-1f2937?style=flat-square)](https://github.com/0xtlt/forge)
 [![License: MIT](https://img.shields.io/badge/license-MIT-52525b?style=flat-square)](LICENSE)
@@ -41,7 +41,7 @@ and benchmark latency, Peak RSS, binary size, hardware/Blood profiles, and AI to
 An LLM alone is a great hypothesis generator, but a poor judge: it guesses performance, misses subtle edge cases, wastes tokens on broken builds, and forgets failed attempts between sessions. **CrustyRedForge** closes the loop with deterministic bit-exact verification, capability & environment isolation, automated PR/CodeRabbit review learning, and real hardware + token telemetry:
 
 - **Immutable Bit-Exact Oracle (Gate 1) + Environment Filtering:** Compiles your baseline kernel under the framed binary ABI ([`contracts/abi_spec.md`](contracts/abi_spec.md)) and locks a SHA-256 digest across deterministic boundary, property-based, mutational fuzzing, and adversarial probes (`--corpus-profile standard|security|stress`). Candidate runs start with a cleared environment. Compilers remove sensitive environment variables. A mismatch can be shrunk locally, and repairs preserve `(id, language, backend)`.
-- **Pluggable `LanguageAdapter` + Compiler-Enforced Sandboxing:** Explores across **Rust** (`Forge` native & `LLVM` with `-F unsafe-code`), **Blood `v0.0.23`** (`package.blood` locked to `caps: [.Stdio]` + `test_caps: []`, `blood check`, real `blood profile --alloc --heap-live`, and workspace-scoped `BLOOD_CACHE_DIR` with automatic orphan `v1/ws` GC), **Zig `0.14.0`** (`-OReleaseSafe` in Gate 1 → `-OReleaseFast` in Gate 2), **C17 / C++20** (`ASan+UBSan` in Gate 1 → `-O3` in Gate 2), **Go** (standard library only, without `cgo` or `unsafe`), and **Rattle** (`rattle-proved` enforced in `strict`). An experimental module compares **JavaScript** functions that stay readable JavaScript (`redforge js`).
+- **Pluggable `LanguageAdapter` + Compiler-Enforced Sandboxing:** Explores across **Rust** (`Forge` native & `LLVM` with `-F unsafe-code`), **Blood `v0.0.24`** (`package.blood` locked to `caps: [.Stdio]` + `test_caps: []`, `blood check`, real `blood profile --alloc --heap-live`, and workspace-scoped `BLOOD_CACHE_DIR` with automatic orphan `v1/ws` GC), **Zig `0.14.0`** (`-OReleaseSafe` in Gate 1 → `-OReleaseFast` in Gate 2), **C17 / C++20** (`ASan+UBSan` in Gate 1 → `-O3` in Gate 2), **Go** (standard library only, without `cgo` or `unsafe`), and **Rattle** (`rattle-proved` enforced in `strict`). An experimental module compares **JavaScript** functions that stay readable JavaScript (`redforge js`).
 - **Differential Multi-Language Arena (`redforge arena`):** Benchmarks multiple languages head-to-head against the exact same immutable SHA-256 oracle, reporting Latency, Speedup, Peak RSS, Binary size, Safety guarantee, `blood profile` diagnostics, and isolated per-run AI **Tokenomics** (`prompt`, `completion`, `repair`, `speedup / 1k tokens`).
 - **Duels and Margins of Error:** A finalist only wins if it beats the original in turns, on inputs the search never saw, and the whole 95% interval is above the noise. Otherwise the original stays.
 - **A Candidate Sees Only What It Needs:** Inside `bwrap` a run gets the system libraries, its own program and its input. Home folders, the project and `/etc` are not there, and there is no network. `blood profile` works on a private copy of the package under the same rules.
@@ -59,7 +59,7 @@ An LLM alone is a great hypothesis generator, but a poor judge: it guesses perfo
 1. **Baseline & Cached Oracle Lock:** Compile the baseline kernel in any supported language, generate the deterministic + adversarial corpus (`standard|security|stress`), cache Gate 1/2 wires in shared `TempInputFile` descriptors, and lock the reference SHA-256 + baseline telemetry.
 2. **Adaptive Beam Fan-Out (`P1..Pn`) or Arena (`redforge arena`):** Query target-scoped rules verified by a duel and isolated `dead_ends`, track per-run & per-language tokens via `RunTokenTracker`, and chain each generation on top of the previous beam champions across `--explore rust,blood,zig,c,go`.
 3. **Gate 0/1 (Parallel) + Two-Stage Safety + Gate 1.5:** Validate with the 36-token lexer-aware 256-bit `[u64; 4]` + 8B SWAR scanner (plus Blood `caps: [.Stdio]` compiler lock and stripped compiler secrets), compile via each language's `LanguageAdapter`, count warnings with the 7.16× dogfooded 32B SWAR scanner, and verify bit-exact SHA-256 under a `Condvar` watchdog and the available isolation reported by `doctor`.
-4. **Gate 2 + Real `blood profile` + Rolling GC + Export:** Benchmark bit-exact survivors sequentially on the optimized binary (re-verifying SHA-256!), capture GNU `time`, `perf stat`, and real Blood `v0.0.23` `blood profile --alloc --heap-live` diagnostics, reclaim artifacts + orphaned Blood `v1/ws` caches older than `gen - keep_gens`, and export the champion cleanly (even on `Ctrl+C` / UI `STOP`).
+4. **Gate 2 + Real `blood profile` + Rolling GC + Export:** Benchmark bit-exact survivors sequentially on the optimized binary (re-verifying SHA-256!), capture GNU `time`, `perf stat`, and real Blood `v0.0.24` `blood profile --alloc --heap-live` diagnostics, reclaim artifacts + orphaned Blood `v1/ws` caches older than `gen - keep_gens`, and export the champion cleanly (even on `Ctrl+C` / UI `STOP`).
 
 ---
 
@@ -68,7 +68,7 @@ An LLM alone is a great hypothesis generator, but a poor judge: it guesses perfo
 | Language | Backends | Gate 1 (`strict`) | Gate 2 (`strict`) | Safety Guarantee Label |
 | :--- | :--- | :--- | :--- | :--- |
 | **Rust** | `forge`, `llvm` | `RUSTFLAGS="-F unsafe-code"` + `env_clear()` | Same binary (`--release`) | `forbid(unsafe)` |
-| **Blood (`v0.0.23`)** | `blood` | `caps: [.Stdio]` + `test_caps: []` + `blood check` + `build --release --lto=thin` | Same binary + `blood profile --alloc --heap-live` | `blood-caps[.Stdio]+check` |
+| **Blood (`v0.0.24`)** | `blood` | `caps: [.Stdio]` + `test_caps: []` + `blood check` + `build --release --lto=thin` | Same binary + `blood profile --alloc --heap-live` | `blood-caps[.Stdio]+check` |
 | **Zig (`0.14.0`)** | `zig-safe`, `zig-fast` | `zig build-exe -OReleaseSafe` *(bounds & overflow traps)* | `zig build-exe -OReleaseFast -fstrip` *(re-checks SHA-256)* | `zig-ReleaseSafe->Fast` |
 | **C (C17)** | `clang`, `gcc` | `-O1 -g -Wall -Wextra -fsanitize=address,undefined` | `-O3 -DNDEBUG -s` *(re-checks SHA-256)* | `C-ASan+UBSan->O3` |
 | **C++ (C++20)** | `clang`, `gcc` | `-O1 -g -Wall -Wextra -fsanitize=address,undefined` | `-O3 -DNDEBUG -s` *(re-checks SHA-256)* | `C++-ASan+UBSan->O3` |
@@ -172,7 +172,7 @@ cargo test --workspace
 cargo run --release -p redforge-cli -- modules
 cargo run --release -p redforge-cli -- setup blood zig go
 
-# 3. Run the 6-way Multi-Language Differential Arena (Rust Forge/LLVM · Blood v0.0.23 · Zig · C · C++)
+# 3. Run the 6-way Multi-Language Differential Arena (Rust Forge/LLVM · Blood v0.0.24 · Zig · C · C++)
 cargo run --release -p redforge-cli -- arena \
   --target examples/kernels/rust_baseline/src/main.rs \
   --name kv_hash_kernel \
@@ -236,12 +236,12 @@ cargo run --release -p redforge-cli -- mcp --db redforge_memory.db
 ```
 
 - **MCP Tools (12):** `redforge_doctor`, `redforge_evaluate_candidate`, `redforge_run_evolve`, `redforge_run_arena`, `redforge_gate25_sweep`, `redforge_record_rule`, `redforge_ingest_reviews`, `redforge_query_memory`, `redforge_clean_workspace`, `redforge_modules`, `redforge_setup` (shows the plan first and installs only what was shown and confirmed), `redforge_compare_javascript`.
-- **Agent Contract:** Read [`AGENTS.md`](AGENTS.md) for the verified multi-language rules (`Rust`, `Blood v0.0.23` with `caps: [.Stdio]`, `Zig 0.14`, `C17/C++20 ASan+UBSan`, `Rattle`, 12-category Gate 1.5 invariants, Gate 2.5 PGO sweep, branchless digital-logic/SWAR patterns, and framed ABI [`contracts/abi_spec.md`](contracts/abi_spec.md)).
+- **Agent Contract:** Read [`AGENTS.md`](AGENTS.md) for the verified multi-language rules (`Rust`, `Blood v0.0.24` with `caps: [.Stdio]`, `Zig 0.14`, `C17/C++20 ASan+UBSan`, `Rattle`, 12-category Gate 1.5 invariants, Gate 2.5 PGO sweep, branchless digital-logic/SWAR patterns, and framed ABI [`contracts/abi_spec.md`](contracts/abi_spec.md)).
 
 ### Cloud & Devcontainers
 
-- **GitHub Actions CI:** [`.github/workflows/evolve.yml`](.github/workflows/evolve.yml) installs Rust (+ `llvm-tools` for real 2-stage PGO), Forge `v0.2.4`, Blood `v0.0.23`, Zig `0.14.0`, Clang, GCC, and Bubblewrap, runs every workspace test, executes the 6-way strict `redforge arena`, runs Gate 2.5 `redforge sweep`, runs `evolve` + `clean`, and uploads `arena_report.{md,json}`, `gate25_sweep.{md,json}`, `redforge_report.json`, `redforge_memory.db`, and `exported_champion.rs`.
-- **GitHub Codespaces:** [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) provisions Ubuntu 24.04 + Rust + Forge + Blood `v0.0.23` + Zig `0.14.0` + Clang/GCC + Bubblewrap automatically.
+- **GitHub Actions CI:** [`.github/workflows/evolve.yml`](.github/workflows/evolve.yml) installs Rust (+ `llvm-tools` for real 2-stage PGO), Forge `v0.2.4`, Blood `v0.0.24`, Zig `0.14.0`, Clang, GCC, and Bubblewrap, runs every workspace test, executes the 6-way strict `redforge arena`, runs Gate 2.5 `redforge sweep`, runs `evolve` + `clean`, and uploads `arena_report.{md,json}`, `gate25_sweep.{md,json}`, `redforge_report.json`, `redforge_memory.db`, and `exported_champion.rs`.
+- **GitHub Codespaces:** [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) provisions Ubuntu 24.04 + Rust + Forge + Blood `v0.0.24` + Zig `0.14.0` + Clang/GCC + Bubblewrap automatically.
 - **Kaggle Linux Runner:** [`cloud/kaggle_runner.ipynb`](cloud/kaggle_runner.ipynb) ready to run `redforge arena` and `redforge evolve` on `cyuxSz/CrustyRedForge`.
 
 ---

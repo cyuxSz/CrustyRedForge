@@ -731,7 +731,7 @@ fn fnv1a_64_str(s: &str) -> u64 {
 }
 
 /// Computes the isolated Blood v0.0.23+ cache directory for a workspace root.
-/// Blood v0.0.23 rejects `BLOOD_CACHE_DIR` inside any git checkout, so workspaces inside a repo
+/// Blood v0.0.24 rejects `BLOOD_CACHE_DIR` inside any git checkout, so workspaces inside a repo
 /// automatically map to a workspace-hashed directory under `std::env::temp_dir()`.
 pub(crate) fn blood_cache_dir_for_workspace(workspace_dir: &Path) -> PathBuf {
     let abs = if workspace_dir.is_absolute() {
@@ -752,7 +752,7 @@ pub(crate) fn blood_cache_dir_for_workspace(workspace_dir: &Path) -> PathBuf {
 
 /// Resolves and creates the workspace-scoped Blood v0.0.23+ cache directory so ephemeral
 /// candidate compilations never leak workspace stores into `$HOME/.cache/blood/v1/ws/` and
-/// never violate Blood v0.0.23's outside-git-checkout requirement.
+/// never violate Blood v0.0.24's outside-git-checkout requirement.
 pub(crate) fn resolve_blood_cache_dir(work_dir: &Path) -> Result<PathBuf, std::io::Error> {
     let parent = work_dir.parent().unwrap_or(work_dir);
     let cache_dir = blood_cache_dir_for_workspace(parent);
@@ -912,7 +912,7 @@ pub(crate) fn compile_blood_internal(
         ),
     };
 
-    // Compiler-enforced Blood v0.0.23 capability sandbox: ONLY `.Stdio` allowed (zero Fs/Net/Process/Env/Clock/Random/Db/FFI).
+    // Compiler-enforced Blood v0.0.24 capability sandbox: ONLY `.Stdio` allowed (zero Fs/Net/Process/Env/Clock/Random/Db/FFI).
     let package_blood = format!(
         "Package {{\n    name: \"{safe_pkg}\"\n    version: \"0.1.0\"\n    src: \"src\"\n    entry: \"{namespace}.main\"\n    caps: [.Stdio]\n    test_caps: []\n}}\n"
     );

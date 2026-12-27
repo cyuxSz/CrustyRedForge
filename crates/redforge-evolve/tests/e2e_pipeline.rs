@@ -843,7 +843,7 @@ fn main() -> io::Result<()> {
     assert!(partial.discarded_finalists.is_empty());
     assert_eq!(partial.best_source_path.as_ref(), Some(&baseline));
 
-    // OutputLanguage::Blood preservation across beam_width=1 truncation (when Blood v0.0.23 is installed)
+    // OutputLanguage::Blood preservation across beam_width=1 truncation (when Blood v0.0.24 is installed)
     let tc = redforge_core::compiler::ToolchainStatus::detect();
     if tc.blood_available {
         let blood_src =
@@ -866,7 +866,7 @@ fn main() -> io::Result<()> {
                     "language": "blood",
                     "backend": "blood",
                     "strategy": "target_blood_output",
-                    "hypothesis": "blood v0.0.23 bit-exact implementation",
+                    "hypothesis": "blood v0.0.24 bit-exact implementation",
                     "invariants": ["bit-exact"],
                     "source_code": blood_src
                 }
@@ -1497,13 +1497,13 @@ fn blood_profile_returns_real_alloc_telemetry_and_gc_evicts_blood_v1_ws_cache() 
         &tc,
         false,
     )
-    .expect("compile Blood v0.0.23 candidate");
+    .expect("compile Blood v0.0.24 candidate");
 
-    // Verify Blood v0.0.23 cache was scoped inside `tmp/.blood_cache/v1/ws/`
+    // Verify Blood v0.0.24 cache was scoped inside `tmp/.blood_cache/v1/ws/`
     let ws_cache = tmp.join(".blood_cache/v1/ws");
     assert!(
         ws_cache.exists(),
-        "Blood v0.0.23 cache must be scoped to workspace .blood_cache/v1/ws"
+        "Blood v0.0.24 cache must be scoped to workspace .blood_cache/v1/ws"
     );
 
     let wire = encode_frames(&[b"alpha=10;beta=20\n".to_vec()]);

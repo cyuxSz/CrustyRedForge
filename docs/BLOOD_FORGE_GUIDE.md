@@ -1,10 +1,10 @@
-# Blood v0.0.23 + Forge v0.2.4 Integration Reference
+# Blood v0.0.24 + Forge v0.2.4 Integration Reference
 
-## Blood (`anomalyco/blood` v0.0.23)
+## Blood (`anomalyco/blood` v0.0.24)
 - Install (Linux/macOS):
   ```bash
-  curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.23/tools/install/install.sh
-  sh install.sh --version 0.0.23
+  curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.24/tools/install/install.sh
+  sh install.sh --version 0.0.24
   ```
 - Key commands and features used by CrustyRedForge:
   - `package.blood` capability lock: every candidate package declares `caps: [.Stdio]` and `test_caps: []` so the Blood compiler itself rejects `.Fs`, `.Net`, `.Process`, `.Env`, `.Clock`, `.Random`, `.Db`, `std.sys.Host`, and FFI/unsafe escapes at Gate 0.
@@ -14,7 +14,7 @@
   - `blood --no-color profile <ENTRY> --release --alloc --heap-live --no-checksum --runs 1 --warmup 0` — real runtime + static analyzer reporting `run (med)`, `ALLOC:` counts/bytes/buffer copies, `HEAP LIVE` peak, `LoopTrap` hints, and `spills=`/`traps=` (parsed directly by `profiler.rs`; failures are surfaced explicitly, never hidden).
   - `blood rewrite --pass <pass>` — built-in AST codemod tool (`namespace-semicolon`, `explicit-visibility`, `bare-match-variant`, `callable-type`, `attribute-syntax`).
   - `blood guide {overview,std,effects,perf,traps,ffi,packages,language}` — built-in language reference.
-- Critical `v0.0.23` syntax facts (avoid common LLM hallucinations):
+- Critical `v0.0.24` syntax facts (avoid common LLM hallucinations):
   - `Vec` is in the prelude (`std.Vec<T>`). **`std.collections` does not exist.**
   - Indices and lengths are `u64`. **`usize` and `.to_usize()` do not exist** (use `.to_u8()`, `.to_u32()`, `.to_u64()`, `.to_i64()` — never `as`).
   - Use `std.SecureMap` (SipHash-2-4) for untrusted keys when preventing hash-flooding DoS.
