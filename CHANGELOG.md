@@ -2,6 +2,7 @@
 
 ## Unreleased
 - Peak memory is measured again on Windows, also for programs that end at once. It always came out as zero before, after waiting for the whole time limit.
+- The sweep of compiler options uses shorter names, which the linker of Windows could refuse in a long folder. When a path is still too long, the error says so.
 - `doctor` measures a small program before it says that Windows can measure memory.
 - `evaluate` says what it is doing and prints a short summary. The full result needs `--json`; the old `redforge evaluate` still prints it.
 - `memory` no longer creates a database when there is none, and every option has an explanation in `--help`.
