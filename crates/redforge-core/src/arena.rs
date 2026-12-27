@@ -20,6 +20,7 @@ use crate::proposer::{Challenge, Proposer, Repair, RunTokenTracker, TokenUsage};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArenaConfig {
@@ -249,6 +250,28 @@ impl ArenaReport {
     }
 }
 
+/// What the arena is doing, for whoever shows it live.
+#[derive(Debug, Clone)]
+pub enum ArenaProgress {
+    /// The original is measured; `total` entries will follow.
+    Started { total: usize },
+    /// An entry is being compiled, verified and measured.
+    EntryStarted {
+        id: String,
+        language: Language,
+        backend: Backend,
+    },
+    /// An entry has its final result; `done` of them do by now.
+    EntryFinished {
+        done: usize,
+        total: usize,
+        entry: Box<ArenaEntry>,
+    },
+}
+
+/// Why an entry has no result after the arena was stopped.
+pub const CANCELLED: &str = "cancelled before it was measured";
+
 fn failed_entry(id: String, language: Language, backend: Backend, reason: String) -> ArenaEntry {
     ArenaEntry {
         id,
@@ -292,12 +315,59 @@ pub fn run_arena(
     run_arena_with_policy(cfg, source_files, candidates_file, proposer, false)
 }
 
+/// [`run_arena`] that, when `allow_unsandboxed`, runs generated code in strict mode even if the
+/// host cannot isolate it.
 pub fn run_arena_with_policy(
     cfg: &ArenaConfig,
     source_files: &[(Language, Option<Backend>, PathBuf)],
     candidates_file: Option<&Path>,
     proposer: Option<&dyn Proposer>,
     allow_unsandboxed: bool,
+) -> Result<ArenaReport, String> {
+    let never = AtomicBool::new(false);
+    run_arena_live(
+        cfg,
+        source_files,
+        candidates_file,
+        proposer,
+        allow_unsandboxed,
+        &never,
+        |_| {},
+    )
+}
+
+/// [`run_arena`] that tells `on_progress` what it is doing and stops soon after `cancel` is set.
+///
+/// The step in progress is finished first. A stopped arena keeps what it measured, marks the rest
+/// as [`CANCELLED`] and names no winner, because not everybody took part.
+pub fn run_arena_cancellable(
+    cfg: &ArenaConfig,
+    source_files: &[(Language, Option<Backend>, PathBuf)],
+    candidates_file: Option<&Path>,
+    proposer: Option<&dyn Proposer>,
+    cancel: &AtomicBool,
+    on_progress: impl Fn(ArenaProgress),
+) -> Result<ArenaReport, String> {
+    run_arena_live(
+        cfg,
+        source_files,
+        candidates_file,
+        proposer,
+        false,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Everything [`run_arena_with_policy`] and [`run_arena_cancellable`] offer, together.
+pub fn run_arena_live(
+    cfg: &ArenaConfig,
+    source_files: &[(Language, Option<Backend>, PathBuf)],
+    candidates_file: Option<&Path>,
+    proposer: Option<&dyn Proposer>,
+    allow_unsandboxed: bool,
+    cancel: &AtomicBool,
+    on_progress: impl Fn(ArenaProgress),
 ) -> Result<ArenaReport, String> {
     let isolation = crate::sandbox::sandbox_status()
         .require_for_candidate(cfg.security_profile, allow_unsandboxed);
@@ -310,6 +380,7 @@ pub fn run_arena_with_policy(
     } else {
         proposer.filter(|_| isolation.is_ok())
     };
+    let cancelled = || cancel.load(Ordering::Relaxed);
     let corpus = Corpus::generate(&cfg.corpus)?;
     let tc = ToolchainStatus::detect();
     crate::compiler::init_workspace(&cfg.workspace_dir).map_err(|e| e.to_string())?;
@@ -329,6 +400,9 @@ pub fn run_arena_with_policy(
         ));
     }
 
+    if cancelled() {
+        return Err(CANCELLED.into());
+    }
     let base_dir = cfg.workspace_dir.join("baseline");
     let base_backend = base_adapter.default_backend(&tc);
     let base_art = compile_candidate_with_toolchain(
@@ -443,6 +517,10 @@ pub fn run_arena_with_policy(
                 }
                 continue;
             };
+            if cancelled() {
+                entries.push(failed_entry(id, lang, backend, CANCELLED.into()));
+                continue;
+            }
             let lang_key = lang.as_str().to_string();
             let before_gen = tracker
                 .snapshot()
@@ -491,7 +569,22 @@ pub fn run_arena_with_policy(
         }
     }
 
+    let total = entries.len() + proposals.len();
+    on_progress(ArenaProgress::Started { total });
+    let mut told = 0;
+    let mut tell_finished = |entries: &[ArenaEntry]| {
+        for entry in &entries[told..] {
+            told += 1;
+            on_progress(ArenaProgress::EntryFinished {
+                done: told,
+                total,
+                entry: Box::new(entry.clone()),
+            });
+        }
+    };
+
     for (slot, (mut proposal, gen_prompt_tok, gen_comp_tok)) in proposals.into_iter().enumerate() {
+        tell_finished(&entries);
         let ad = adapter_for(proposal.language);
         let lang_key = proposal.language.as_str().to_string();
         let before_tok = tracker
@@ -501,7 +594,9 @@ pub fn run_arena_with_policy(
             .cloned()
             .unwrap_or_default();
 
-        let rejection = if !ad.is_available(&tc) {
+        let rejection = if cancelled() {
+            Some(CANCELLED.into())
+        } else if !ad.is_available(&tc) {
             Some(format!(
                 "{} compiler not installed on host",
                 proposal.language.as_str()
@@ -521,7 +616,13 @@ pub fn run_arena_with_policy(
             continue;
         }
 
-        let repairer = |attempt: u32| proposer.filter(|_| attempt < cfg.max_repair_attempts);
+        on_progress(ArenaProgress::EntryStarted {
+            id: proposal.id.clone(),
+            language: proposal.language,
+            backend: proposal.backend,
+        });
+        let repairer =
+            |attempt: u32| proposer.filter(|_| attempt < cfg.max_repair_attempts && !cancelled());
         let mut attempt = 0u32;
         let eval_res = loop {
             let work_dir = cfg.workspace_dir.join(format!(
@@ -623,6 +724,11 @@ pub fn run_arena_with_policy(
             .saturating_sub(before_tok.repair_tokens);
         let entry_tok_total = d_prompt.saturating_add(d_comp);
 
+        // Measuring is the longest step, so a stop that arrives while compiling skips it.
+        let eval_res = match eval_res {
+            Ok((_, _, repairs)) if cancelled() => Err((CANCELLED.to_string(), repairs)),
+            other => other,
+        };
         match eval_res {
             Ok((art, gate1, repairs)) => {
                 let gate1_binary = art.gate1_binary().to_path_buf();
@@ -692,7 +798,11 @@ pub fn run_arena_with_policy(
             }
             Err((err_str, repairs)) => {
                 entries.push(ArenaEntry {
-                    compiler_used: "compile-failed".into(),
+                    compiler_used: if err_str == CANCELLED {
+                        "unavailable".into()
+                    } else {
+                        "compile-failed".into()
+                    },
                     safety_guarantee: ad.safety_label(proposal.backend, !allow_unsafe).into(),
                     strategy: proposal.strategy,
                     repair_attempts: repairs,
@@ -705,16 +815,24 @@ pub fn run_arena_with_policy(
         }
     }
 
+    tell_finished(&entries);
     if !source_files.is_empty() || candidates_file.is_none() {
         entries.sort_by_key(|e| e.id.strip_prefix('P').and_then(|s| s.parse::<usize>().ok()));
     }
+    let stopped = entries
+        .iter()
+        .any(|e| e.error.as_deref() == Some(CANCELLED));
     let winner_id = entries
         .iter()
-        .filter(|e| e.gate1_passed && e.score_delta > 0.0)
+        .filter(|e| !stopped && e.gate1_passed && e.score_delta > 0.0)
         .max_by(|a, b| a.score_delta.total_cmp(&b.score_delta))
         .map(|e| e.id.clone());
 
-    let best_by_goal = BestByGoal::among(&entries, &oracle.baseline_telemetry);
+    let best_by_goal = if stopped {
+        BestByGoal::default()
+    } else {
+        BestByGoal::among(&entries, &oracle.baseline_telemetry)
+    };
 
     Ok(ArenaReport {
         target_name: cfg.target_name.clone(),

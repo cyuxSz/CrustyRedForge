@@ -19,6 +19,7 @@
 - Only duel winners can verify optimization rules. Earlier records, imported advice and manual MCP entries remain available as hints.
 - Custom corpora report the number of examples and stop before compilation on missing, empty or unreadable input. Evaluation and MCP accept a corpus directory.
 - Arena reports include failed requests and their reasons so `--require-all` catches missing results.
+- `run_arena_cancellable` tells its progress entry by entry and can be stopped: it keeps what it measured and names no winner.
 - Missing peak RSS contributes zero gain and is marked unavailable. Failed runs supply no memory measurement.
 - Evolution compares all distinct finalists by confirmed score, using the lower confidence bound for time-only searches.
 - Model generation requires a nonblank `REDFORGE_API_KEY`. Use `--dry-run` for offline examples. MCP keeps them as its default and now says so in every result.

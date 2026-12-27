@@ -259,6 +259,57 @@ fn arena_keeps_failed_requests_without_substituting_the_baseline() {
 }
 
 #[test]
+fn a_stopped_arena_keeps_what_it_measured_and_names_no_winner() {
+    use redforge_core::arena::{ArenaProgress, CANCELLED, run_arena_cancellable};
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = TempDir::new("arena_stop");
+    let program = dir.0.join("echo.rs");
+    fs::write(&program, echo_program("")).unwrap();
+    let cfg = ArenaConfig {
+        target_name: "stop".into(),
+        baseline_source: program.clone(),
+        baseline_language: Language::Rust,
+        languages: vec![],
+        workspace_dir: dir.0.join("ws"),
+        security_profile: SecurityProfile::Strict,
+        max_repair_attempts: 0,
+        warmup_runs: 0,
+        bench_runs: 1,
+        bench_scale: 1,
+        timeout_ms: 60_000,
+        corpus: CorpusConfig::default(),
+        weights: ScoreWeights::default(),
+    };
+    let entries = vec![(Language::Rust, None, program); 3];
+    let cancel = AtomicBool::new(false);
+    let seen = RefCell::new(Vec::new());
+    let report = run_arena_cancellable(&cfg, &entries, None, None, &cancel, |event| {
+        seen.borrow_mut().push(match event {
+            ArenaProgress::Started { total } => format!("0/{total}"),
+            ArenaProgress::EntryStarted { id, .. } => id,
+            ArenaProgress::EntryFinished { done, total, entry } => {
+                cancel.store(true, Ordering::Relaxed);
+                format!("{done}/{total} {}", entry.id)
+            }
+        });
+    })
+    .expect("what was measured is kept");
+    assert_eq!(
+        seen.into_inner(),
+        ["0/3", "P1", "1/3 P1", "2/3 P2", "3/3 P3"]
+    );
+    assert!(report.entries[0].gate1_passed);
+    for skipped in &report.entries[1..] {
+        assert_eq!(skipped.error.as_deref(), Some(CANCELLED));
+    }
+    assert!(report.winner_id.is_none() && report.best_by_goal.size.is_none());
+    let early = run_arena_cancellable(&cfg, &entries, None, None, &cancel, |_| {});
+    assert_eq!(early.err().as_deref(), Some(CANCELLED));
+}
+
+#[test]
 fn arena_report_says_why_an_entry_was_not_verified() {
     let dir = TempDir::new("arena_failures");
     let broken = dir.0.join("broken.rs");
