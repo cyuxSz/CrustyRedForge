@@ -14,6 +14,7 @@
 - Compilers and profile merges have a 120-second deadline and output caps. Linux applies 4 GiB data and file limits with `prlimit` when available.
 - Unix supervision terminates process groups on interruption, timeout, excess output or lingering pipes.
 - Inside bubblewrap, a fork probe controls whether a 512-task limit applies.
+- Inside bubblewrap a run has no capabilities even under root, no access to the terminal of the caller and no room to leave files in `/dev`. Files kept in memory are limited to 1 MiB each.
 - `clean` and MCP check workspace ownership before removing builds, including `g25_*` directories. A folder that already held files is never marked as ours.
 - `setup blood` installs Blood 0.0.24.
 - The arena repeats the duel of its leader on other inputs before naming a winner, like `evolve` and `sweep`.

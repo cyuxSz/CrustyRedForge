@@ -24,8 +24,16 @@ const ASAN_OPTIONS: &str = "detect_leaks=0:halt_on_error=1:abort_on_error=0:hard
 const UBSAN_OPTIONS: &str = "halt_on_error=1:print_stacktrace=1";
 /// Largest file a run may write when it is given a writable directory.
 const WRITABLE_FILE_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
+/// Largest file of any other run. A file that only exists in memory escapes the memory limit, so
+/// this leaves just enough for tools that keep small ones.
+const MEMORY_FILE_LIMIT_BYTES: u64 = 1024 * 1024;
 
-const BWRAP_BASE_ARGS: [&str; 11] = [
+/// Under root `bwrap` keeps every capability unless told otherwise, and the caller's terminal
+/// stays reachable without a session of its own.
+const BWRAP_BASE_ARGS: [&str; 14] = [
+    "--cap-drop",
+    "ALL",
+    "--new-session",
     "--dev",
     "/dev",
     "--unshare-pid",
@@ -61,7 +69,8 @@ fn read_only(path: &Path) -> [OsString; 3] {
 }
 
 /// The root starts as an empty directory in memory, so what is not mounted does not exist.
-/// Making it read-only comes last, once every mount point has been created.
+/// Making it read-only comes last, once every mount point has been created. `/dev` is a mount of
+/// its own, so it needs the same: files left there would use memory without any limit.
 fn bwrap_args(readable: &[PathBuf], writable: &[&Path]) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     for path in SYSTEM_PATHS {
@@ -74,7 +83,9 @@ fn bwrap_args(readable: &[PathBuf], writable: &[&Path]) -> Vec<OsString> {
     for dir in writable {
         args.extend(["--bind".into(), dir.into(), dir.into()]);
     }
-    args.extend(["--remount-ro".into(), "/".into()]);
+    for dir in ["/dev", "/"] {
+        args.extend(["--remount-ro".into(), dir.into()]);
+    }
     args
 }
 
@@ -463,9 +474,12 @@ impl<'a> SandboxedRun<'a> {
             } else if !self.policy.asan_mode {
                 argv.push(format!("--data={MEMORY_LIMIT_BYTES}").into());
             }
-            if self.writable_dir.is_some() {
-                argv.push(format!("--fsize={WRITABLE_FILE_LIMIT_BYTES}").into());
-            }
+            let file_limit = if self.writable_dir.is_some() {
+                WRITABLE_FILE_LIMIT_BYTES
+            } else {
+                MEMORY_FILE_LIMIT_BYTES
+            };
+            argv.push(format!("--fsize={file_limit}").into());
             argv.push("--".into());
         }
         argv.push(self.program.into());
@@ -537,5 +551,61 @@ mod tests {
                 wrapped && probed
             );
         }
+    }
+
+    fn run_shell(script: &str, timeout_ms: u64) -> Result<String, String> {
+        let input = PrivateDir::new("redforge_shell").unwrap();
+        let empty = input.path().join("input");
+        std::fs::write(&empty, "").unwrap();
+        run_isolated(
+            Path::new("/bin/sh"),
+            &["-c".into(), script.into()],
+            &[],
+            &empty,
+            timeout_ms,
+            RunPolicy::default(),
+        )
+        .map(|out| String::from_utf8_lossy(&out).into_owned())
+    }
+
+    #[test]
+    fn a_run_has_no_privileges_terminal_or_room_in_dev() {
+        if sandbox_status().label != "bwrap+prlimit" {
+            return;
+        }
+        let script = r#"
+            grep CapEff /proc/self/status
+            set -- $(cat /proc/self/stat); [ "$6" = 0 ] && echo "session of the caller"
+            (echo x > /dev/left) 2>/dev/null && echo "/dev can be written"
+            (echo x > /dev/shm/left) 2>/dev/null && echo "/dev/shm can be written"
+            echo x > /dev/null || echo "/dev/null is broken"
+            ulimit -f
+        "#;
+        assert_eq!(
+            run_shell(script, 10_000).unwrap(),
+            "CapEff:\t0000000000000000\n2048\n"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_timeout_ends_everything_inside_the_sandbox() {
+        if !sandbox_status().label.starts_with("bwrap") {
+            return;
+        }
+        let alive = || {
+            std::fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+                std::fs::read(entry.path().join("cmdline"))
+                    .is_ok_and(|line| line == b"sleep\x0097.531\0")
+            })
+        };
+        assert!(run_shell("sleep 97.531 & wait", 3_000).is_err());
+        for _ in 0..50 {
+            if !alive() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("a process outlived its run");
     }
 }
