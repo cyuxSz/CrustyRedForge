@@ -3,7 +3,7 @@
 //! Remembers what a program needs today and tells when a later build needs more than the noise
 //! explains. Made for CI: the mark is a small file that lives with the code.
 
-use crate::duel::{Interval, MEMORY_ROUNDS, Spread, median_interval};
+use crate::duel::{Interval, MEMORY_ROUNDS, Spread, median_interval, rss_differs};
 use crate::oracle::sha256_hex;
 use crate::program::{Case, Prepared, change, program_path};
 use serde::{Deserialize, Serialize};
@@ -185,6 +185,7 @@ impl Mark {
             (Some(before), Some(after)) => {
                 // Every new run has to be above every old one, or it may be noise.
                 if after.low > before.high
+                    && rss_differs(before.median, after.median)
                     && over(
                         before.median as f64,
                         after.median as f64,
@@ -280,17 +281,32 @@ mod tests {
 
     #[test]
     fn only_growth_beyond_the_noise_and_the_limit_is_reported() {
-        let old = mark(1000, [990, 1000, 1010], [9.0, 10.0, 11.0]);
+        let old = mark(1000, [9900, 10_000, 10_100], [9.0, 10.0, 11.0]);
         let over = |now: Mark, budget: &Budget| old.check(now, budget).unwrap().exceeded.len();
         let usual = Budget::default();
         assert_eq!(over(old.clone(), &usual), 0);
-        assert_eq!(over(mark(1010, [990, 1000, 1010], [9.0; 3]), &usual), 0);
-        assert_eq!(over(mark(1011, [990, 1000, 1010], [9.0; 3]), &usual), 1);
+        assert_eq!(
+            over(mark(1010, [9900, 10_000, 10_100], [9.0; 3]), &usual),
+            0
+        );
+        assert_eq!(
+            over(mark(1011, [9900, 10_000, 10_100], [9.0; 3]), &usual),
+            1
+        );
         // One run as low as before may be noise, however large the median.
-        assert_eq!(over(mark(1000, [1005, 1200, 1300], [9.0; 3]), &usual), 0);
-        assert_eq!(over(mark(1000, [1100, 1200, 1300], [9.0; 3]), &usual), 1);
-        assert_eq!(over(mark(1000, [1020, 1030, 1040], [9.0; 3]), &usual), 0);
-        let slow = mark(1000, [1000; 3], [19.0, 20.0, 21.0]);
+        assert_eq!(
+            over(mark(1000, [10_050, 12_000, 13_000], [9.0; 3]), &usual),
+            0
+        );
+        assert_eq!(
+            over(mark(1000, [11_000, 12_000, 13_000], [9.0; 3]), &usual),
+            1
+        );
+        assert_eq!(
+            over(mark(1000, [10_200, 10_300, 10_400], [9.0; 3]), &usual),
+            0
+        );
+        let slow = mark(1000, [10_000; 3], [19.0, 20.0, 21.0]);
         assert_eq!(over(slow.clone(), &usual), 0, "time was not asked for");
         let timed = Budget {
             slower: Some(20.0),
