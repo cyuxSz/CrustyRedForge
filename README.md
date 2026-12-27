@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/logo.png" alt="KOVAL logo: a hammer striking an anvil inside a blue hexagon" width="256" />
+
 <img src="docs/assets/banner.png" alt="KOVAL. Faster code in any language. Same output, bit for bit. Less power, same work." width="960" />
 
 # KOVAL
