@@ -60,7 +60,7 @@
 - **MCP:** `redforge_modules`, `redforge_setup` and `redforge_compare_javascript`; the arena declares `bench_runs`. An installer can no longer write into the protocol's output.
 - **App:** an arena tab with the margin of error of every duel, a tab with the state of the compilers, and the champion's confirmation after each cycle.
 - **Fixes:** a process left holding a pipe is reported as such instead of as a missed deadline, and the output of a candidate has a limit.
-- **Documentation:** the arena table now shows what CI measures, about 2x for whole processes, in place of the 3.43x of one older machine.
+- **Documentation:** the arena tables are written from a measured report, and a test fails if they differ. Go is now in the table and in the CI arena.
 - **CI:** every test, the app included, runs on each pull request.
 
 ## v1.6.0

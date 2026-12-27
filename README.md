@@ -105,18 +105,26 @@ An LLM alone is a great hypothesis generator, but a poor judge: it guesses perfo
 
 ### 1. Multi-Language Differential Arena — `kv_hash_kernel` (`strict` · `security` · 496 frames × 6)
 
-Measured by [`evolve.yml`](.github/workflows/evolve.yml) on a GitHub-hosted Linux x86\_64 runner on 2026-12-26, inside `bwrap` + `prlimit`. Every build is **bit-exact** (`SHA-256: 8947bd4462660cb5…`). The original takes `22.756 ms`, and each speedup is a duel in turns on inputs the search never saw, with its 95% interval:
+Measured with `redforge arena` on 2026-12-27 in a Kaggle container (Linux x86\_64), from [`arena.json`](docs/readme/arena.json). That container does not allow `bwrap`, so only `prlimit` applied. Every build is **bit-exact**. Each speedup is a duel in turns on inputs the search never saw, with its 95% interval:
 
-| ID | Language | Backend | Safety Guarantee | Median | Speedup [95%] | Without startup | Peak RSS | Binary |
-| :---: | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `P1` | `rust` | `forge-native` *(the original itself)* | `forbid(unsafe)` | `22.642 ms` | `1.04x [1.01, 1.07]` tie | — | `2,240 KB` | `349,736 B` |
-| `P2` | `rust` | `forge-llvm` | `forbid(unsafe)` | `23.535 ms` | `0.97x [0.94, 1.00]` tie | — | `2,284 KB` | `331,680 B` |
-| `P3` | `blood` | `blood-0.0.23` | `blood-caps[.Stdio]+check` | `10.468 ms` | **2.04x** `[2.03, 2.15]` | 3.43x | `1,740 KB` | `116,048 B` |
-| `P4` | `zig` | `zig-0.14.0-safe->fast` | `zig-ReleaseSafe->Fast` | **`10.021 ms`** | **2.10x** `[2.07, 2.11]` **(winner)** | 3.12x | **`264 KB`** | `21,296 B` |
-| `P5` | `c` | `clang-c17-asan->O3` | `C-ASan+UBSan->O3` | `10.525 ms` | **2.04x** `[1.94, 2.08]` | 3.02x | `1,380 KB` | **`14,576 B`** |
-| `P6` | `cpp` | `clang++-c++20-asan->O3` | `C++-ASan+UBSan->O3` | `11.072 ms` | **1.94x** `[1.89, 2.00]` | 3.55x | `3,620 KB` | `14,688 B` |
+<!-- arena table: generated, see readme_figures.rs -->
+| ID | Language | Compiler | Median | Speedup [95%] | Without startup | Peak RSS | Binary |
+| :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| — | `rust` | *the original* | `32.385 ms` | — | — | `2,436 KB` | `349,736 B` |
+| `P1` | `rust` | `forge-native` | `33.035 ms` | `0.99x [0.94, 1.02]` tie | — | `2,372 KB` | `349,736 B` |
+| `P2` | `rust` | `forge-llvm` | `36.332 ms` | `0.92x [0.90, 0.94]` | `0.92x` | `2,336 KB` | `331,696 B` |
+| `P3` | `blood` | `blood-0.0.24` | `11.283 ms` | `2.99x [2.91, 3.09]` | `3.67x` | `1,948 KB` | `117,744 B` |
+| `P4` | `zig` | `zig-0.14.0-safe->fast` | `11.299 ms` | **`2.77x [2.73, 2.88]` winner** | `3.09x` | `360 KB` | `21,168 B` |
+| `P5` | `c` | `clang-c17-asan->O3` | `10.280 ms` | `2.97x [2.87, 3.03]` | `3.67x` | `1,400 KB` | `14,576 B` |
+| `P6` | `cpp` | `clang++-c++20-asan->O3` | `11.847 ms` | `2.45x [2.38, 2.51]` | `3.44x` | `3,748 KB` | `14,688 B` |
+| `P7` | `go` | `go-1.27.5` | `12.676 ms` | `2.39x [2.23, 2.46]` | `3.42x` | `1,940 KB` | `1,335,456 B` |
 
-Zig, C and Blood overlap: on this kernel they are about twice as fast as the original, and the order between them changes from run to run. "Without startup" removes the time a process takes to begin, so it says more about the code and less about the program. Earlier versions of this page showed up to 3.43x for whole processes; those numbers came from one machine, one after another and without a margin of error.
+`strict` · `security` · `496` × 6 · SHA-256 `8947bd4462660cb5…` · `prlimit`
+<!-- end of arena table -->
+
+The time of the whole process decides a duel. "Without startup" removes the time a process takes to begin, so it says more about the code. The winner has the best score, which also counts memory and binary size, so it is not always the fastest.
+
+Results depend on the machine: on a GitHub-hosted runner on 2026-12-26, inside `bwrap`, Zig, C and Blood were about twice as fast as the original. [`evolve.yml`](.github/workflows/evolve.yml) measures the same entries on every run and keeps its report. A test checks that this table matches the report it came from.
 
 ### 2. Chained 3-Generation Self-Optimization — `review_ingest.rs::classify_review_comment` (`v1.5.0`)
 

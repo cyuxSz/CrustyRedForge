@@ -51,17 +51,24 @@ Usa una carpeta de trabajo dedicada. Tanto `clean` como MCP comprueban la marca 
 
 ## Arena verificada — `kv_hash_kernel` (`strict` · `security` · 496 cuadros × 6)
 
-Medido por la integración continua en una máquina de GitHub (Linux x86\_64) el 26 de diciembre de 2026, dentro de `bwrap` + `prlimit`. El original tarda `22.756 ms`. Cada mejora es un duelo por turnos con entradas que la búsqueda no vio, con su intervalo del 95 %:
+Medido con `redforge arena` el 27 de diciembre de 2026 en un contenedor de Kaggle (Linux x86\_64), a partir de [`arena.json`](arena.json). Ese contenedor no permite `bwrap`, así que solo se aplicó `prlimit`. Cada mejora es un duelo por turnos con entradas que la búsqueda no vio, con su intervalo del 95 %:
 
-| Lenguaje | Backend | Mediana | Mejora [95 %] | Sin arranque | Pico de RAM | Binario |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `rust` *(el original)* | `forge-native` | `22.642 ms` | `1.04x [1.01, 1.07]` empate | — | `2,240 KB` | `349,736 B` |
-| `blood` | `blood-0.0.23` | `10.468 ms` | **2.04x** `[2.03, 2.15]` | 3.43x | `1,740 KB` | `116,048 B` |
-| `zig` | `zig-0.14.0-safe->fast` | **`10.021 ms`** | **2.10x** `[2.07, 2.11]` | 3.12x | **`264 KB`** | `21,296 B` |
-| `c` | `clang-c17-asan->O3` | `10.525 ms` | **2.04x** `[1.94, 2.08]` | 3.02x | `1,380 KB` | **`14,576 B`** |
-| `cpp` | `clang++-c++20-asan->O3` | `11.072 ms` | **1.94x** `[1.89, 2.00]` | 3.55x | `3,620 KB` | `14,688 B` |
+<!-- arena table: generated, see readme_figures.rs -->
+| ID | Lenguaje | Compilador | Mediana | Mejora [95 %] | Sin arranque | Pico de RAM | Binario |
+| :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| — | `rust` | *el original* | `32.385 ms` | — | — | `2,436 KB` | `349,736 B` |
+| `P1` | `rust` | `forge-native` | `33.035 ms` | `0.99x [0.94, 1.02]` empate | — | `2,372 KB` | `349,736 B` |
+| `P2` | `rust` | `forge-llvm` | `36.332 ms` | `0.92x [0.90, 0.94]` | `0.92x` | `2,336 KB` | `331,696 B` |
+| `P3` | `blood` | `blood-0.0.24` | `11.283 ms` | `2.99x [2.91, 3.09]` | `3.67x` | `1,948 KB` | `117,744 B` |
+| `P4` | `zig` | `zig-0.14.0-safe->fast` | `11.299 ms` | **`2.77x [2.73, 2.88]` gana** | `3.09x` | `360 KB` | `21,168 B` |
+| `P5` | `c` | `clang-c17-asan->O3` | `10.280 ms` | `2.97x [2.87, 3.03]` | `3.67x` | `1,400 KB` | `14,576 B` |
+| `P6` | `cpp` | `clang++-c++20-asan->O3` | `11.847 ms` | `2.45x [2.38, 2.51]` | `3.44x` | `3,748 KB` | `14,688 B` |
+| `P7` | `go` | `go-1.27.5` | `12.676 ms` | `2.39x [2.23, 2.46]` | `3.42x` | `1,940 KB` | `1,335,456 B` |
 
-Zig, C y Blood se solapan: aquí van cerca del doble de rápido que el original y el orden entre ellos cambia de una corrida a otra.
+`strict` · `security` · `496` × 6 · SHA-256 `8947bd4462660cb5…` · `prlimit`
+<!-- end of arena table -->
+
+Decide el tiempo del proceso completo. Gana la mejor puntuación, que también cuenta memoria y tamaño, así que no siempre es el más rápido. El resultado depende de la máquina: el 26 de diciembre, en una de GitHub y dentro de `bwrap`, Zig, C y Blood iban cerca del doble de rápido que el original.
 
 ## Inicio Rápido
 

@@ -88,9 +88,10 @@ jobs:
             --entry zig:zig-fast:examples/kernels/zig_candidate/src/main.zig \
             --entry c:clang:examples/kernels/c_candidate/src/main.c \
             --entry cpp:clang:examples/kernels/cpp_candidate/src/main.cpp \
+            --entry go:go:examples/kernels/go_candidate/src/main.go \
             --security-profile strict \
             --corpus-profile security \
-            --bench-runs 5 \
+            --bench-runs 15 \
             --bench-scale 6 \
             --require-all \
             --report-json arena_report.json \
