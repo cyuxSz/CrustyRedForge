@@ -526,7 +526,7 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
                 .into_command();
             let trained = run_supervised(
                 train_cmd,
-                StdinSource::Bytes(corpus.encode_wire()),
+                StdinSource::Bytes(oracle.gate1_wire.clone()),
                 false,
                 &Limits::with_timeout(cfg.timeout_ms),
             )

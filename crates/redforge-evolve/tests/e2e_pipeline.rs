@@ -45,6 +45,82 @@ fn mcp_clean_skips_an_unmarked_directory() {
 }
 
 #[test]
+fn mcp_distinguishes_rpc_errors_from_failed_tools() {
+    let tmp = redforge_core::sandbox::PrivateDir::new("mcp_errors").unwrap();
+    let db = tmp.path().join("broken.db");
+    std::fs::write(&db, b"invalid database").unwrap();
+    let mut state = McpServerState::default();
+    let absent = tmp.path().join("absent.db");
+    let query = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "redforge_query_memory"}});
+    let reply = handle_jsonrpc_line(&query.to_string(), &absent, &mut state).unwrap();
+    assert_eq!(reply["result"]["isError"], false);
+    assert!(!absent.exists(), "reading must not create a memory");
+    let mut call = |params: serde_json::Value| {
+        let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params});
+        handle_jsonrpc_line(&req.to_string(), &db, &mut state).unwrap()
+    };
+    for params in [
+        json!({}),
+        json!({"name": "unknown"}),
+        json!({"name": "redforge_doctor", "arguments": []}),
+    ] {
+        let reply = call(params);
+        assert_eq!(reply["error"]["code"], -32602);
+        assert!(reply.get("result").is_none());
+    }
+    for params in [
+        json!({"name": "redforge_query_memory"}),
+        json!({"name": "redforge_ingest_reviews", "arguments": {"file_path": tmp.path().join("missing")}}),
+        json!({"name": "redforge_run_arena", "arguments": {"target_path": "unused", "dry_run": 1}}),
+    ] {
+        let reply = call(params);
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(
+            reply["result"]["content"][0]["text"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty())
+        );
+        assert!(reply.get("error").is_none());
+    }
+}
+
+#[test]
+fn mcp_tool_annotations_describe_side_effects() {
+    let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    let reply = handle_jsonrpc_line(
+        &req.to_string(),
+        Path::new("unused"),
+        &mut McpServerState::default(),
+    )
+    .unwrap();
+    for tool in reply["result"]["tools"].as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap();
+        let hints = &tool["annotations"];
+        let read = matches!(
+            name,
+            "redforge_modules"
+                | "redforge_doctor"
+                | "redforge_query_memory"
+                | "redforge_compare_javascript"
+        );
+        let clean = name == "redforge_clean_workspace";
+        assert_eq!(hints["readOnlyHint"], read);
+        assert_eq!(hints["destructiveHint"], clean);
+        assert_eq!(hints["idempotentHint"], read || clean);
+        assert_eq!(
+            hints["openWorldHint"],
+            matches!(
+                name,
+                "redforge_run_evolve"
+                    | "redforge_run_arena"
+                    | "redforge_setup"
+                    | "redforge_ingest_reviews"
+            )
+        );
+    }
+}
+
+#[test]
 fn mcp_measurements_report_isolation_even_on_error() {
     let mut state = McpServerState::default();
     for name in [
@@ -58,6 +134,7 @@ fn mcp_measurements_report_isolation_even_on_error() {
             json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name}});
         let response =
             handle_jsonrpc_line(&request.to_string(), Path::new("unused"), &mut state).unwrap();
+        assert_eq!(response["result"]["isError"], true);
         let result: serde_json::Value =
             serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
@@ -404,9 +481,10 @@ fn main() -> io::Result<()> {
 
     let g1 = oracle.verify_gate1(&trunc_art.binary_path, &corpus);
     assert!(!g1.passed, "truncating candidate must fail Gate 1");
-    assert!(
-        g1.shrunk_counterexample_hex.is_some(),
-        "shrinker must not return None when candidate emits fewer frames"
+    assert!(g1.shrunk_counterexample_hex.is_none());
+    assert_eq!(
+        g1.shrunk_counterexample_sequence_hex,
+        Some(vec![String::new(), String::new()])
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -443,6 +521,7 @@ fn mcp_validates_security_ignores_notifications_and_caches_oracle() {
         }
     });
     let resp = handle_jsonrpc_line(&bad_req.to_string(), &db, &mut state).expect("response");
+    assert_eq!(resp["result"]["isError"], false);
     let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
     assert!(
         text.contains("contract_violation"),
@@ -471,6 +550,7 @@ fn mcp_validates_security_ignores_notifications_and_caches_oracle() {
     };
 
     let r1 = handle_jsonrpc_line(&good_req(2).to_string(), &db, &mut state).expect("r1");
+    assert_eq!(r1["result"]["isError"], false);
     let t1 = r1["result"]["content"][0]["text"].as_str().unwrap_or("");
     let measured: serde_json::Value = serde_json::from_str(t1).unwrap();
     assert_eq!(
@@ -557,6 +637,7 @@ fn manual_mcp_rules_never_become_verified() {
         &mut state,
         "redforge_record_rule",
         json!({
+            "target_name": "mcp", "from_lang": "rust", "to_lang": "rust",
             "db_path": db, "strategy": "manual", "hypothesis": "skip copies",
             "score_delta": 999, "status": "verified"
         }),

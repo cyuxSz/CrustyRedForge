@@ -80,11 +80,27 @@ pub fn handle_jsonrpc_line(
         }
     };
 
+    if req["jsonrpc"] != "2.0"
+        || !req["method"].is_string()
+        || !(req["id"].is_null() || req["id"].is_number() || req["id"].is_string())
+    {
+        return Some(
+            json!({"jsonrpc":"2.0", "id":null, "error":{"code":-32600, "message":"Invalid Request"}}),
+        );
+    }
     // JSON-RPC 2.0: any incoming message without an `id` field is a notification and MUST NOT receive a response.
     let id = req.get("id")?.clone();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
+    let invalid_params = |message: &str| {
+        Some(json!({
+            "jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": message}
+        }))
+    };
+    if !params.is_object() {
+        return invalid_params("Expected named parameters");
+    }
     let resp = match method {
         "initialize" => json!({
             "jsonrpc": "2.0",
@@ -99,200 +115,27 @@ pub fn handle_jsonrpc_line(
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "tools": [
-                    {
-                        "name": "redforge_doctor",
-                        "description": "Detect installed Rust/Cargo, Forge, Blood, Zig, Clang/GCC, Go, Rattle, perf, GNU time, and Windows RSS support.",
-                        "inputSchema": { "type": "object", "properties": {} }
-                    },
-                    {
-                        "name": "redforge_evaluate_candidate",
-                        "description": "Compile a Rust, Blood, Zig, C, C++, Go, or Rattle candidate, verify bit-for-bit (ASan+UBSan or ReleaseSafe in strict mode), benchmark it, and persist results to SQLite memory.",
-                        "inputSchema": {
-                            "type": "object",
-                            "required": ["baseline_path", "candidate_code", "language", "backend"],
-                            "properties": {
-                                "corpus_dir": { "type": "string" },
-                                "baseline_path": { "type": "string" },
-                                "allow_unsandboxed": { "type": "boolean", "default": false, "description": "Allow trusted code to run without bubblewrap." },
-                                "candidate_code": { "type": "string" },
-                                "language": { "type": "string", "enum": ["rust", "blood", "zig", "c", "cpp", "rattle", "go"] },
-                                "backend": { "type": "string", "enum": ["forge", "llvm", "blood", "zig-safe", "zig-fast", "clang", "gcc", "rattle-proved", "rattle-unproved", "go"] },
-                                "target_name": { "type": "string", "default": "mcp_kernel" },
-                                "strategy": { "type": "string", "default": "mcp_candidate" },
-                                "hypothesis": { "type": "string", "default": "Agent-proposed optimization via MCP" },
-                                "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
-                                "bench_scale": { "type": "integer", "minimum": 1, "default": 1 },
-                                "db_path": { "type": "string" },
-                                "record_memory": { "type": "boolean", "default": true }
-                            }
-                        }
-                    },
-                    {
-                        "name": "redforge_run_evolve",
-                        "description": "Run a multi-generation evolutionary cycle across selected languages with rolling build GC and per-language tokenomics.",
-                        "inputSchema": {
-                            "type": "object",
-                            "required": ["target_path"],
-                            "properties": {
-                                "target_path": { "type": "string" },
-                                "target_name": { "type": "string", "default": "mcp_evolve" },
-                                "allow_unsandboxed": { "type": "boolean", "default": false, "description": "Allow trusted code to run without bubblewrap." },
-                                "generations": { "type": "integer", "default": 2 },
-                                "dry_run": { "type": "boolean", "default": true, "description": "Use the built-in example candidates instead of calling a model." },
-                                "persistent": { "type": "boolean", "default": false },
-                                "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
-                                "output_lang": { "type": "string", "enum": ["auto", "rust", "blood", "zig", "c", "cpp", "rattle", "go"], "default": "auto" },
-                                "explore_languages": { "type": "array", "items": { "type": "string", "enum": ["rust", "blood", "zig", "c", "cpp", "rattle", "go"] } },
-                                "corpus_dir": { "type": "string" },
-                                "corpus_profile": { "type": "string", "enum": ["standard", "security", "stress"], "default": "standard" },
-                                "gc_keep_window": { "type": "integer", "minimum": 1, "default": 2 },
-                                "bench_scale": { "type": "integer", "minimum": 1, "default": 1 },
-                                "max_repairs": { "type": "integer", "minimum": 0, "default": 2 },
-                                "candidates_file": { "type": "string" },
-                                "db_path": { "type": "string" }
-                            }
-                        }
-                    },
-                    {
-                        "name": "redforge_run_arena",
-                        "description": "Run a multi-language empirical benchmark & token-economics arena comparing Rust, Blood, Zig, C, C++, Go, and Rattle against one immutable SHA-256 oracle.",
-                        "inputSchema": {
-                            "type": "object",
-                            "required": ["target_path"],
-                            "properties": {
-                                "target_path": { "type": "string" },
-                                "target_name": { "type": "string", "default": "mcp_arena" },
-                                "allow_unsandboxed": { "type": "boolean", "default": false, "description": "Allow trusted code to run without bubblewrap." },
-                                "languages": { "type": "array", "items": { "type": "string", "enum": ["rust", "blood", "zig", "c", "cpp", "rattle", "go"] } },
-                                "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
-                                "corpus_dir": { "type": "string" },
-                                "corpus_profile": { "type": "string", "enum": ["standard", "security", "stress"], "default": "standard" },
-                                "bench_runs": { "type": "integer", "minimum": 1, "default": 5 },
-                                "bench_scale": { "type": "integer", "minimum": 1, "default": 1 },
-                                "candidates_file": { "type": "string" },
-                                "dry_run": { "type": "boolean", "default": true, "description": "Use the built-in example candidates instead of calling a model." }
-                            }
-                        }
-                    },
-                    {
-                        "name": "redforge_modules",
-                        "description": "List every language and optional module: what is installed, what is missing and how to get it. Downloads nothing.",
-                        "inputSchema": { "type": "object", "properties": {} }
-                    },
-                    {
-                        "name": "redforge_setup",
-                        "description": "Install missing compilers from their official sources, checked by SHA-256. The first call only shows the source, size, digest and folder of each one. Show that to the user and call again with confirm: true only if they agree.",
-                        "inputSchema": {
-                            "type": "object",
-                            "required": ["languages"],
-                            "properties": {
-                                "languages": { "type": "array", "minItems": 1, "items": { "type": "string" } },
-                                "confirm": { "type": "boolean", "default": false }
-                            }
-                        }
-                    },
-                    {
-                        "name": "redforge_compare_javascript",
-                        "description": "Experimental: check that JavaScript candidates answer like the original function, time them in pairs and reward the ones that stay readable. Needs Node 22.13 or newer.",
-                        "inputSchema": {
-                            "type": "object",
-                            "required": ["original_path", "candidate_paths", "cases_path"],
-                            "properties": {
-                                "original_path": { "type": "string", "description": "File whose default export is the function as it is today" },
-                                "candidate_paths": { "type": "array", "minItems": 1, "items": { "type": "string" } },
-                                "cases_path": { "type": "string", "description": "JSON file with the arguments of each call" },
-                                "rounds": { "type": "integer", "minimum": 1, "default": 11 },
-                                "timeout_ms": { "type": "integer", "minimum": 1, "default": 60000 },
-                                "seed": { "type": "integer", "minimum": 0, "default": 1 }
-                            }
-                        }
-                    },
-                    {
-                        "name": "redforge_clean_workspace",
-                        "description": "Safely reclaim disk space from temporary candidate builds and .shared_target without touching original source files or SQLite memory.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "workdir": { "type": "string", "default": ".redforge_mcp_tmp" },
-                                "keep_shared_cache": { "type": "boolean", "default": true }
-                            }
-                        }
-                    },
-                    {
-                        "name": "redforge_record_rule",
-                        "description": "Save an unverified optimization hint in SQLite.",
-                        "inputSchema": {
-                            "type": "object",
-                            "required": ["target_name", "from_lang", "to_lang", "strategy", "hypothesis", "score_delta"],
-                            "properties": {
-                                "target_name": { "type": "string" },
-                                "from_lang": { "type": "string" },
-                                "to_lang": { "type": "string" },
-                                "strategy": { "type": "string" },
-                                "hypothesis": { "type": "string" },
-                                "score_delta": { "type": "number" },
-                                "latency_delta_pct": { "type": "number", "default": 0.0 },
-                                "rss_delta_pct": { "type": "number", "default": 0.0 },
-                                "db_path": { "type": "string" }
-                            }
-                        }
-                    },
-                    {
-                        "name": "redforge_query_memory",
-                        "description": "Read top verified optimization rules and known dead ends from SQLite evolutionary memory.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "db_path": { "type": "string" },
-                                "limit": { "type": "integer", "default": 10 }
-                            }
-                        }
-                    },
-                    {
-                        "name": "redforge_ingest_reviews",
-                        "description": "Ingest PR / CodeRabbit review comments (from JSON string, file path, or GitHub PR via `gh`) into SQLite dead ends and hints across 12 security/systems categories (anonymized by default).",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "reviews_json": { "type": "string", "description": "Raw JSON array/object of PR review comments" },
-                                "file_path": { "type": "string", "description": "Path to exported PR review comments JSON file" },
-                                "repo": { "type": "string", "description": "GitHub owner/repo (used with pr_number via gh api)" },
-                                "pr_number": { "type": "integer", "description": "PR number to fetch comments from via gh api" },
-                                "target_name": { "type": "string", "default": "global" },
-                                "anonymize": { "type": "boolean", "default": true },
-                                "db_path": { "type": "string" }
-                            }
-                        }
-                    },
-                    {
-                        "name": "redforge_gate25_sweep",
-                        "description": "Gate 2.5: Run automated Rust compiler flag & 2-stage PGO recompilation sweep (default_release, target_cpu_native, lto_fat_native, pgo_native) with strict bit-exact SHA-256 re-verification.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "source_path": { "type": "string", "description": "Path to Rust champion source file" },
-                                "target_name": { "type": "string", "default": "gate25_target" },
-                                "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
-                                "corpus_dir": { "type": "string" },
-                                "corpus_profile": { "type": "string", "enum": ["standard", "security", "stress"], "default": "security" },
-                                "bench_runs": { "type": "integer", "default": 5 },
-                                "bench_scale": { "type": "integer", "default": 1 },
-                                "enable_pgo": { "type": "boolean", "default": true }
-                            },
-                            "required": ["source_path"]
-                        }
-                    }
-                ]
+                "tools": &*TOOLS
             }
         }),
         "tools/call" => {
-            let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let Some(tool_name) = params["name"].as_str() else {
+                return invalid_params("Missing tool name");
+            };
+            let Some(tool) = TOOLS.as_array()?.iter().find(|t| t["name"] == tool_name) else {
+                return invalid_params("Unknown tool");
+            };
             let args = params
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let mut result_val = dispatch_tool(tool_name, &args, default_db, state);
+            if !args.is_object() {
+                return invalid_params("Expected an arguments object");
+            }
+            let outcome = validate_arguments(&args, &tool["inputSchema"])
+                .and_then(|()| dispatch_tool(tool_name, &args, default_db, state));
+            let is_error = outcome.is_err();
+            let mut result_val = outcome.unwrap_or_else(|e| json!({ "error": e }));
             if matches!(
                 tool_name,
                 "redforge_run_evolve"
@@ -309,6 +152,7 @@ pub fn handle_jsonrpc_line(
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
+                    "isError": is_error,
                     "content": [{ "type": "text", "text": serde_json::to_string_pretty(&result_val).unwrap_or_default() }]
                 }
             })
@@ -321,6 +165,251 @@ pub fn handle_jsonrpc_line(
     };
 
     Some(resp)
+}
+
+static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+    json!([
+        {
+            "name": "redforge_doctor",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+            "description": "Detect installed Rust/Cargo, Forge, Blood, Zig, Clang/GCC, Go, Rattle, perf, GNU time, and Windows RSS support.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "redforge_evaluate_candidate",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false },
+            "description": "Compile a Rust, Blood, Zig, C, C++, Go, or Rattle candidate, verify bit-for-bit (ASan+UBSan or ReleaseSafe in strict mode), benchmark it, and persist results to SQLite memory.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["baseline_path", "candidate_code", "language", "backend"],
+                "properties": {
+                    "corpus_dir": { "type": "string" },
+                    "baseline_path": { "type": "string" },
+                    "allow_unsandboxed": { "type": "boolean", "default": false, "description": "Allow trusted code to run without bubblewrap." },
+                    "candidate_code": { "type": "string" },
+                    "language": { "type": "string", "enum": ["rust", "blood", "zig", "c", "cpp", "rattle", "go"] },
+                    "backend": { "type": "string", "enum": ["forge", "llvm", "blood", "zig-safe", "zig-fast", "clang", "gcc", "rattle-proved", "rattle-unproved", "go"] },
+                    "target_name": { "type": "string", "default": "mcp_kernel" },
+                    "strategy": { "type": "string", "default": "mcp_candidate" },
+                    "hypothesis": { "type": "string", "default": "Agent-proposed optimization via MCP" },
+                    "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
+                    "bench_scale": { "type": "integer", "minimum": 1, "default": 1 },
+                    "db_path": { "type": "string" },
+                    "record_memory": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
+            "name": "redforge_run_evolve",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
+            "description": "Run a multi-generation evolutionary cycle across selected languages with rolling build GC and per-language tokenomics.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target_path"],
+                "properties": {
+                    "target_path": { "type": "string" },
+                    "target_name": { "type": "string", "default": "mcp_evolve" },
+                    "allow_unsandboxed": { "type": "boolean", "default": false, "description": "Allow trusted code to run without bubblewrap." },
+                    "generations": { "type": "integer", "minimum": 1, "default": 2 },
+                    "dry_run": { "type": "boolean", "default": true, "description": "Use the built-in example candidates instead of calling a model." },
+                    "persistent": { "type": "boolean", "default": false },
+                    "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
+                    "output_lang": { "type": "string", "enum": ["auto", "rust", "blood", "zig", "c", "cpp", "rattle", "go"], "default": "auto" },
+                    "explore_languages": { "type": "array", "items": { "type": "string", "enum": ["rust", "blood", "zig", "c", "cpp", "rattle", "go"] } },
+                    "corpus_dir": { "type": "string" },
+                    "corpus_profile": { "type": "string", "enum": ["standard", "security", "stress"], "default": "standard" },
+                    "gc_keep_window": { "type": "integer", "minimum": 1, "default": 2 },
+                    "bench_scale": { "type": "integer", "minimum": 1, "default": 1 },
+                    "max_repairs": { "type": "integer", "minimum": 0, "default": 2 },
+                    "candidates_file": { "type": "string" },
+                    "db_path": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "redforge_run_arena",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
+            "description": "Run a multi-language empirical benchmark & token-economics arena comparing Rust, Blood, Zig, C, C++, Go, and Rattle against one immutable SHA-256 oracle.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target_path"],
+                "properties": {
+                    "target_path": { "type": "string" },
+                    "target_name": { "type": "string", "default": "mcp_arena" },
+                    "allow_unsandboxed": { "type": "boolean", "default": false, "description": "Allow trusted code to run without bubblewrap." },
+                    "languages": { "type": "array", "items": { "type": "string", "enum": ["rust", "blood", "zig", "c", "cpp", "rattle", "go"] } },
+                    "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
+                    "corpus_dir": { "type": "string" },
+                    "corpus_profile": { "type": "string", "enum": ["standard", "security", "stress"], "default": "standard" },
+                    "bench_runs": { "type": "integer", "minimum": 1, "default": 5 },
+                    "bench_scale": { "type": "integer", "minimum": 1, "default": 1 },
+                    "candidates_file": { "type": "string" },
+                    "dry_run": { "type": "boolean", "default": true, "description": "Use the built-in example candidates instead of calling a model." }
+                }
+            }
+        },
+        {
+            "name": "redforge_modules",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+            "description": "List every language and optional module: what is installed, what is missing and how to get it. Downloads nothing.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "redforge_setup",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
+            "description": "Install missing compilers from their official sources, checked by SHA-256. The first call only shows the source, size, digest and folder of each one. Show that to the user and call again with confirm: true only if they agree.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["languages"],
+                "properties": {
+                    "languages": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+                    "confirm": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
+            "name": "redforge_compare_javascript",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+            "description": "Experimental: check that JavaScript candidates answer like the original function, time them in pairs and reward the ones that stay readable. Needs Node 22.13 or newer.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["original_path", "candidate_paths", "cases_path"],
+                "properties": {
+                    "original_path": { "type": "string", "description": "File whose default export is the function as it is today" },
+                    "candidate_paths": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+                    "cases_path": { "type": "string", "description": "JSON file with the arguments of each call" },
+                    "rounds": { "type": "integer", "minimum": 1, "default": 11 },
+                    "timeout_ms": { "type": "integer", "minimum": 1, "default": 60000 },
+                    "seed": { "type": "integer", "minimum": 0, "default": 1 }
+                }
+            }
+        },
+        {
+            "name": "redforge_clean_workspace",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
+            "description": "Safely reclaim disk space from temporary candidate builds and .shared_target without touching original source files or SQLite memory.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workdir": { "type": "string", "default": ".redforge_mcp_tmp" },
+                    "keep_shared_cache": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
+            "name": "redforge_record_rule",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false },
+            "description": "Save an unverified optimization hint in SQLite.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target_name", "from_lang", "to_lang", "strategy", "hypothesis", "score_delta"],
+                "properties": {
+                    "target_name": { "type": "string" },
+                    "from_lang": { "type": "string" },
+                    "to_lang": { "type": "string" },
+                    "strategy": { "type": "string" },
+                    "hypothesis": { "type": "string" },
+                    "score_delta": { "type": "number" },
+                    "latency_delta_pct": { "type": "number", "default": 0.0 },
+                    "rss_delta_pct": { "type": "number", "default": 0.0 },
+                    "db_path": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "redforge_query_memory",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+            "description": "Read top verified optimization rules and known dead ends from SQLite evolutionary memory.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "db_path": { "type": "string" },
+                    "limit": { "type": "integer", "default": 10 }
+                }
+            }
+        },
+        {
+            "name": "redforge_ingest_reviews",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
+            "description": "Ingest PR / CodeRabbit review comments (from JSON string, file path, or GitHub PR via `gh`) into SQLite dead ends and hints across 12 security/systems categories (anonymized by default).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "reviews_json": { "type": "string", "description": "Raw JSON array/object of PR review comments" },
+                    "file_path": { "type": "string", "description": "Path to exported PR review comments JSON file" },
+                    "repo": { "type": "string", "description": "GitHub owner/repo (used with pr_number via gh api)" },
+                    "pr_number": { "type": "integer", "minimum": 1, "description": "PR number to fetch comments from via gh api" },
+                    "target_name": { "type": "string", "default": "global" },
+                    "anonymize": { "type": "boolean", "default": true },
+                    "db_path": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "redforge_gate25_sweep",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false },
+            "description": "Gate 2.5: Run automated Rust compiler flag & 2-stage PGO recompilation sweep (default_release, target_cpu_native, lto_fat_native, pgo_native) with strict bit-exact SHA-256 re-verification.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source_path": { "type": "string", "description": "Path to Rust champion source file" },
+                    "target_name": { "type": "string", "default": "gate25_target" },
+                    "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
+                    "corpus_dir": { "type": "string" },
+                    "corpus_profile": { "type": "string", "enum": ["standard", "security", "stress"], "default": "security" },
+                    "bench_runs": { "type": "integer", "minimum": 1, "default": 5 },
+                    "bench_scale": { "type": "integer", "minimum": 1, "default": 1 },
+                    "enable_pgo": { "type": "boolean", "default": true }
+                },
+                "required": ["source_path"]
+            }
+        }
+    ])
+});
+
+fn valid_argument(value: &Value, schema: &Value) -> bool {
+    if let Some(choices) = schema["enum"].as_array() {
+        return choices.contains(value);
+    }
+    match schema["type"].as_str() {
+        Some("string") => value.is_string(),
+        Some("boolean") => value.is_boolean(),
+        Some("number") => value.is_number(),
+        Some("integer") => value
+            .as_u64()
+            .is_some_and(|v| v >= schema["minimum"].as_u64().unwrap_or(0)),
+        Some("array") => value.as_array().is_some_and(|items| {
+            items.len() >= schema["minItems"].as_u64().unwrap_or(0) as usize
+                && items
+                    .iter()
+                    .all(|item| valid_argument(item, &schema["items"]))
+        }),
+        _ => false,
+    }
+}
+
+fn validate_arguments(args: &Value, schema: &Value) -> Result<(), String> {
+    if let Some(required) = schema["required"].as_array() {
+        for key in required.iter().filter_map(Value::as_str) {
+            if args.get(key).is_none() {
+                return Err(format!("missing {key}"));
+            }
+        }
+    }
+    if let Some(properties) = schema["properties"].as_object() {
+        for (key, spec) in properties {
+            if let Some(value) = args.get(key)
+                && (!valid_argument(value, spec)
+                    || (matches!(
+                        key.as_str(),
+                        "generations" | "max_repairs" | "gc_keep_window"
+                    ) && value.as_u64().is_some_and(|v| v > u64::from(u32::MAX))))
+            {
+                return Err(format!("invalid {key}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn list_modules(tc: &ToolchainStatus) -> Value {
@@ -447,7 +536,12 @@ fn compare_javascript(_: &Value) -> Result<Value, String> {
     Err("this build has no `js` module (cargo feature `js`)".into())
 }
 
-fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpServerState) -> Value {
+fn dispatch_tool(
+    name: &str,
+    args: &Value,
+    default_db: &Path,
+    state: &mut McpServerState,
+) -> Result<Value, String> {
     let allow_unsandboxed = args
         .get("allow_unsandboxed")
         .and_then(Value::as_bool)
@@ -459,24 +553,24 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
             .unwrap_or_else(|| default_db.to_path_buf())
     };
 
-    match name {
-        "redforge_doctor" => serde_json::to_value(state.toolchain()).unwrap_or(json!({})),
+    Ok(match name {
+        "redforge_doctor" => serde_json::to_value(state.toolchain()).map_err(|e| e.to_string())?,
         "redforge_modules" => list_modules(&state.toolchain()),
-        "redforge_setup" => setup(args, state).unwrap_or_else(|e| json!({ "error": e })),
-        "redforge_compare_javascript" => {
-            compare_javascript(args).unwrap_or_else(|e| json!({ "error": e }))
-        }
+        "redforge_setup" => setup(args, state)?,
+        "redforge_compare_javascript" => compare_javascript(args)?,
         "redforge_query_memory" => {
             let db = resolve_db(args);
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
-            match EvolutionaryMemory::open(&db) {
-                Ok(mem) => json!({
-                    "db_path": db,
-                    "verified_rules": mem.top_rules(limit).unwrap_or_default(),
-                    "dead_ends": mem.recent_dead_ends(limit).unwrap_or_default()
-                }),
-                Err(e) => json!({ "error": e.to_string() }),
+            if matches!(db.try_exists(), Ok(false)) {
+                return Ok(json!({
+                    "db_path": db, "verified_rules": [], "dead_ends": [],
+                    "note": "This memory does not exist yet. The first run creates it."
+                }));
             }
+            let mem = EvolutionaryMemory::open_read_only(&db).map_err(|e| e.to_string())?;
+            let rules = mem.top_rules(limit).map_err(|e| e.to_string())?;
+            let dead_ends = mem.recent_dead_ends(limit).map_err(|e| e.to_string())?;
+            json!({ "db_path": db, "verified_rules": rules, "dead_ends": dead_ends })
         }
         "redforge_record_rule" => {
             let db = resolve_db(args);
@@ -510,25 +604,25 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0);
 
-            match EvolutionaryMemory::open(&db).and_then(|m| {
-                m.record_hint(
-                    target_name,
-                    from_lang,
-                    to_lang,
-                    strategy,
-                    hypothesis,
-                    score_delta,
-                    lat_pct,
-                    rss_pct,
-                )
-            }) {
-                Ok(()) => json!({ "ok": true, "status": "hint", "db_path": db }),
-                Err(e) => json!({ "error": e.to_string() }),
-            }
+            EvolutionaryMemory::open(&db)
+                .and_then(|m| {
+                    m.record_hint(
+                        target_name,
+                        from_lang,
+                        to_lang,
+                        strategy,
+                        hypothesis,
+                        score_delta,
+                        lat_pct,
+                        rss_pct,
+                    )
+                })
+                .map_err(|e| e.to_string())?;
+            json!({ "ok": true, "status": "hint", "db_path": db })
         }
         "redforge_run_evolve" => {
             let Some(target_path) = args.get("target_path").and_then(Value::as_str) else {
-                return json!({ "error": "missing target_path" });
+                return Err("missing target_path".into());
             };
             let target = PathBuf::from(target_path);
             let target_name = args
@@ -630,24 +724,20 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 weights: ScoreWeights::default(),
             };
             let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
-            match run_evolution_with_policy(
+            let outcome = run_evolution_with_policy(
                 &cfg,
                 &ai_cfg,
                 Default::default(),
                 |_| {},
                 allow_unsandboxed,
-            ) {
-                Ok(outcome) => {
-                    let mut result = serde_json::to_value(outcome).unwrap_or(json!({}));
-                    result["dry_run"] = dry_run.into();
-                    result
-                }
-                Err(e) => json!({ "error": e }),
-            }
+            )?;
+            let mut result = serde_json::to_value(outcome).map_err(|e| e.to_string())?;
+            result["dry_run"] = dry_run.into();
+            result
         }
         "redforge_run_arena" => {
             let Some(target_path) = args.get("target_path").and_then(Value::as_str) else {
-                return json!({ "error": "missing target_path" });
+                return Err("missing target_path".into());
             };
             let target = PathBuf::from(target_path);
             let target_name = args
@@ -732,17 +822,9 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 weights: ScoreWeights::default(),
             };
             let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
-            match run_arena_with_policy(&arena_cfg, &ai_cfg, &[], allow_unsandboxed) {
-                Ok(report) => {
-                    let markdown = report.to_markdown();
-                    json!({
-                        "report": report,
-                        "markdown": markdown,
-                        "dry_run": dry_run
-                    })
-                }
-                Err(e) => json!({ "error": e }),
-            }
+            let report = run_arena_with_policy(&arena_cfg, &ai_cfg, &[], allow_unsandboxed)?;
+            let markdown = report.to_markdown();
+            json!({ "report": report, "markdown": markdown, "dry_run": dry_run })
         }
         "redforge_clean_workspace" => {
             let workdir = args
@@ -755,7 +837,10 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             let rep = clean_workspace(&workdir, keep_shared_cache);
-            serde_json::to_value(rep).unwrap_or(json!({}))
+            if let Some(warning) = rep.warning {
+                return Err(warning);
+            }
+            serde_json::to_value(rep).map_err(|e| e.to_string())?
         }
         "redforge_ingest_reviews" => {
             let db = resolve_db(args);
@@ -790,14 +875,11 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
             } else {
                 Err("provide `reviews_json`, `file_path`, or (`repo` + `pr_number`)".into())
             };
-            match res {
-                Ok(rep) => serde_json::to_value(rep).unwrap_or(json!({})),
-                Err(e) => json!({ "error": e }),
-            }
+            serde_json::to_value(res?).map_err(|e| e.to_string())?
         }
         "redforge_gate25_sweep" => {
             let Some(src_path) = args.get("source_path").and_then(Value::as_str) else {
-                return json!({ "error": "missing source_path" });
+                return Err("missing source_path".into());
             };
             let target_name = args
                 .get("target_name")
@@ -856,20 +938,16 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 weights: ScoreWeights::default(),
                 enable_pgo,
             };
-            match redforge_core::gate25::run_gate25_sweep(&cfg) {
-                Ok(report) => {
-                    let markdown = report.to_markdown();
-                    json!({ "report": report, "markdown": markdown })
-                }
-                Err(e) => json!({ "error": e }),
-            }
+            let report = redforge_core::gate25::run_gate25_sweep(&cfg)?;
+            let markdown = report.to_markdown();
+            json!({ "report": report, "markdown": markdown })
         }
         "redforge_evaluate_candidate" => {
             let Some(base_path) = args.get("baseline_path").and_then(Value::as_str) else {
-                return json!({ "error": "missing baseline_path" });
+                return Err("missing baseline_path".into());
             };
             let Some(code) = args.get("candidate_code").and_then(Value::as_str) else {
-                return json!({ "error": "missing candidate_code" });
+                return Err("missing candidate_code".into());
             };
             let tc = state.toolchain();
             let lang = args
@@ -882,7 +960,7 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 .and_then(Value::as_str)
                 .and_then(Backend::from_str_opt)
                 .filter(|b| b.is_compatible_with(lang))
-                .unwrap_or_else(|| adapter_for(lang).default_backend(&tc));
+                .ok_or("backend incompatible with language")?;
             let target_name = args
                 .get("target_name")
                 .and_then(Value::as_str)
@@ -921,28 +999,23 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 source_code: code.to_string(),
             };
             if let Err(err) = validate_candidate(&proposal, allow_unsafe) {
-                return json!({
+                return Ok(json!({
                     "error": format!("candidate rejected by contract validator: {err}"),
                     "contract_violation": true
-                });
+                }));
             }
 
-            if !allow_unsafe
-                && let Err(error) = redforge_core::sandbox::sandbox_status().require_for_candidate(
+            if !allow_unsafe {
+                redforge_core::sandbox::sandbox_status().require_for_candidate(
                     redforge_core::contract::SecurityProfile::Strict,
                     allow_unsandboxed,
-                )
-            {
-                return json!({ "error": error });
+                )?;
             }
+            let base_src = std::fs::read_to_string(base_path)
+                .map_err(|e| format!("read baseline failed: {e}"))?;
             let ws = PathBuf::from(".redforge_mcp_tmp");
-            if let Err(err) = redforge_core::compiler::init_workspace(&ws) {
-                return json!({ "error": format!("workspace error: {err}") });
-            }
-            let base_src = match std::fs::read_to_string(base_path) {
-                Ok(s) => s,
-                Err(e) => return json!({ "error": format!("read baseline failed: {e}") }),
-            };
+            redforge_core::compiler::init_workspace(&ws)
+                .map_err(|err| format!("workspace error: {err}"))?;
             let base_hash = sha256_hex(base_src.as_bytes());
             let custom_corpus_dir = args
                 .get("corpus_dir")
@@ -955,66 +1028,58 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 custom_corpus_dir.is_some(),
             );
             // A directory can change between calls, even at the same path.
-            let oracle_cached = if custom_corpus_dir.is_none()
-                && state.oracle_cache.contains_key(&cache_key)
-            {
-                state.cache_hits += 1;
-                true
-            } else {
-                let corpus = match Corpus::generate(&CorpusConfig {
-                    custom_corpus_dir,
-                    ..Default::default()
-                }) {
-                    Ok(corpus) => corpus,
-                    Err(error) => return json!({ "error": error }),
-                };
-                let base_lang = Language::from_path(Path::new(base_path));
-                let base_backend = adapter_for(base_lang).default_backend(&tc);
-                let base_dir = ws.join(format!("baseline_{}", &base_hash[..12]));
-                let base_art = match compile_candidate_with_toolchain(
-                    &base_dir,
-                    "mcp_baseline",
-                    base_lang,
-                    base_backend,
-                    &base_src,
-                    &tc,
-                    allow_unsafe,
-                ) {
-                    Ok(a) => a,
-                    Err(e) => return json!({ "error": format!("baseline compile failed: {e}") }),
-                };
-
-                let oracle = match BaselineOracle::establish_with_scale(
-                    &base_art.binary_path,
-                    Some(&base_art.work_dir),
-                    base_lang,
-                    base_art.binary_bytes,
-                    &corpus,
-                    1,
-                    5,
-                    15_000,
-                    bench_scale,
-                ) {
-                    Ok(o) => o,
-                    Err(e) => return json!({ "error": format!("oracle failed: {e}") }),
-                };
-                state.oracle_cache.insert(
-                    cache_key.clone(),
-                    CachedOracle {
+            let oracle_cached =
+                if custom_corpus_dir.is_none() && state.oracle_cache.contains_key(&cache_key) {
+                    state.cache_hits += 1;
+                    true
+                } else {
+                    let corpus = Corpus::generate(&CorpusConfig {
+                        custom_corpus_dir,
+                        ..Default::default()
+                    })?;
+                    let base_lang = Language::from_path(Path::new(base_path));
+                    let base_backend = adapter_for(base_lang).default_backend(&tc);
+                    let base_dir = ws.join(format!("baseline_{}", &base_hash[..12]));
+                    let base_art = compile_candidate_with_toolchain(
+                        &base_dir,
+                        "mcp_baseline",
                         base_lang,
-                        corpus,
-                        oracle,
-                    },
-                );
-                false
-            };
+                        base_backend,
+                        &base_src,
+                        &tc,
+                        allow_unsafe,
+                    )
+                    .map_err(|e| format!("baseline compile failed: {e}"))?;
+
+                    let oracle = BaselineOracle::establish_with_scale(
+                        &base_art.binary_path,
+                        Some(&base_art.work_dir),
+                        base_lang,
+                        base_art.binary_bytes,
+                        &corpus,
+                        1,
+                        5,
+                        15_000,
+                        bench_scale,
+                    )
+                    .map_err(|e| format!("oracle failed: {e}"))?;
+                    state.oracle_cache.insert(
+                        cache_key.clone(),
+                        CachedOracle {
+                            base_lang,
+                            corpus,
+                            oracle,
+                        },
+                    );
+                    false
+                };
 
             let Some(cached) = state.oracle_cache.get(&cache_key) else {
-                return json!({ "error": "internal oracle cache error" });
+                return Err("internal oracle cache error".into());
             };
 
             let mem_opt = if record_memory {
-                EvolutionaryMemory::open(&db).ok()
+                Some(EvolutionaryMemory::open(&db).map_err(|e| e.to_string())?)
             } else {
                 None
             };
@@ -1035,11 +1100,14 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 Err(e) => {
                     let _ = std::fs::remove_dir_all(&cand_dir);
                     let msg = format!("candidate compile failed: {e}");
-                    if let Some(mem) = &mem_opt {
-                        let _ =
-                            mem.record_dead_end(target_name, lang.as_str(), strategy, &msg, None);
+                    if !matches!(e, redforge_core::compiler::CompileError::BuildFailed { .. }) {
+                        return Err(msg);
                     }
-                    return json!({ "error": msg, "persisted_to_memory": mem_opt.is_some() });
+                    if let Some(mem) = &mem_opt {
+                        mem.record_dead_end(target_name, lang.as_str(), strategy, &msg, None)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    return Ok(json!({ "error": msg, "persisted_to_memory": mem_opt.is_some() }));
                 }
             };
 
@@ -1065,16 +1133,17 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
             let _ = std::fs::remove_dir_all(&cand_dir);
 
             let mut persisted = false;
-            if let Some(mem) = &mem_opt
-                && let Ok(run_id) = mem.start_run(
-                    target_name,
-                    &cached.oracle.expected_sha256,
-                    cached.oracle.baseline_telemetry.median_ms,
-                    cached.oracle.baseline_telemetry.hw.peak_rss_kb,
-                    cached.oracle.baseline_telemetry.binary_bytes,
-                )
-            {
-                let _ = mem.record_candidate(
+            if let Some(mem) = &mem_opt {
+                let run_id = mem
+                    .start_run(
+                        target_name,
+                        &cached.oracle.expected_sha256,
+                        cached.oracle.baseline_telemetry.median_ms,
+                        cached.oracle.baseline_telemetry.hw.peak_rss_kb,
+                        cached.oracle.baseline_telemetry.binary_bytes,
+                    )
+                    .map_err(|e| e.to_string())?;
+                mem.record_candidate(
                     run_id,
                     1,
                     "MCP",
@@ -1087,19 +1156,11 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                     report.telemetry.as_ref().map(|t| t.hw.peak_rss_kb),
                     report.telemetry.as_ref().map(|t| t.binary_bytes),
                     code,
-                );
+                )
+                .map_err(|e| e.to_string())?;
                 if !report.gate1.passed {
-                    let _ = mem.record_dead_end(
-                        target_name,
-                        lang.as_str(),
-                        strategy,
-                        report
-                            .gate1
-                            .failure_reason
-                            .as_deref()
-                            .unwrap_or("gate1 failed"),
-                        report.gate1.shrunk_counterexample_hex.as_deref(),
-                    );
+                    mem.record_gate_failure(target_name, lang.as_str(), strategy, &report.gate1)
+                        .map_err(|e| e.to_string())?;
                 } else if report.score_delta > 0.0
                     && let Some(tel) = &report.telemetry
                 {
@@ -1120,7 +1181,7 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                     } else {
                         0.0
                     };
-                    let _ = mem.record_hint(
+                    mem.record_hint(
                         target_name,
                         cached.base_lang.as_str(),
                         lang.as_str(),
@@ -1129,7 +1190,8 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                         report.score_delta,
                         lat_pct,
                         rss_pct,
-                    );
+                    )
+                    .map_err(|e| e.to_string())?;
                 }
                 persisted = true;
             }
@@ -1146,6 +1208,6 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 "report": report
             })
         }
-        _ => json!({ "error": format!("unknown tool: {name}") }),
-    }
+        _ => return Err(format!("unknown tool: {name}")),
+    })
 }

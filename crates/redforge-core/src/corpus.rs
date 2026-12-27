@@ -86,7 +86,9 @@ pub struct Corpus {
     pub seed: u64,
     pub frames: Vec<Vec<u8>>,
     pub custom_count: usize,
+    boundary_start: usize,
     property_start: usize,
+    excluded: HashSet<[u8; 32]>,
     fuzz_start: usize,
 }
 
@@ -97,7 +99,9 @@ impl Corpus {
             seed,
             frames,
             custom_count: count,
+            boundary_start: count,
             property_start: count,
+            excluded: HashSet::new(),
             fuzz_start: count,
         }
     }
@@ -118,24 +122,11 @@ impl Corpus {
         } else {
             Vec::new()
         };
-        frames.reserve(32 + cfg.property_cases + cfg.fuzz_cases);
+        let mut seen = HashSet::new();
+        frames.retain(|f| seen.insert(frame_key(f)));
         let custom_count = frames.len();
 
-        // 1. Mandatory boundary & adversarial edge cases
-        frames.push(Vec::new()); // empty
-        frames.push(vec![0u8]); // single zero
-        frames.push(vec![0xFFu8]); // single max byte
-        frames.push(vec![b'\n'; 64]); // newline flood
-        frames.push(vec![b';'; 64]); // delimiter flood
-        frames.push(vec![b' '; 128]); // whitespace flood
-        frames.push(vec![0u8; 256]); // null block
-        frames.push(vec![0xFFu8; 256]); // 0xFF block
-        frames.push((0u8..=255u8).collect()); // full byte alphabet
-        frames.push(b"key=val;dup=1;dup=2;empty=;trailing=;\n".to_vec());
-        frames.push(b"overflow=18446744073709551615;overflow2=99999999999999999999999;\n".to_vec());
-        frames.push(b"=no_key;valid=42;bad_digits=42a;zero=0;\n".to_vec());
-
-        // 1b. Optional adversarial security & stress probes (Unicode/bidi/ANSI, paths, sparse huge IDs)
+        // 1. Optional adversarial security & stress probes (Unicode/bidi/ANSI, paths, sparse huge IDs)
         if matches!(cfg.profile, CorpusProfile::Security | CorpusProfile::Stress) {
             // Unicode bidi overrides, zero-width, BOM, C1 CSI, Unicode Tags & Variation Selectors
             frames.push(
@@ -170,9 +161,28 @@ impl Corpus {
             frames.push(large);
         }
 
+        // Charge extra boundaries to the existing budget, taking fuzz slots first.
+        let total = frames
+            .len()
+            .checked_add(12)
+            .and_then(|n| n.checked_add(cfg.property_cases))
+            .and_then(|n| n.checked_add(cfg.fuzz_cases))
+            .ok_or("corpus frame count overflow")?;
+        let probes = frames.split_off(custom_count);
+        frames.extend(probes.into_iter().filter(|f| seen.insert(frame_key(f))));
+        let boundary_start = frames.len();
+        frames.extend(
+            boundaries()
+                .into_iter()
+                .filter(|f| seen.insert(frame_key(f)))
+                .take(total - boundary_start),
+        );
+
         // 2. Structured property-based cases
         let property_start = frames.len();
-        for i in 0..cfg.property_cases {
+        let property_end = property_start.saturating_add(cfg.property_cases).min(total);
+        while frames.len() < property_end {
+            let i = frames.len() - property_start;
             let record_count = 1 + rng.next_usize(64);
             let mut buf = Vec::with_capacity(record_count * 24);
             for r in 0..record_count {
@@ -186,14 +196,18 @@ impl Corpus {
                 push_u64_ascii(&mut buf, val);
                 buf.push(if rng.next_usize(4) == 0 { b'\n' } else { b';' });
             }
-            frames.push(buf);
+            if seen.insert(frame_key(&buf)) {
+                frames.push(buf);
+            }
         }
 
-        // 3. Adversarial fuzzing cases (arbitrary binary + bit-flipped structured mutations)
+        // 3. Keep mutations independent of probes the baseline may reject.
         let fuzz_start = frames.len();
-        for idx in 0..cfg.fuzz_cases {
-            if idx % 3 == 0 && !frames.is_empty() {
-                let base_idx = rng.next_usize(frames.len());
+        let mut collisions = 0;
+        while frames.len() < total {
+            let idx = frames.len() - fuzz_start;
+            let frame = if idx.is_multiple_of(3) && fuzz_start > property_start {
+                let base_idx = property_start + rng.next_usize(fuzz_start - property_start);
                 let mut mutated = frames[base_idx].clone();
                 if !mutated.is_empty() {
                     let flips = 1 + rng.next_usize(8);
@@ -202,7 +216,7 @@ impl Corpus {
                         mutated[pos] ^= 1u8 << (rng.next_usize(8) as u8);
                     }
                 }
-                frames.push(mutated);
+                mutated
             } else {
                 let len = 1 + rng.next_usize(cfg.max_payload_bytes.max(2));
                 let mut buf = vec![0u8; len];
@@ -213,7 +227,18 @@ impl Corpus {
                     buf[offset..offset + take].copy_from_slice(&word[..take]);
                     offset += take;
                 }
-                frames.push(buf);
+                buf
+            };
+            if seen.insert(frame_key(&frame)) {
+                frames.push(frame);
+                collisions = 0;
+            } else {
+                collisions += 1;
+                if collisions == 256 {
+                    return Err(
+                        "cannot generate enough distinct fuzz inputs within the size limit".into(),
+                    );
+                }
             }
         }
 
@@ -221,9 +246,55 @@ impl Corpus {
             seed: cfg.seed,
             frames,
             custom_count,
+            boundary_start,
+            excluded: HashSet::new(),
             property_start,
             fuzz_start,
         })
+    }
+
+    pub(crate) fn has_boundaries(&self) -> bool {
+        self.boundary_start < self.property_start
+    }
+
+    pub(crate) fn without_boundaries(&self) -> Option<Self> {
+        if self.boundary_start == self.property_start {
+            return None;
+        }
+        let mut corpus = self.clone();
+        let mut seen: HashSet<_> = self.frames.iter().map(|f| frame_key(f)).collect();
+        seen.extend(&self.excluded);
+        let mut rng = SplitMix64::new(self.seed);
+        for frame in &mut corpus.frames[self.boundary_start..self.property_start] {
+            loop {
+                let replacement = format!("value={}\n", rng.next_u64()).into_bytes();
+                if seen.insert(frame_key(&replacement)) {
+                    *frame = replacement;
+                    break;
+                }
+            }
+        }
+        Some(corpus)
+    }
+
+    pub(crate) fn for_duel(cfg: &CorpusConfig, seed: u64) -> Result<Self, String> {
+        let search = Self::generate(cfg)?;
+        let mut duel = Self::generate(&CorpusConfig {
+            seed,
+            ..cfg.clone()
+        })?;
+        duel.excluded
+            .extend(search.frames.iter().map(|f| frame_key(f)));
+        if let Some(fallback) = search.without_boundaries() {
+            duel.excluded
+                .extend(fallback.frames.iter().map(|f| frame_key(f)));
+        }
+        let mut seen = duel.excluded.clone();
+        let mut rng = SplitMix64::new(seed);
+        for frame in &mut duel.frames {
+            make_unique(frame, &mut seen, &mut rng);
+        }
+        Ok(duel)
     }
 
     /// Reuse the length distribution even when a single custom example dominates the corpus.
@@ -232,7 +303,7 @@ impl Corpus {
             return self.encode_wire();
         }
         let mut seeds = SplitMix64::new(self.seed);
-        let mut seen = HashSet::new();
+        let mut seen = self.excluded.clone();
         let base_bytes: usize = self.frames.iter().map(|f| 4 + f.len()).sum();
         let mut wire = Vec::with_capacity(base_bytes);
         let mut frame = Vec::new();
@@ -256,17 +327,7 @@ impl Corpus {
                         mutate_example(&mut frame, &mut rng);
                     }
                 }
-                // Fuzz flips can cancel out, and two input files may have identical contents.
-                let mut retries = 0;
-                while frame.len() > 16 && !seen.insert(Sha256::digest(&frame)) {
-                    if retries < 8 {
-                        mutate_example(&mut frame, &mut rng);
-                    } else {
-                        let pos = rng.next_usize(frame.len());
-                        frame[pos] ^= 1 << rng.next_usize(8);
-                    }
-                    retries += 1;
-                }
+                make_unique(&mut frame, &mut seen, &mut rng);
                 wire.extend_from_slice(&(frame.len() as u32).to_le_bytes());
                 wire.extend_from_slice(&frame);
             }
@@ -277,6 +338,93 @@ impl Corpus {
     pub fn encode_wire(&self) -> Vec<u8> {
         encode_frames(&self.frames)
     }
+}
+
+fn frame_key(frame: &[u8]) -> [u8; 32] {
+    Sha256::digest(frame).into()
+}
+
+fn make_unique(frame: &mut Vec<u8>, seen: &mut HashSet<[u8; 32]>, rng: &mut SplitMix64) {
+    let mut retries = 0;
+    while !seen.insert(frame_key(frame)) {
+        if retries < 8 {
+            mutate_example(frame, rng);
+        } else if frame.len() <= 16 {
+            // A short template can exhaust all same-length mutations.
+            frame.push(rng.next_u64() as u8);
+        } else {
+            let pos = rng.next_usize(frame.len());
+            frame[pos] ^= 1 << rng.next_usize(8);
+        }
+        retries += 1;
+    }
+}
+
+fn boundaries() -> Vec<Vec<u8>> {
+    let numbers: &[&[u8]] = &[
+        b"2147483647",
+        b"2147483648",
+        b"-2147483648",
+        b"-2147483649",
+        b"4294967295",
+        b"4294967296",
+        b"9223372036854775807",
+        b"9223372036854775808",
+        b"-9223372036854775808",
+        b"-9223372036854775809",
+        b"18446744073709551615",
+        b"18446744073709551616",
+        b"+2147483647",
+        b"+4294967295",
+        b"+9223372036854775807",
+        b"+18446744073709551615",
+        b"0004294967295",
+        b"00018446744073709551616",
+        b"-0",
+        b"+0",
+        b"-1",
+    ];
+    // Even the smallest budget gets a probe from each family.
+    let mut frames = vec![Vec::new(), vec![0], vec![0xff]];
+    frames.extend((253..=257).map(|len| vec![b'a'; len]));
+    frames.extend([
+        b"\x00\x7f\x80\xff".to_vec(),
+        numbers.join(&b'\n'),
+        "é€🦀\n\nline\r\nline\r".as_bytes().to_vec(),
+        b"\xf0\x9f\xa6".to_vec(),
+        vec![b'\n'; 64],         // newline flood
+        vec![b';'; 64],          // delimiter flood
+        vec![b' '; 128],         // whitespace flood
+        vec![0u8; 256],          // null block
+        vec![0xFFu8; 256],       // 0xFF block
+        (0u8..=255u8).collect(), // full byte alphabet
+        b"key=val;dup=1;dup=2;empty=;trailing=;\n".to_vec(),
+        b"overflow=18446744073709551615;overflow2=99999999999999999999999;\n".to_vec(),
+        b"=no_key;valid=42;bad_digits=42a;zero=0;\n".to_vec(),
+    ]);
+    for len in [7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129] {
+        frames.push(vec![b'a'; len]);
+    }
+    frames.extend(numbers.iter().map(|n| n.to_vec()));
+    for bytes in [
+        b"\x7f".as_slice(),
+        b"\x80",
+        b"\n",
+        b"\r",
+        b"\r\n",
+        b"line\n",
+        b"line\r\n",
+        b"line\r",
+        b"line",
+        b"\n\n",
+        b"\r\n\r\n",
+        "é€🦀".as_bytes(),
+        b"\xc3(",
+        b"\xc0\x80",
+    ] {
+        frames.push(bytes.to_vec());
+    }
+    frames
 }
 
 #[inline(always)]
@@ -393,15 +541,25 @@ pub fn decode_frames(raw: &[u8]) -> Result<Vec<Vec<u8>>, String> {
 
 /// Delta-debugging style shrinker: reduces a failing payload to the minimal failing byte slice
 /// using a single reusable scratch buffer (zero per-probe allocations).
-pub fn shrink_failing_input<F>(mut failing: Vec<u8>, mut still_fails: F) -> Vec<u8>
+pub fn shrink_failing_input<F>(failing: Vec<u8>, mut still_fails: F) -> Vec<u8>
 where
     F: FnMut(&[u8]) -> bool,
 {
+    shrink_chunks(failing, |bytes| Some(still_fails(bytes)))
+}
+
+/// A missing verdict stops reduction as soon as the probe budget is spent.
+pub(crate) fn shrink_chunks<T: Copy>(
+    mut failing: Vec<T>,
+    mut still_fails: impl FnMut(&[T]) -> Option<bool>,
+) -> Vec<T> {
     if failing.is_empty() {
         return failing;
     }
-    if still_fails(&[]) {
-        return Vec::new();
+    match still_fails(&[]) {
+        Some(true) => return Vec::new(),
+        None => return failing,
+        Some(false) => {}
     }
     let mut candidate = Vec::with_capacity(failing.len());
     let mut chunk_size = (failing.len() / 2).max(1);
@@ -413,7 +571,10 @@ where
             candidate.clear();
             candidate.extend_from_slice(&failing[..i]);
             candidate.extend_from_slice(&failing[end..]);
-            if still_fails(&candidate) {
+            let Some(diverges) = still_fails(&candidate) else {
+                return failing;
+            };
+            if diverges {
                 failing.clear();
                 failing.extend_from_slice(&candidate);
                 reduced = true;
@@ -434,6 +595,76 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boundaries_fit_the_budget_and_duels_are_disjoint() {
+        let dir = std::env::temp_dir().join(format!("rf_edges_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a"), b"-0").unwrap();
+        fs::write(dir.join("b"), b"-0").unwrap();
+        let cfg = CorpusConfig {
+            profile: CorpusProfile::Security,
+            custom_corpus_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        let search = Corpus::generate(&cfg).unwrap();
+        assert_eq!(search.frames, Corpus::generate(&cfg).unwrap().frames);
+        let duel = Corpus::for_duel(&cfg, cfg.seed).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(search.custom_count, 1);
+        assert_eq!(search.frames[0], b"-0");
+        let seen: HashSet<_> = search.frames.iter().map(Vec::as_slice).collect();
+        assert_eq!(seen.len(), 496 + 1);
+        assert_eq!(seen.len(), search.frames.len());
+        for len in [
+            0, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 253, 254, 255, 256, 257,
+        ] {
+            assert!(seen.contains(vec![b'a'; len].as_slice()));
+        }
+        for bytes in [
+            b"\x00".as_slice(),
+            b"\x7f",
+            b"\x80",
+            b"\xff",
+            b"2147483648",
+            b"4294967296",
+            b"-9223372036854775809",
+            b"18446744073709551616",
+            b"+2147483647",
+            b"0004294967295",
+            b"line",
+            b"line\n",
+            b"line\r",
+            b"line\r\n",
+            b"\n\n",
+            "é€🦀".as_bytes(),
+            b"\xc3(",
+        ] {
+            assert!(seen.contains(bytes));
+        }
+        let wire = duel.scaled_wire(2);
+        assert!(
+            decode_frame_slices(&wire)
+                .unwrap()
+                .iter()
+                .all(|f| !seen.contains(f))
+        );
+        let tiny = Corpus::generate(&CorpusConfig {
+            property_cases: 4,
+            fuzz_cases: 4,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(tiny.frames.len(), 20);
+        let minimum = Corpus::generate(&CorpusConfig {
+            property_cases: 0,
+            fuzz_cases: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(minimum.frames.len(), 12);
+        assert!(minimum.frames.contains(&vec![b'a'; 255]));
+    }
 
     #[test]
     fn scaled_frames_are_unique_reproducible_and_keep_custom_shapes() {

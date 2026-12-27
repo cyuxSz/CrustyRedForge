@@ -523,6 +523,94 @@ pub fn main() !void {
 }
 
 #[test]
+fn stateful_counterexamples_replay_in_order() {
+    let Some(bench) = EchoBench::new("shrink_state") else {
+        return;
+    };
+    let source = C_ECHO.replace(
+        "@EDIT@",
+        "
+        static int armed;
+        if (armed && n && memchr(p, 'Z', n)) p[0] ^= 1;
+        if (n && memchr(p, 'p', n)) armed = 1;
+    ",
+    );
+    let art = compile(
+        &bench.dir.0,
+        "stateful",
+        Language::C,
+        &source,
+        &bench.tc,
+        false,
+    );
+    let result =
+        bench
+            .oracle
+            .verify_gate1_with_policy(art.gate1_binary(), &bench.corpus, Language::C, true);
+    assert!(!result.passed);
+    assert!(result.shrunk_counterexample_hex.is_none());
+    let sequence = result.shrunk_counterexample_sequence_hex.unwrap();
+    assert_eq!(sequence, ["70", "5a"]);
+    let frames: Vec<_> = sequence.iter().map(|s| hex::decode(s).unwrap()).collect();
+    let check = |frames: &[Vec<u8>]| {
+        let input = encode_frames(frames);
+        let output = run_binary_once_with_policy(
+            art.gate1_binary(),
+            &input,
+            10_000,
+            RunPolicy::for_gate1(Language::C, true),
+        )
+        .unwrap();
+        output.stdout != input
+    };
+    assert!(check(&frames));
+    assert!(!check(&frames[..1]));
+    assert!(!check(&frames[1..]));
+}
+
+#[test]
+fn generated_boundaries_can_be_replaced_but_user_inputs_cannot() {
+    let Some(bench) = EchoBench::new("baseline_edge") else {
+        return;
+    };
+    let source = C_ECHO.replace(
+        "@EDIT@",
+        "if (n == 254 && p[0] == 'a') { free(p); return 2; }",
+    );
+    let art = compile(
+        &bench.dir.0,
+        "original",
+        Language::C,
+        &source,
+        &bench.tc,
+        true,
+    );
+    let establish = |inputs: &Corpus| {
+        BaselineOracle::establish(
+            &art.binary_path,
+            None,
+            Language::C,
+            art.binary_bytes,
+            inputs,
+            0,
+            1,
+            10_000,
+        )
+    };
+    let generated = Corpus::generate(&CorpusConfig {
+        property_cases: 4,
+        fuzz_cases: 4,
+        ..Default::default()
+    })
+    .unwrap();
+    let oracle = establish(&generated).unwrap();
+    assert_eq!(oracle.expected_frames.len(), generated.frames.len());
+    assert!(!oracle.expected_frames.contains(&vec![b'a'; 254]));
+    assert!(oracle.verify_gate1(&art.binary_path, &generated).passed);
+    assert!(establish(&Corpus::from_frames(7, vec![vec![b'a'; 254]])).is_err());
+}
+
+#[test]
 fn the_counterexample_of_a_sanitizer_build_is_a_real_one() {
     let Some(bench) = EchoBench::new("shrink_asan") else {
         return;
@@ -534,6 +622,7 @@ fn the_counterexample_of_a_sanitizer_build_is_a_real_one() {
     );
     assert!(!result.passed);
     assert_eq!(result.shrunk_counterexample_hex.as_deref(), Some("5a"));
+    assert!(result.shrunk_counterexample_sequence_hex.is_none());
 }
 
 #[test]

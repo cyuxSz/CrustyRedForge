@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased
+- Search corpora cover byte, length, integer, line ending and UTF-8 boundaries within the existing frame budget. Duels exclude search inputs and incompatible generated boundaries have a deterministic fallback.
+- Gate 1 reduces and replays stateful counterexamples under time, execution and output limits, preserving single-frame hex and storing sequences separately in JSON and SQLite.
+- Divergence feedback reports zero-based frame and payload or header offsets plus validated hexadecimal bytes or end-of-stream markers.
+- MCP advertises tool annotations and marks execution errors with `isError` while returning candidate rejections as ordinary results.
 - An explicit dry run selects built-in examples even when a batch file is supplied.
 - C and C++ reject restricted identifiers even as pointers and limit includes to listed standard headers.
 - Rust rejects macro substitutions that hide paths, invocations or attributes, sensitive macro arguments and external crate declarations.

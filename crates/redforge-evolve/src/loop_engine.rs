@@ -863,16 +863,11 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
             );
 
             if !report.gate1.passed {
-                let _ = memory.record_dead_end(
+                let _ = memory.record_gate_failure(
                     &cfg.target_name,
                     prep.proposal.language.as_str(),
                     &prep.proposal.strategy,
-                    report
-                        .gate1
-                        .failure_reason
-                        .as_deref()
-                        .unwrap_or("gate1 failed"),
-                    report.gate1.shrunk_counterexample_hex.as_deref(),
+                    &report.gate1,
                 );
             } else if let Some(tel) = &report.telemetry {
                 if report.score_delta > prev_best_score {

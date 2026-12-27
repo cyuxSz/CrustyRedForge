@@ -188,10 +188,7 @@ impl DuelGround {
         timeout_ms: u64,
         seed: u64,
     ) -> Result<Self, String> {
-        let corpus = Corpus::generate(&CorpusConfig {
-            seed,
-            ..cfg.clone()
-        })?;
+        let corpus = Corpus::for_duel(cfg, seed)?;
         let mut oracle =
             BaselineOracle::establish(baseline_bin, None, language, 0, &corpus, 0, 1, timeout_ms)?;
         if fits_large_run(oracle.baseline_telemetry.median_ms, timeout_ms) {

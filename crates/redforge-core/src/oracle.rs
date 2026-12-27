@@ -1,9 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::contract::Language;
-use crate::corpus::{
-    Corpus, decode_frame_slices, decode_frames, encode_frames, shrink_failing_input,
-};
+use crate::corpus::{Corpus, decode_frame_slices, decode_frames, shrink_chunks};
 use crate::profiler::{
     HardwareProfile, TempInputFile, collect_hardware_profile, collect_hardware_profile_with_file,
 };
@@ -13,6 +11,7 @@ use crate::supervisor::{Limits, StdinSource, run_supervised};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScoreWeights {
@@ -40,6 +39,8 @@ pub struct Gate1Result {
     pub frames_checked: usize,
     pub failure_reason: Option<String>,
     pub shrunk_counterexample_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shrunk_counterexample_sequence_hex: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,7 +75,8 @@ pub struct BaselineOracle {
     pub timeout_ms: u64,
     /// Optional Gate 2 corpus multiplier (>1 scales stream work above `execve` startup noise).
     pub bench_scale: usize,
-    gate1_wire: Vec<u8>,
+    pub(crate) gate1_wire: Vec<u8>,
+    replaced_boundaries: bool,
     bench_wire: Vec<u8>,
     expected_bench_sha256: String,
     expected_bench_len: usize,
@@ -156,17 +158,62 @@ fn run_isolated(
     })
 }
 
-fn mismatch(expected: &[u8], actual: &[u8]) -> String {
-    let offset = expected
+fn frame_position(mut wire: &[u8], mut offset: usize) -> Option<(usize, &'static str, usize)> {
+    let mut frame = 0;
+    while !wire.is_empty() {
+        let len = u32::from_le_bytes(wire.get(..4)?.try_into().ok()?) as usize;
+        let size = len.checked_add(4)?;
+        let rest = wire.get(size..)?;
+        if offset < 4 {
+            return Some((frame, "header_offset", offset));
+        }
+        if offset < size {
+            return Some((frame, "frame_offset", offset - 4));
+        }
+        offset -= size;
+        wire = rest;
+        frame += 1;
+    }
+    None
+}
+
+fn first_difference(expected: &[u8], actual: &[u8]) -> usize {
+    expected
         .iter()
         .zip(actual)
         .position(|(a, b)| a != b)
-        .unwrap_or_else(|| expected.len().min(actual.len()));
-    format!(
-        "bit-for-bit divergence: offset={offset} expected_len={} actual_len={}",
+        .unwrap_or_else(|| expected.len().min(actual.len()))
+}
+
+fn mismatch(expected: &[u8], actual: &[u8]) -> String {
+    let offset = first_difference(expected, actual);
+    let byte = |data: &[u8]| {
+        data.get(offset)
+            .map_or_else(|| "end".into(), |b| format!("{b:02x}"))
+    };
+    let mut reason = format!(
+        "bit-for-bit divergence: offset={offset} expected_len={} actual_len={} expected_byte={} actual_byte={}",
         expected.len(),
-        actual.len()
-    )
+        actual.len(),
+        byte(expected),
+        byte(actual)
+    );
+    if let Some((frame, field, pos)) =
+        frame_position(expected, offset).or_else(|| frame_position(actual, offset))
+    {
+        reason.push_str(&format!(" frame={frame} {field}={pos}"));
+    }
+    reason
+}
+
+fn feedback_byte(value: &str) -> Option<String> {
+    if value == "end" {
+        return Some("end".into());
+    }
+    if value.len() != 2 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("{:02x}", u8::from_str_radix(value, 16).ok()?))
 }
 
 /// Only reconstruct known fields. Old history rows may contain arbitrary stderr.
@@ -177,18 +224,39 @@ pub fn runtime_feedback(reason: &str) -> String {
     {
         return format!("non-zero exit: {code}");
     }
-    if let Some(fields) = line.strip_prefix("bit-for-bit divergence: offset=")
-        && let Some((offset, lens)) = fields.split_once(" expected_len=")
-        && let Some((expected, actual)) = lens.split_once(" actual_len=")
-        && let (Ok(offset), Ok(expected), Ok(actual)) = (
-            offset.parse::<usize>(),
-            expected.parse::<usize>(),
-            actual.parse::<usize>(),
-        )
-    {
-        return format!(
-            "bit-for-bit divergence: offset={offset} expected_len={expected} actual_len={actual}"
-        );
+    if let Some(fields) = line.strip_prefix("bit-for-bit divergence: ") {
+        let mut parts = fields.split_ascii_whitespace();
+        let number = |field: &str, key: &str| field.strip_prefix(key)?.parse::<usize>().ok();
+        if let (Some(offset), Some(expected), Some(actual)) = (
+            parts.next().and_then(|s| number(s, "offset=")),
+            parts.next().and_then(|s| number(s, "expected_len=")),
+            parts.next().and_then(|s| number(s, "actual_len=")),
+        ) {
+            let mut text = format!(
+                "bit-for-bit divergence: offset={offset} expected_len={expected} actual_len={actual}"
+            );
+            if let Some(exp) = parts
+                .next()
+                .and_then(|s| s.strip_prefix("expected_byte="))
+                .and_then(feedback_byte)
+                && let Some(act) = parts
+                    .next()
+                    .and_then(|s| s.strip_prefix("actual_byte="))
+                    .and_then(feedback_byte)
+            {
+                text.push_str(&format!(" expected_byte={exp} actual_byte={act}"));
+                if let Some(frame) = parts.next().and_then(|s| number(s, "frame="))
+                    && let Some(position) = parts.next()
+                {
+                    if let Some(pos) = number(position, "frame_offset=") {
+                        text.push_str(&format!(" frame={frame} frame_offset={pos}"));
+                    } else if let Some(pos @ 0..=3) = number(position, "header_offset=") {
+                        text.push_str(&format!(" frame={frame} header_offset={pos}"));
+                    }
+                }
+            }
+            return text;
+        }
     }
     for class in [
         "non-zero exit",
@@ -269,9 +337,9 @@ fn benchmark_binary_with_file(
     }
 
     let mut samples = Vec::with_capacity(iterations.max(1));
-    for _ in 0..iterations.max(1) {
+    for iteration in 0..iterations.max(1) {
         let cap = run_once()?;
-        if !last_out.is_empty() && cap.stdout != last_out {
+        if (warmup > 0 || iteration > 0) && cap.stdout != last_out {
             return Err("non-deterministic output detected across repeated runs!".into());
         }
         last_out = cap.stdout;
@@ -388,6 +456,45 @@ impl BaselineOracle {
         timeout_ms: u64,
         bench_scale: usize,
     ) -> Result<Self, String> {
+        let establish = |inputs: &Corpus| {
+            Self::establish_exact(
+                binary_path,
+                work_dir,
+                language,
+                binary_bytes,
+                inputs,
+                warmup,
+                iterations,
+                timeout_ms,
+                bench_scale,
+            )
+        };
+        match establish(corpus) {
+            Err(first) => {
+                let Some(fallback) = corpus.without_boundaries() else {
+                    return Err(first);
+                };
+                let mut oracle = establish(&fallback).map_err(|_| first)?;
+                oracle.replaced_boundaries = true;
+                eprintln!("Baseline rejected generated boundaries. Using replacement inputs.");
+                Ok(oracle)
+            }
+            ok => ok,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn establish_exact(
+        binary_path: &Path,
+        work_dir: Option<&Path>,
+        language: Language,
+        binary_bytes: u64,
+        corpus: &Corpus,
+        warmup: usize,
+        iterations: usize,
+        timeout_ms: u64,
+        bench_scale: usize,
+    ) -> Result<Self, String> {
         let scale = bench_scale.max(1);
         let gate1_wire = corpus.encode_wire();
         let shared_gate1_in = TempInputFile::create(&gate1_wire);
@@ -440,6 +547,15 @@ impl BaselineOracle {
         let expected_bench_sha256 = sha256_hex(&bench_raw);
         let expected_bench_len = bench_raw.len();
         let expected_raw = expected_raw.unwrap_or(bench_raw);
+        // Scaled timings and single-run setups do not check the exact wire twice.
+        if (scale > 1 || (warmup == 0 && iterations <= 1))
+            && corpus.has_boundaries()
+            && run_binary_once_with_policy(binary_path, &gate1_wire, timeout_ms, base_policy)?
+                .stdout
+                != expected_raw
+        {
+            return Err("non-deterministic baseline output".into());
+        }
         let expected_frames = decode_frames(&expected_raw)?;
         if expected_frames.len() != corpus.frames.len() {
             return Err(format!(
@@ -459,6 +575,7 @@ impl BaselineOracle {
             timeout_ms,
             bench_scale: scale,
             gate1_wire,
+            replaced_boundaries: false,
             bench_wire,
             expected_bench_sha256,
             expected_bench_len,
@@ -475,7 +592,11 @@ impl BaselineOracle {
         scale: usize,
     ) -> Result<(), String> {
         let policy = scaled_policy(self.baseline_policy, self.expected_raw.len(), scale)?;
-        let wire = corpus.scaled_wire(scale);
+        let fallback = self
+            .replaced_boundaries
+            .then(|| corpus.without_boundaries())
+            .flatten();
+        let wire = fallback.as_ref().unwrap_or(corpus).scaled_wire(scale);
         let file = TempInputFile::create(&wire);
         let run = match &file {
             Some(tf) => run_binary_once_from_file_with_policy(
@@ -568,19 +689,25 @@ impl BaselineOracle {
                     frames_checked: 0,
                     failure_reason: Some(err),
                     shrunk_counterexample_hex: None,
+                    shrunk_counterexample_sequence_hex: None,
                 };
             }
         };
 
         let actual_sha = sha256_hex(&cap.stdout);
         if cap.stdout != self.expected_raw {
-            let shrunk = self.find_and_shrink_mismatch(candidate_bin, corpus, &cap.stdout, policy);
+            let shrunk = self.find_and_shrink_mismatch(candidate_bin, &cap.stdout, policy);
+            let (single, sequence) = match shrunk {
+                Some(mut frames) if frames.len() == 1 => (frames.pop(), None),
+                other => (None, other),
+            };
             return Gate1Result {
                 passed: false,
                 output_sha256: actual_sha.clone(),
                 frames_checked: corpus.frames.len(),
                 failure_reason: Some(mismatch(&self.expected_raw, &cap.stdout)),
-                shrunk_counterexample_hex: shrunk.map(hex::encode),
+                shrunk_counterexample_hex: single,
+                shrunk_counterexample_sequence_hex: sequence,
             };
         }
 
@@ -590,6 +717,7 @@ impl BaselineOracle {
             frames_checked: corpus.frames.len(),
             failure_reason: None,
             shrunk_counterexample_hex: None,
+            shrunk_counterexample_sequence_hex: None,
         }
     }
 
@@ -677,6 +805,7 @@ impl BaselineOracle {
                                 "non-deterministic output during benchmark".into(),
                             ),
                             shrunk_counterexample_hex: None,
+                            shrunk_counterexample_sequence_hex: None,
                         },
                         telemetry: None,
                         score_delta: -100.0,
@@ -712,6 +841,7 @@ impl BaselineOracle {
                     frames_checked: corpus.frames.len(),
                     failure_reason: Some(err),
                     shrunk_counterexample_hex: None,
+                    shrunk_counterexample_sequence_hex: None,
                 },
                 telemetry: None,
                 score_delta: -100.0,
@@ -747,87 +877,91 @@ impl BaselineOracle {
         )
     }
 
-    /// Whether the candidate answers `wire` differently from the baseline. Both run under the
-    /// policy of their own language: under the plain one an ASan build cannot even start, which
-    /// would make every input look like a counterexample.
-    fn diverges_on(&self, candidate_bin: &Path, wire: &[u8], policy: RunPolicy) -> bool {
-        let Ok(exp) = run_binary_once_with_policy(
-            &self.binary_path,
-            wire,
-            self.timeout_ms,
-            self.baseline_policy,
-        ) else {
-            return false;
-        };
-        match run_binary_once_with_policy(candidate_bin, wire, self.timeout_ms, policy) {
-            Ok(act) => act.stdout != exp.stdout,
-            Err(_) => true,
-        }
-    }
-
     fn find_and_shrink_mismatch(
         &self,
         candidate_bin: &Path,
-        corpus: &Corpus,
         actual_raw: &[u8],
         policy: RunPolicy,
-    ) -> Option<Vec<u8>> {
-        if corpus.frames.is_empty() {
-            return None;
-        }
-
-        let failing_idx = match decode_frame_slices(actual_raw) {
-            Ok(actual_frames) => {
-                if let Some(idx) = self
-                    .expected_frames
-                    .iter()
-                    .zip(actual_frames.iter())
-                    .position(|(exp, act)| exp.as_slice() != *act)
-                {
-                    Some(idx)
-                } else if actual_frames.len() < self.expected_frames.len() {
-                    // Candidate dropped trailing frames: first missing frame index
-                    Some(actual_frames.len())
-                } else if actual_frames.len() > self.expected_frames.len() {
-                    // Candidate emitted extra frames: probe single frames, fallback to last
-                    self.find_first_diverging_single_frame(candidate_bin, corpus, policy)
-                        .or_else(|| Some(corpus.frames.len().saturating_sub(1)))
-                } else {
-                    None
+    ) -> Option<Vec<String>> {
+        // Reserve one pair of executions and a second for the final replay.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut probes = 127;
+        let mut wire = Vec::new();
+        let mut diverges = |frames: &[&[u8]],
+                            replacement: Option<(usize, &[u8])>,
+                            replay: bool|
+         -> Option<bool> {
+            if frames.is_empty() {
+                return Some(false);
+            }
+            let stop = if replay {
+                deadline
+            } else {
+                if probes == 0 {
+                    return None;
                 }
+                probes -= 1;
+                deadline - Duration::from_secs(1)
+            };
+            let timeout = || {
+                let remaining = stop.saturating_duration_since(Instant::now()).as_millis() as u64;
+                // The supervisor enforces a minimum timeout of 250 ms.
+                (remaining >= 250).then_some(remaining.min(self.timeout_ms))
+            };
+            timeout()?;
+            wire.clear();
+            for (idx, &original) in frames.iter().enumerate() {
+                let frame = match replacement {
+                    Some((i, bytes)) if i == idx => bytes,
+                    _ => original,
+                };
+                wire.extend_from_slice(&u32::try_from(frame.len()).ok()?.to_le_bytes());
+                wire.extend_from_slice(frame);
             }
-            Err(_) => {
-                // Corrupt framing on candidate stdout: locate first single frame that diverges or corrupts
-                self.find_first_diverging_single_frame(candidate_bin, corpus, policy)
-                    .or(Some(0))
+            let Ok(exp) = run_binary_once_with_policy(
+                &self.binary_path,
+                &wire,
+                timeout()?,
+                self.baseline_policy,
+            ) else {
+                return Some(false);
+            };
+            if !matches!(decode_frame_slices(&exp.stdout), Ok(out) if out.len() == frames.len()) {
+                return Some(false);
             }
-        }?;
+            let mut capped = policy.expecting_stdout(exp.stdout.len());
+            capped.max_stdout_bytes = capped.max_stdout_bytes.min(policy.max_stdout_bytes);
+            let act = run_binary_once_with_policy(candidate_bin, &wire, timeout()?, capped);
+            // A crash, a timeout or a capped output cannot confirm a byte difference.
+            Some(Instant::now() <= stop && act.is_ok_and(|out| out.stdout != exp.stdout))
+        };
 
-        let initial_input = corpus.frames.get(failing_idx)?.clone();
+        // Use the actual input stream, including any baseline replacements.
+        let mut frames = decode_frame_slices(&self.gate1_wire).ok()?;
+        let offset = first_difference(&self.expected_raw, actual_raw);
+        let index = frame_position(&self.expected_raw, offset)
+            .map_or_else(|| frames.len().saturating_sub(1), |(idx, _, _)| idx);
+        let single = [*frames.get(index)?];
+        if diverges(&single, None, false)? {
+            frames = single.to_vec();
+        } else {
+            frames = shrink_chunks(frames, |subset| diverges(subset, None, false));
+        }
 
-        let mut single_wire = Vec::with_capacity(4 + initial_input.len());
-        let shrunk = shrink_failing_input(initial_input, |payload| {
-            single_wire.clear();
-            single_wire.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            single_wire.extend_from_slice(payload);
-            self.diverges_on(candidate_bin, &single_wire, policy)
-        });
-        Some(shrunk)
-    }
-
-    fn find_first_diverging_single_frame(
-        &self,
-        candidate_bin: &Path,
-        corpus: &Corpus,
-        policy: RunPolicy,
-    ) -> Option<usize> {
-        for (idx, frame) in corpus.frames.iter().enumerate() {
-            let single_wire = encode_frames(std::slice::from_ref(frame));
-            if self.diverges_on(candidate_bin, &single_wire, policy) {
-                return Some(idx);
+        let mut reduced = vec![Vec::new(); frames.len()];
+        for (index, payload) in reduced.iter_mut().enumerate() {
+            let mut exhausted = false;
+            *payload = shrink_chunks(frames[index].to_vec(), |bytes| {
+                let verdict = diverges(&frames, Some((index, bytes)), false);
+                exhausted = verdict.is_none();
+                verdict
+            });
+            frames[index] = payload.as_slice();
+            if exhausted {
+                break;
             }
         }
-        None
+        diverges(&frames, None, true)?.then(|| frames.into_iter().map(hex::encode).collect())
     }
 }
 
@@ -918,17 +1052,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repair_metadata_never_contains_candidate_bytes() {
-        for (actual, offset) in [(b"acSECRET".as_slice(), 1), (b"ab", 2), (b"a", 1)] {
-            let reason = mismatch(b"abc", actual);
-            assert_eq!(
-                runtime_feedback(&reason),
-                format!(
-                    "bit-for-bit divergence: offset={offset} expected_len=3 actual_len={}",
-                    actual.len()
-                )
-            );
+    fn legacy_gate_results_keep_the_single_payload() {
+        let gate: Gate1Result = serde_json::from_str(
+            r#"{
+            "passed":false, "output_sha256":"", "frames_checked":1,
+            "failure_reason":null, "shrunk_counterexample_hex":"5a"
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(gate.shrunk_counterexample_hex.as_deref(), Some("5a"));
+        assert!(gate.shrunk_counterexample_sequence_hex.is_none());
+    }
+
+    #[test]
+    fn repair_metadata_only_exposes_the_differing_byte() {
+        let old = "bit-for-bit divergence: offset=1 expected_len=3 actual_len=4";
+        assert_eq!(runtime_feedback(old), old);
+        for extra in [
+            "expected_byte=61 actual_byte=SECRET",
+            "expected_byte=61 actual_byte=0000",
+            "expected_byte=61 actual_byte=+1",
+        ] {
+            assert_eq!(runtime_feedback(&format!("{old} {extra}")), old);
         }
+        let expected = crate::corpus::encode_frames(&[vec![], b"abc".to_vec()]);
+        let mut changed = expected.clone();
+        changed[9] = 0xfe;
+        let reason = mismatch(&expected, &changed);
+        assert_eq!(
+            reason,
+            "bit-for-bit divergence: offset=9 expected_len=11 actual_len=11 expected_byte=62 actual_byte=fe frame=1 frame_offset=1"
+        );
+        assert_eq!(runtime_feedback(&format!("{reason} SECRET")), reason);
+        assert_eq!(
+            runtime_feedback(&reason.replace("frame=1", "frame=SECRET")),
+            reason.split(" frame=").next().unwrap()
+        );
+        let truncated = mismatch(&expected, &expected[..9]);
+        assert!(truncated.ends_with("expected_byte=62 actual_byte=end frame=1 frame_offset=1"));
+        assert_eq!(runtime_feedback(&truncated), truncated);
+        let extra = mismatch(&expected[..4], &expected);
+        assert!(extra.ends_with("expected_byte=end actual_byte=03 frame=1 header_offset=0"));
+        assert_eq!(runtime_feedback(&extra), extra);
+        assert_eq!(
+            runtime_feedback(&mismatch(b"abc", b"acSECRET")),
+            "bit-for-bit divergence: offset=1 expected_len=3 actual_len=8 expected_byte=62 actual_byte=63"
+        );
         let local = crate::sandbox::untrusted_output(&"SECRET\n".repeat(2000));
         assert!(local.contains("untrusted") && local.len() < 4200);
         assert_eq!(
