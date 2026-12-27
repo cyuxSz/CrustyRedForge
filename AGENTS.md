@@ -1,6 +1,6 @@
-# CrustyRedForge v1.6.0 — Mandatory Agent Contract (Multi-Language Systems Superoptimizer)
+# KOVAL v1.6.0 — Mandatory Agent Contract (Multi-Language Systems Superoptimizer)
 
-You are operating inside **CrustyRedForge** (`redforge`), an automated evolutionary superoptimization, differential Arena, and **Gate 2.5 PGO recompilation sweep** engine built around pluggable `LanguageAdapter` pipelines:
+You are operating inside **KOVAL** (`koval`), an automated evolutionary superoptimization, differential Arena, and **Gate 2.5 PGO recompilation sweep** engine built around pluggable `LanguageAdapter` pipelines:
 - **Rust + Forge (`v0.2.3`) & LLVM:** `#![forbid(unsafe_code)]` enforced via `RUSTFLAGS="-F unsafe-code"` in `strict`, fast native codegen (`forge build --release`) + LLVM cross-check (`forge build --release --llvm`), shared `~/.forge/store` (BLAKE3 CoW cache).
 - **Blood (`v0.0.24`):** architectural exploration without lifetime ceremony, compile-time ownership, zero `unsafe`, compiler-enforced capability sandbox (`caps: [.Stdio]`, `test_caps: []` in `package.blood`), typed effects (`needs`/`provide`), `@budget`, `blood check` (~0.2 s), `blood profile <ENTRY> --release --alloc --heap-live --no-checksum`, `blood rewrite --pass`, and workspace-scoped `BLOOD_CACHE_DIR` with automatic orphan `v1/ws` eviction.
 - **Zig (`0.14.0`):** two-stage strict safety — Gate 1 executes `-OReleaseSafe` (bounds/overflow traps enabled) while Gate 2 benchmarks `-OReleaseFast -fstrip` (both bit-exact SHA-256 verified).
@@ -48,7 +48,7 @@ You are operating inside **CrustyRedForge** (`redforge`), an automated evolution
    - **Zero compiler warnings:** every actionable warning across Rust/Blood/Zig/Clang/GCC deducts `-2.0` pts (capped at `-10.0` pts).
    - **Anti-DoS memory proportionality:** NEVER allocate buffers sized by an untrusted ID or sparse value; Peak RSS spikes `> 2.5×` baseline incur a `-25.0` pt penalty.
    - **12-Category Review Memory:** enforce all built-in categories (anti-DoS alloc caps, checked overflow, safe UTF-8/slice bounds, hash-DoS hardening, explicit error handling, non-ASCII/Unicode fidelity, deadlock-free I/O, secret/env isolation, compiler-level sandboxing, zero warning hygiene, deterministic ordering, and atomic state/GC cleanup).
-   - **Automated PR/CodeRabbit Ingestion:** ingest new review feedback into SQLite via `redforge ingest-reviews` (or MCP `redforge_ingest_reviews`) so every future generation avoids past audit findings automatically (all snippets anonymized before storage).
+   - **Automated PR/CodeRabbit Ingestion:** ingest new review feedback into SQLite via `koval ingest-reviews` (or MCP `koval_ingest_reviews`) so every future generation avoids past audit findings automatically (all snippets anonymized before storage).
 
 6. **Language-Specific Compilation Rules (Verified to Compile on First Try):**
    - **Blood `v0.0.24`:**
@@ -64,4 +64,4 @@ You are operating inside **CrustyRedForge** (`redforge`), an automated evolution
 7. **Strict Output Contract (`contracts/target_contract.schema.json`) & Arena:**
    - Output STRICT JSON only when called via LLM API (`id`, `language`, `backend`, `strategy`, `hypothesis`, `invariants`, `source_code`), stating both the hardware bottleneck hypothesis and safety invariants.
    - During a **repair turn**, preserve exact `(id, language, backend)` while fixing the compiler error, ASan/UBSan report, or shrunk counterexample.
-   - Use `redforge arena` (or MCP `redforge_run_arena`) to compare languages head-to-head on latency, Peak RSS, binary size, safety guarantee, and AI token efficiency (`speedup / 1k tokens`).
+   - Use `koval arena` (or MCP `koval_run_arena`) to compare languages head-to-head on latency, Peak RSS, binary size, safety guarantee, and AI token efficiency (`speedup / 1k tokens`).

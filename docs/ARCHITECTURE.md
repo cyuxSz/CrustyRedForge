@@ -1,4 +1,4 @@
-# CrustyRedForge Architecture
+# KOVAL Architecture
 
 ```text
                 ┌──────────────────────────────────────────────────────┐
@@ -47,17 +47,17 @@
 The dependencies only point down: the core knows nothing about models, databases or windows.
 
 ```text
-redforge-ui ──► redforge-evolve ──► redforge-core
-redforge-cli ─► redforge-evolve (feature `ai`), redforge-lang-js (feature `js`), redforge-core
-redforge-evolve ─► redforge-lang-js (feature `js`, for the MCP tool)
-redforge-lang-js ─► redforge-core
+koval-ui ──► koval-evolve ──► koval-core
+koval-cli ─► koval-evolve (feature `ai`), koval-lang-js (feature `js`), koval-core
+koval-evolve ─► koval-lang-js (feature `js`, for the MCP tool)
+koval-lang-js ─► koval-core
 ```
 
-- `crates/redforge-core`: everything that verifies and measures, without network, database or model: `adapters`, `arena`, `compiler`, `contract`, `corpus`, `duel` (paired timing and margins of error), `gate25`, `go`, `installer` (official sources, checked by SHA-256), `oracle`, `profiler`, `proposer` (the interface a model has to fulfil), `sandbox`, `source_guard`, `supervisor`.
-- `crates/redforge-evolve`: the optional AI module: `ai_client`, `loop_engine`, `memory` (SQLite), `review_ingest`, `mcp`.
-- `crates/redforge-lang-js`: the experimental JavaScript module.
-- `crates/redforge-cli`: the `redforge` binary. Without the `ai` and `js` features it still runs `doctor`, `modules`, `setup`, `arena`, `evaluate`, `sweep` and `clean`.
-- `crates/redforge-ui`: the `egui` window, with the cycle, the arena and its margins of error, the memory, the champion's code and the state of the compilers.
+- `crates/koval-core`: everything that verifies and measures, without network, database or model: `adapters`, `arena`, `compiler`, `contract`, `corpus`, `duel` (paired timing and margins of error), `gate25`, `go`, `installer` (official sources, checked by SHA-256), `oracle`, `profiler`, `proposer` (the interface a model has to fulfil), `sandbox`, `source_guard`, `supervisor`.
+- `crates/koval-evolve`: the optional AI module: `ai_client`, `loop_engine`, `memory` (SQLite), `review_ingest`, `mcp`.
+- `crates/koval-lang-js`: the experimental JavaScript module.
+- `crates/koval-cli`: the `koval` binary. Without the `ai` and `js` features it still runs `doctor`, `modules`, `setup`, `arena`, `evaluate`, `sweep` and `clean`.
+- `crates/koval-ui`: the `egui` window, with the cycle, the arena and its margins of error, the memory, the champion's code and the state of the compilers.
 
 ## What a Candidate Can Reach
 
@@ -71,4 +71,4 @@ The strict policy checks the candidate source before starting a model or batch r
 
 Compiler and profile merge commands retain their working directory and filtered environment under the supervisor. Their limits are 120 seconds and 1 MiB per stream, plus 4 GiB each for data and file size with Linux `prlimit`. Unix jobs run in separate process groups so the watchdog and CLI can terminate descendants, even after the leader leaves a pipe open. Only inside bubblewrap, a fork probe enables `--nproc=512` if a small limit permits work and a tighter one blocks it. The Windows RSS helper clears both environments.
 
-Runtime repair feedback is reconstructed from the failure class, exit code, first differing byte offset and lengths. Shrunk inputs and bounded untrusted text stay local. Compiler feedback removes paths and sensitive environment values before a 4 KiB cap. Each workspace gets a `.redforge-workspace` marker. CLI and MCP cleanup check it before deleting artifacts including `g25_*`, except for legacy `.redforge_tmp` and `.redforge_*_tmp` directories.
+Runtime repair feedback is reconstructed from the failure class, exit code, first differing byte offset and lengths. Shrunk inputs and bounded untrusted text stay local. Compiler feedback removes paths and sensitive environment values before a 4 KiB cap. Each workspace gets a `.koval-workspace` marker. CLI and MCP cleanup check it before deleting artifacts including `g25_*`, except for legacy `.koval_tmp` and `.koval_*_tmp` directories.

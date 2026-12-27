@@ -1,0 +1,21 @@
+[package]
+name = "koval-evolve"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+# The MCP tool that compares JavaScript functions.
+js = ["dep:koval-lang-js"]
+
+[dependencies]
+koval-core = { path = "../koval-core" }
+koval-lang-js = { path = "../koval-lang-js", optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+rusqlite.workspace = true
+ureq.workspace = true

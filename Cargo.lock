@@ -1799,6 +1799,62 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
+name = "koval-cli"
+version = "1.6.0"
+dependencies = [
+ "clap",
+ "ctrlc",
+ "koval-core",
+ "koval-evolve",
+ "koval-lang-js",
+ "serde_json",
+]
+
+[[package]]
+name = "koval-core"
+version = "1.6.0"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "koval-evolve"
+version = "1.6.0"
+dependencies = [
+ "chrono",
+ "koval-core",
+ "koval-lang-js",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "ureq",
+]
+
+[[package]]
+name = "koval-lang-js"
+version = "1.6.0"
+dependencies = [
+ "koval-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "koval-ui"
+version = "1.6.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "koval-core",
+ "koval-evolve",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2647,62 +2703,6 @@ name = "raw-window-handle"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
-
-[[package]]
-name = "redforge-cli"
-version = "1.6.0"
-dependencies = [
- "clap",
- "ctrlc",
- "redforge-core",
- "redforge-evolve",
- "redforge-lang-js",
- "serde_json",
-]
-
-[[package]]
-name = "redforge-core"
-version = "1.6.0"
-dependencies = [
- "hex",
- "serde",
- "serde_json",
- "sha2",
- "thiserror 2.0.24",
-]
-
-[[package]]
-name = "redforge-evolve"
-version = "1.6.0"
-dependencies = [
- "chrono",
- "redforge-core",
- "redforge-lang-js",
- "rusqlite",
- "serde",
- "serde_json",
- "thiserror 2.0.24",
- "ureq",
-]
-
-[[package]]
-name = "redforge-lang-js"
-version = "1.6.0"
-dependencies = [
- "redforge-core",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "redforge-ui"
-version = "1.6.0"
-dependencies = [
- "eframe",
- "egui",
- "redforge-core",
- "redforge-evolve",
-]
 
 [[package]]
 name = "redox_syscall"

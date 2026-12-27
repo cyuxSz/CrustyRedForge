@@ -1,4 +1,4 @@
-# Generic target manifest template for CrustyRedForge
+# Generic target manifest template for KOVAL
 # Add your own repositories and hot-path kernels below.
 
 [[target]]

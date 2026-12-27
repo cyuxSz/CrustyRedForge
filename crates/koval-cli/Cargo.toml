@@ -1,0 +1,32 @@
+[package]
+name = "koval-cli"
+version.workspace = true
+default-run = "koval"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "koval"
+path = "src/main.rs"
+
+# The old name of the command.
+[[bin]]
+name = "redforge"
+path = "src/bin/redforge.rs"
+
+[features]
+default = ["ai", "js"]
+# Candidates written by a language model, the evolution loop, its SQLite memory and the MCP server.
+ai = ["dep:koval-evolve"]
+# Experimental: JavaScript functions that stay JavaScript.
+js = ["dep:koval-lang-js", "koval-evolve?/js"]
+
+[dependencies]
+koval-core = { path = "../koval-core" }
+koval-evolve = { path = "../koval-evolve", optional = true }
+koval-lang-js = { path = "../koval-lang-js", optional = true }
+clap.workspace = true
+ctrlc.workspace = true
+serde_json.workspace = true

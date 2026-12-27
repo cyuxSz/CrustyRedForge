@@ -9,7 +9,7 @@ it that are still plain JavaScript and the inputs to compare them (`cases.json`)
   original stays.
 
 ```
-redforge js --original search_documents/original.mjs \
+koval js --original search_documents/original.mjs \
   --candidate search_documents/candidate.mjs --cases search_documents/cases.json
 ```
 
@@ -19,5 +19,5 @@ points when it is much longer or more tangled than the original.
 
 Times come from Node (V8). Safari and Firefox use other engines, so measure there too before
 trusting a small gain. Node's permission model blocks files and child processes but not the
-network, and it is no protection against hostile code; `redforge doctor` says which isolation is
+network, and it is no protection against hostile code; `koval doctor` says which isolation is
 active on this machine.

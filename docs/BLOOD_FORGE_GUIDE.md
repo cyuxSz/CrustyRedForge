@@ -6,7 +6,7 @@
   curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.24/tools/install/install.sh
   sh install.sh --version 0.0.24
   ```
-- Key commands and features used by CrustyRedForge:
+- Key commands and features used by KOVAL:
   - `package.blood` capability lock: every candidate package declares `caps: [.Stdio]` and `test_caps: []` so the Blood compiler itself rejects `.Fs`, `.Net`, `.Process`, `.Env`, `.Clock`, `.Random`, `.Db`, `std.sys.Host`, and FFI/unsafe escapes at Gate 0.
   - `BLOOD_CACHE_DIR=<workspace>/.blood_cache` + `BLOOD_CACHE_MAX_GB=2`: isolates Blood `v0.0.23`'s new workspace store (`v1/ws/<key>/f36/`) inside the working directory instead of leaking ephemeral candidate builds into `$HOME/.cache/blood/v1/ws/`. `gc_stale_workspace_artifacts` reads `v1/ws/<key>/origin` (`physical_path`) to evict orphaned candidate stores automatically.
   - `blood --no-color check` — ~0.2 s incremental type/ownership/effect/capability verification (Gate 0).
@@ -24,7 +24,7 @@
   ```bash
   curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh
   ```
-- Key commands used by CrustyRedForge:
+- Key commands used by KOVAL:
   - `forge build --release` — native Rust backend (0 MB `libLLVM`), uses `~/.forge/store` BLAKE3 CoW cache.
   - `forge build --release --llvm` — cross-check same Rust code on LLVM backend.
   - `forge size` — binary section size inspection.
