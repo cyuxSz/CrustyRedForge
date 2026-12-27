@@ -36,6 +36,14 @@ and benchmark latency, Peak RSS, binary size, hardware/Blood profiles, and AI to
 
 ---
 
+<div align="center">
+  <img src="docs/assets/ui-preview.png" alt="KOVAL desktop app: the arena compares seven versions of the same program and Zig wins" width="960" />
+  <br />
+  <sub>Preview of the desktop app in development. Seven versions of one program, all with the same output; measured on Linux with Blood 0.0.24.</sub>
+</div>
+
+---
+
 ## Why KOVAL (Instead of Plain AI Alone)?
 
 An LLM alone is a great hypothesis generator, but a poor judge: it guesses performance, misses subtle edge cases, wastes tokens on broken builds, and forgets failed attempts between sessions. **KOVAL** closes the loop with deterministic bit-exact verification, capability & environment isolation, automated PR/CodeRabbit review learning, and real hardware + token telemetry:
