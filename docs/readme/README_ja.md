@@ -1,8 +1,10 @@
 <div align="center">
 
-<img src="../assets/logo.png" alt="CrustyRedForge ロゴ" width="180" />
+<img src="../assets/logo.png" alt="KOVAL logo: a hammer striking an anvil inside a blue hexagon" width="256" />
 
-# CrustyRedForge
+<img src="../assets/banner.png" alt="KOVAL. Faster code in any language. Same output, bit for bit. Less power, same work." width="960" />
+
+# KOVAL
 
 **システムエンジニアと AI エージェントのための多言語（`Rust ⇄ Blood ⇄ Zig ⇄ C/C++ ⇄ Rattle`）進化的スーパーオプティマイザ & 差分アリーナ。**
 
@@ -11,10 +13,6 @@
 
 <sub>[English](../../README.md) · [Español](README_es.md) · [Português (Brasil)](README_pt-BR.md) · [简体中文](README_zh.md) · **日本語**</sub>
 
-<br />
-
-<img src="../assets/banner.png" alt="CrustyRedForge v1.5.0 バナー" width="960" />
-
 </div>
 
 ---
@@ -22,7 +20,7 @@
 ## 仕組み
 
 <div align="center">
-  <img src="../assets/architecture.png" alt="CrustyRedForge v1.5.0 多言語最適化パイプライン図" width="960" />
+  <img src="../assets/architecture.png" alt="KOVAL v1.5.0 多言語最適化パイプライン図" width="960" />
 </div>
 
 - **不変ビット完全一致オラクル（Gate 1）+ 環境変数・シークレット隔離：** バイナリフレーム ABI（[`contracts/abi_spec.md`](../../contracts/abi_spec.md)）で SHA-256 を固定し、すべての候補実行に `env_clear()` + `bwrap --clearenv`、コンパイラ実行に秘密変数除去を適用します。

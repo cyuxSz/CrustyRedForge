@@ -1,8 +1,10 @@
 <div align="center">
 
-<img src="../assets/logo.png" alt="Logo de CrustyRedForge" width="180" />
+<img src="../assets/logo.png" alt="KOVAL logo: a hammer striking an anvil inside a blue hexagon" width="256" />
 
-# CrustyRedForge
+<img src="../assets/banner.png" alt="KOVAL. Faster code in any language. Same output, bit for bit. Less power, same work." width="960" />
+
+# KOVAL
 
 **Motor evolutivo multi-lenguaje (`Rust ⇄ Blood ⇄ Zig ⇄ C/C++ ⇄ Rattle`) de superoptimización y Arena diferencial — para ingenieros de sistemas y agentes de IA.**
 
@@ -11,17 +13,13 @@ y mide latencia, Peak RSS, tamaño binario y economía de tokens de IA entre len
 
 <sub>[English](../../README.md) · **Español** · [Português (Brasil)](README_pt-BR.md) · [简体中文](README_zh.md) · [日本語](README_ja.md)</sub>
 
-<br />
-
-<img src="../assets/banner.png" alt="CrustyRedForge v1.5.0 Banner" width="960" />
-
 </div>
 
 ---
 
-## ¿Por qué CrustyRedForge (y no solo IA)?
+## ¿Por qué KOVAL (y no solo IA)?
 
-Un LLM solo genera buenas hipótesis, pero no puede medir hardware real ni atrapar divergencias silenciosas o fugas de memoria/credenciales. **CrustyRedForge** cierra el ciclo con verificación determinista, aislamiento por capacidades y aprendizaje de revisiones:
+Un LLM solo genera buenas hipótesis, pero no puede medir hardware real ni atrapar divergencias silenciosas o fugas de memoria/credenciales. **KOVAL** cierra el ciclo con verificación determinista, aislamiento por capacidades y aprendizaje de revisiones:
 
 - **Oráculo inmutable bit-a-bit (Puerta 1) + aislamiento `env_clear()`:** compila tu kernel base bajo el ABI binario ([`contracts/abi_spec.md`](../../contracts/abi_spec.md)) y fija un SHA-256 sobre frames deterministas, *fuzzing* y perfiles adversariales (`--corpus-profile standard|security|stress`). Cada candidato corre aislado con `env_clear()` + `bwrap --clearenv` / `prlimit` y cada compilador limpia llaves/tokens del entorno.
 - **Adaptadores conectables + Blood `v0.0.23` con `caps: [.Stdio]`:** soporta **Rust** (`Forge` + `LLVM` con `-F unsafe-code`), **Blood `v0.0.23`** (`package.blood` bloqueado con `caps: [.Stdio]` + `test_caps: []`, `blood profile --alloc --heap-live` real y GC de cachés `v1/ws`), **Zig `0.14.0`** (`ReleaseSafe → ReleaseFast`), **C17 / C++20** (`ASan+UBSan → -O3`) y **Rattle** (`rattle-proved` en `strict`).
@@ -34,7 +32,7 @@ Un LLM solo genera buenas hipótesis, pero no puede medir hardware real ni atrap
 ## Cómo funciona
 
 <div align="center">
-  <img src="../assets/architecture.png" alt="Diagrama del pipeline multi-lenguaje de CrustyRedForge v1.5.0" width="960" />
+  <img src="../assets/architecture.png" alt="Diagrama del pipeline multi-lenguaje de KOVAL v1.5.0" width="960" />
 </div>
 
 ## Arena Verificado — `kv_hash_kernel` (`strict` · `security` · SHA-256 `8947bd4462660cb5`)

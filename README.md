@@ -1,16 +1,20 @@
 <div align="center">
 
-<img src="docs/assets/logo.png" alt="CrustyRedForge logo" width="180" />
+<img src="docs/assets/logo.png" alt="KOVAL logo: a hammer striking an anvil inside a blue hexagon" width="256" />
 
-# CrustyRedForge
+<img src="docs/assets/banner.png" alt="KOVAL. Faster code in any language. Same output, bit for bit. Less power, same work." width="960" />
+
+# KOVAL
 
 **Evolutionary multi-language (`Rust ⇄ Blood ⇄ Zig ⇄ C/C++ ⇄ Rattle`) superoptimization engine & differential Arena — built for systems engineers and AI agents.**
 
 Explore `P1..Pn` candidate implementations in parallel, enforce **bit-for-bit SHA-256 equivalence + two-stage safety & capability isolation**,<br />
 and benchmark latency, Peak RSS, binary size, hardware/Blood profiles, and AI token economics across systems languages.
 
-[![CI](https://img.shields.io/github/actions/workflow/status/cyuxSz/CrustyRedForge/evolve.yml?branch=main&style=flat-square&label=CI%20evolve-linux&color=22c55e)](https://github.com/cyuxSz/CrustyRedForge/actions/workflows/evolve.yml)
-[![Release](https://img.shields.io/badge/release-v1.6.0-dc2626?style=flat-square)](https://github.com/cyuxSz/CrustyRedForge/releases/tag/v1.6.0)
+<sub>Formerly CrustyRedForge. The command and crates are still called <code>redforge</code>.</sub>
+
+[![CI](https://img.shields.io/github/actions/workflow/status/cyuxSz/KOVAL/evolve.yml?branch=main&style=flat-square&label=CI%20evolve-linux&color=22c55e)](https://github.com/cyuxSz/KOVAL/actions/workflows/evolve.yml)
+[![Release](https://img.shields.io/badge/release-v1.6.0-2454ff?style=flat-square)](https://github.com/cyuxSz/KOVAL/releases/tag/v1.6.0)
 [![Rust](https://img.shields.io/badge/Rust-forbid(unsafe__code)-111318?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
 [![Blood](https://img.shields.io/badge/Blood-v0.0.23-b91c1c?style=flat-square)](https://github.com/anomalyco/blood/releases/tag/v0.0.23)
 [![Zig](https://img.shields.io/badge/Zig-0.14.0-f7a41d?style=flat-square&logo=zig&logoColor=white)](https://ziglang.org/)
@@ -28,30 +32,34 @@ and benchmark latency, Peak RSS, binary size, hardware/Blood profiles, and AI to
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-<br />
-
-<img src="docs/assets/banner.png" alt="CrustyRedForge v1.6.0 — Evolutionary Multi-Language Superoptimizer, Arena & Gate 2.5 PGO" width="960" />
-
 </div>
 
 ---
 
-## Why CrustyRedForge (Instead of Plain AI Alone)?
+<div align="center">
+  <img src="docs/assets/ui-preview.png" alt="KOVAL desktop app: the arena compares seven versions of the same program and Zig wins" width="960" />
+  <br />
+  <sub>Preview of the desktop app in development. Seven versions of one program, all with the same output; measured on Linux with Blood 0.0.24.</sub>
+</div>
 
-An LLM alone is a great hypothesis generator, but a poor judge: it guesses performance, misses subtle edge cases, wastes tokens on broken builds, and forgets failed attempts between sessions. **CrustyRedForge** closes the loop with deterministic bit-exact verification, capability & environment isolation, automated PR/CodeRabbit review learning, and real hardware + token telemetry:
+---
+
+## Why KOVAL (Instead of Plain AI Alone)?
+
+An LLM alone is a great hypothesis generator, but a poor judge: it guesses performance, misses subtle edge cases, wastes tokens on broken builds, and forgets failed attempts between sessions. **KOVAL** closes the loop with deterministic bit-exact verification, capability & environment isolation, automated PR/CodeRabbit review learning, and real hardware + token telemetry:
 
 - **Immutable Bit-Exact Oracle (Gate 1) + Full Env/Secret Isolation:** Compiles your baseline kernel under the framed binary ABI ([`contracts/abi_spec.md`](contracts/abi_spec.md)) and locks a SHA-256 digest across deterministic boundary, property-based, mutational fuzzing, and adversarial probes (`--corpus-profile standard|security|stress`). Every candidate runs inside `env_clear()` + `bwrap --clearenv` / `prlimit`, and every compiler invocation strips host API keys/tokens so untrusted code can never read secrets. Any single-byte divergence, ASan/UBSan crash, or `ReleaseSafe` trap triggers **delta-debugging input shrinking** and targeted **self-healing repair turns** preserving `(id, language, backend)`.
 - **Pluggable `LanguageAdapter` + Compiler-Enforced Sandboxing:** Explores across **Rust** (`Forge` native & `LLVM` with `-F unsafe-code`), **Blood `v0.0.23`** (`package.blood` locked to `caps: [.Stdio]` + `test_caps: []`, `blood check`, real `blood profile --alloc --heap-live`, and workspace-scoped `BLOOD_CACHE_DIR` with automatic orphan `v1/ws` GC), **Zig `0.14.0`** (`-OReleaseSafe` in Gate 1 → `-OReleaseFast` in Gate 2), **C17 / C++20** (`ASan+UBSan` in Gate 1 → `-O3` in Gate 2), and **Rattle** (`rattle-proved` enforced in `strict`).
 - **Differential Multi-Language Arena (`redforge arena`):** Benchmarks multiple languages head-to-head against the exact same immutable SHA-256 oracle, reporting Latency, Speedup, Peak RSS, Binary size, Safety guarantee, `blood profile` diagnostics, and isolated per-run AI **Tokenomics** (`prompt`, `completion`, `repair`, `speedup / 1k tokens`).
 - **Gate 1.5 (12 Review-Derived Invariants) + Automated CodeRabbit Ingestion (`redforge ingest-reviews`):** Penalizes actionable compiler warnings (`-2 pts` each) and anti-DoS Peak RSS spikes (`>2.5×` baseline, `-25 pts`), ingests real GitHub / CodeRabbit PR review comments into SQLite (`verified_rules` & `dead_ends`, automatically anonymized) across 12 generalized systems-security categories, and reclaims stale build artifacts + orphaned Blood `v1/ws` stores automatically (`--keep-gens 2`).
-- **Self-Hosted & Chained Dogfooding (5×):** CrustyRedForge self-optimized [`corpus.rs`](crates/redforge-core/src/corpus.rs) (**-26.2%**), [`contract.rs`](crates/redforge-core/src/contract.rs) across 2 chained passes (**3.80×** in `v1.1.0` → another **3.11×** in `v1.2.0` beating `unsafe` SSE2), [`compiler.rs::count_compiler_warnings`](crates/redforge-core/src/compiler.rs) (**7.16×** in `v1.4.0`, beating C17 `-O3`), and [`review_ingest.rs::classify_review_comment`](crates/redforge-core/src/review_ingest.rs) across 3 chained generations (**7.93×** in `v1.5.0`, compact `u16` 4×-unrolled branchless Aho-Corasick DFA in `#![forbid(unsafe_code)]` Rust beating C17 `-O3`!).
+- **Self-Hosted & Chained Dogfooding (5×):** KOVAL self-optimized [`corpus.rs`](crates/redforge-core/src/corpus.rs) (**-26.2%**), [`contract.rs`](crates/redforge-core/src/contract.rs) across 2 chained passes (**3.80×** in `v1.1.0` → another **3.11×** in `v1.2.0` beating `unsafe` SSE2), [`compiler.rs::count_compiler_warnings`](crates/redforge-core/src/compiler.rs) (**7.16×** in `v1.4.0`, beating C17 `-O3`), and [`review_ingest.rs::classify_review_comment`](crates/redforge-core/src/review_ingest.rs) across 3 chained generations (**7.93×** in `v1.5.0`, compact `u16` 4×-unrolled branchless Aho-Corasick DFA in `#![forbid(unsafe_code)]` Rust beating C17 `-O3`!).
 
 ---
 
 ## How It Works
 
 <div align="center">
-  <img src="docs/assets/architecture.png" alt="CrustyRedForge v1.5.0 Multi-Language Pipeline Diagram" width="960" />
+  <img src="docs/assets/architecture.png" alt="KOVAL v1.5.0 Multi-Language Pipeline Diagram" width="960" />
 </div>
 
 1. **Baseline & Cached Oracle Lock:** Compile the baseline kernel in any supported language, generate the deterministic + adversarial corpus (`standard|security|stress`), cache Gate 1/2 wires in shared `TempInputFile` descriptors, and lock the reference SHA-256 + baseline telemetry.
@@ -90,11 +98,7 @@ An LLM alone is a great hypothesis generator, but a poor judge: it guesses perfo
 
 ## Native GPU UI (`redforge-ui`)
 
-<div align="center">
-  <img src="docs/assets/ui-preview.png" alt="CrustyRedForge v1.5.0 native Bayer-dithered UI" width="960" />
-  <br />
-  <sub><em><code>redforge-ui</code> (native <code>egui</code> app in <code>#![forbid(unsafe_code)]</code> Rust): Option F emblem, 6-toolchain status badges (<code>CARGO</code>, <code>FORGE</code>, <code>BLOOD</code>, <code>ZIG</code>, <code>C/C++</code>, <code>RATTLE</code>), Bayer-dithered liquid-blood beam lines (0 textures, 0 heap allocs/frame), <code>CORPUS: STD|SEC|STRESS</code>, <code>SEC: STRICT|RELAXED</code>, <code>OUT: AUTO|RUST|BLOOD|ZIG|C|C++|RATTLE</code>, <code>CLEAN</code>, <code>STOP</code>, Gate 1.5 alerts, real <code>blood profile</code> telemetry, and per-run AI token counters.</em></sub>
-</div>
+The preview above shows the new interface, still in development. The current release (v1.5.0) is a native `egui` app in `#![forbid(unsafe_code)]` Rust, with toolchain status, corpus, security and output controls, Gate 1.5 alerts, `blood profile` telemetry and per-run token counters.
 
 ---
 
@@ -205,7 +209,7 @@ cargo run --release -p redforge-ui
 
 ## MCP Server & AI Agents
 
-CrustyRedForge exposes a strict **JSON-RPC 2.0 MCP** server over `stdin`/`stdout` with cached `BaselineOracle` evaluation, lexer-aware pre-compile validation, secret-isolated execution, Gate 2.5 PGO sweeps, and multi-language schema discovery:
+KOVAL exposes a strict **JSON-RPC 2.0 MCP** server over `stdin`/`stdout` with cached `BaselineOracle` evaluation, lexer-aware pre-compile validation, secret-isolated execution, Gate 2.5 PGO sweeps, and multi-language schema discovery:
 
 ```bash
 cargo run --release -p redforge-cli -- mcp --db redforge_memory.db
@@ -218,7 +222,7 @@ cargo run --release -p redforge-cli -- mcp --db redforge_memory.db
 
 - **GitHub Actions CI:** [`.github/workflows/evolve.yml`](.github/workflows/evolve.yml) installs Rust (+ `llvm-tools` for real 2-stage PGO), Forge `v0.2.3`, Blood `v0.0.23`, Zig `0.14.0`, Clang, GCC, and Bubblewrap, runs all 39 workspace tests, executes the 6-way strict `redforge arena`, runs Gate 2.5 `redforge sweep`, runs `evolve` + `clean`, and uploads `arena_report.{md,json}`, `gate25_sweep.{md,json}`, `redforge_report.json`, `redforge_memory.db`, and `exported_champion.rs`.
 - **GitHub Codespaces:** [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) provisions Ubuntu 24.04 + Rust + Forge + Blood `v0.0.23` + Zig `0.14.0` + Clang/GCC + Bubblewrap automatically.
-- **Kaggle Linux Runner:** [`cloud/kaggle_runner.ipynb`](cloud/kaggle_runner.ipynb) ready to run `redforge arena` and `redforge evolve` on `cyuxSz/CrustyRedForge`.
+- **Kaggle Linux Runner:** [`cloud/kaggle_runner.ipynb`](cloud/kaggle_runner.ipynb) ready to run `redforge arena` and `redforge evolve` on `cyuxSz/KOVAL`.
 
 ---
 
