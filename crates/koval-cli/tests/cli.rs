@@ -201,6 +201,8 @@ fn two_builds_of_a_program_are_compared_with_their_own_files() {
         assert!(stdout.contains(line), "{line} is missing:\n{stdout}");
     }
 
+    assert!(stdout.contains("both ended with code 3"), "{stdout}");
+
     let (ok, stdout, stderr) = run(&["--output", "out.txt"]);
     assert!(
         !ok && stdout.contains("out.txt differs"),

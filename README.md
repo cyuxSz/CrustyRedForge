@@ -249,13 +249,13 @@ cargo run --release -p koval-ui
 
 `evaluate` and `program` print a short summary. Add `--json` for the full result.
 
-`program` runs both builds as they are, without the sandbox, so only use it with programs you trust. They get a clean environment (`--pass-env NAME` adds a variable) and a new copy of `--files` on every run. Peak memory is that of the largest process on Linux and that of the program itself on Windows.
+`program` runs both builds as they are, without the sandbox, so only use it with programs you trust. They get a clean environment (`--pass-env NAME` adds a variable) and a new copy of `--files` on every run. Only the exit code, what they print to standard output and the files named with `--output` are compared. Peak memory is that of the largest process on Linux and that of the program itself on Windows.
 
 `budget` keeps its mark in `koval-mark.json`. By default a build may be 1% larger and use 5% more memory, and memory only counts when every new run is above every old one. Time is shown, but it depends on the machine and only counts with `--max-slower`.
 
 `hotspots` counts instructions and heap with Valgrind on Linux, and reads the size of each function with `nm`. The program needs its symbols. It counts work, not time spent waiting.
 
-`--goal` also works in `evolve`, `arena`, `evaluate` and `sweep`. With `speed`, `memory` or `size`, the other two may get at most 10% worse unless `--max-slower`, `--max-more-memory` or `--max-larger` say otherwise. No limit in time below 2% can be proven, so that is the smallest one that counts.
+`--goal` also works in `evolve`, `arena`, `evaluate` and `sweep`. With `speed`, `memory` or `size`, the other two may get at most 10% worse unless `--max-slower`, `--max-more-memory` or `--max-larger` say otherwise. No limit in time below 2% can be proven, so that is the smallest one that counts. Changes in memory below 5% count as noise.
 
 ---
 

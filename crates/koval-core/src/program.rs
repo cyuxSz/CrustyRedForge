@@ -21,6 +21,8 @@ use std::process::Command;
 
 /// Fewest pairs whose interval holds the median 95% of the time.
 const MIN_ROUNDS: usize = 6;
+/// A score below this is a worse program. Above it, a few bytes more do not matter.
+const WORSE_SCORE: f64 = -0.5;
 
 /// How to run a program: its arguments, its files and what it writes.
 #[derive(Debug, Clone, Default)]
@@ -515,6 +517,13 @@ pub fn compare_programs(
     let (expected, _) = case
         .run(&original)
         .map_err(|e| format!("the original: {e}"))?;
+    if expected.parts.iter().all(|(_, content)| content.is_empty()) {
+        return Err(
+            "the original prints nothing and no file it writes was named, so any program would \
+             look the same; name one with `--output`"
+                .into(),
+        );
+    }
     report.exit_code = expected.exit_code;
     let comparison = Comparison {
         tolerance: cfg.tolerance,
@@ -572,8 +581,16 @@ impl ProgramReport {
         match (&self.failure_reason, &self.limit_broken) {
             (Some(reason), _) => Err(format!("the new program answers differently: {reason}")),
             (None, Some(reason)) => Err(format!("the new program breaks a limit: {reason}")),
+            (None, None) if self.is_worse() => Err(format!(
+                "the new program is worse for this goal (score {:+.1})",
+                self.score_delta
+            )),
             (None, None) => Ok(()),
         }
+    }
+
+    fn is_worse(&self) -> bool {
+        self.score_delta < WORSE_SCORE
     }
 
     pub fn summary(&self) -> String {
@@ -581,11 +598,16 @@ impl ProgramReport {
             return format!("Rejected: the new program does not answer the same, {reason}");
         }
         let mut lines = vec![format!(
-            "Answers  {}",
+            "Answers  {}{}",
             if self.identical {
                 "identical on every run"
             } else {
                 "within the tolerance on every run, not identical"
+            },
+            if self.exit_code == 0 {
+                String::new()
+            } else {
+                format!(", but both ended with code {}", self.exit_code)
             }
         )];
         let timing = |name: &str, timing: &Timing| {
@@ -675,6 +697,29 @@ mod tests {
         assert!(bytes.accepts(&[200, 10], &[202, 9]) && !numbers.accepts(&[200, 10], &[202, 9]));
         assert!(!bytes.accepts(&[200, 10], &[203, 10]) && !bytes.accepts(&[1], &[1, 1]));
         assert!(!Tolerance::default().accepts(b"1", b"2"));
+    }
+
+    #[test]
+    fn a_worse_program_is_never_accepted() {
+        let report = |score_delta| ProgramReport {
+            same_answers: true,
+            identical: true,
+            tolerance: Tolerance::default(),
+            failure_reason: None,
+            exit_code: 3,
+            time: None,
+            startup: None,
+            peak_memory_kb: None,
+            binary_bytes: Sides {
+                baseline: 100,
+                candidate: 100,
+            },
+            score_delta,
+            limit_broken: None,
+        };
+        assert!(report(-40.0).accepted().unwrap_err().contains("worse"));
+        assert!(report(0.0).accepted().is_ok() && report(-0.1).accepted().is_ok());
+        assert!(report(0.0).summary().contains("both ended with code 3"));
     }
 
     #[test]
