@@ -17,6 +17,7 @@ enum Tok<'a> {
     /// Zig `@name`.
     Builtin(&'a str),
     Str(&'a str),
+    Header(&'a str),
     /// `::`
     PathSep,
     Punct(u8),
@@ -139,6 +140,22 @@ fn tokenize(src: &str, lang: Language) -> Vec<Tok<'_>> {
             b'\\' if next == Some(b'\\') && lang == Language::Zig => {
                 i = run_end(bytes, i, |c| c != b'\n');
                 toks.push(Tok::Other);
+            }
+            b'<' if matches!(lang, Language::C | Language::Cpp)
+                && matches!(
+                    toks.as_slice(),
+                    [.., Tok::Punct(b'#'), Tok::Ident("include")]
+                ) =>
+            {
+                // Within a header name even comment delimiters are literal bytes.
+                let end = run_end(bytes, i + 1, |c| c != b'>' && c != b'\n');
+                if bytes.get(end) == Some(&b'>') {
+                    toks.push(Tok::Header(text(i + 1, end)));
+                    i = end + 1;
+                } else {
+                    toks.push(Tok::Other);
+                    i = end;
+                }
             }
             b'"' => {
                 let end = quoted_end(bytes, i + 1, b'"', lang);
@@ -329,7 +346,58 @@ fn check_use_tree<'a>(
     }
 }
 
+// Check macro arguments before the import walker skips whole use trees.
+fn check_rust_macros(toks: &[Tok<'_>]) -> Result<(), String> {
+    use Tok::{Ident, PathSep, Punct};
+    let mut depth = 0usize;
+    let mut args = None;
+    for (i, tok) in toks.iter().enumerate() {
+        match &toks[i..] {
+            [Ident("extern"), Ident("crate"), ..] => return Err(forbidden("extern crate")),
+            [Punct(b'$'), Ident(_), PathSep | Punct(b'!'), ..]
+            | [PathSep, Punct(b'$'), ..]
+            | [Punct(b'#'), Punct(b'['), Punct(b'$'), ..]
+            | [Punct(b'#'), Punct(b'!'), Punct(b'['), Punct(b'$'), ..] => {
+                return Err(forbidden("macro-generated path, invocation or attribute"));
+            }
+            [Ident("debug_assertions" | "overflow_checks"), ..] => {
+                return Err(forbidden("build configuration"));
+            }
+            _ => {}
+        }
+        match tok {
+            Punct(b'(' | b'[' | b'{') => {
+                depth += 1;
+                if args.is_none()
+                    && i >= 2
+                    && toks[i - 1] == Punct(b'!')
+                    && matches!(toks[i - 2], Ident(_))
+                {
+                    args = Some(depth);
+                }
+            }
+            Punct(b')' | b']' | b'}') => {
+                if args == Some(depth) {
+                    args = None;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Ident(name)
+                if args.is_some()
+                    && (matches!(*name, "std" | "fs")
+                        || is_banned_rust_macro(name)
+                        || name.starts_with("include_")) =>
+            {
+                return Err(forbidden(format!("macro argument {name}")));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn check_rust(toks: &[Tok<'_>]) -> Result<(), String> {
+    check_rust_macros(toks)?;
     let mut attribute_end = 0;
     let mut i = 0usize;
     while i < toks.len() {
@@ -338,16 +406,6 @@ fn check_rust(toks: &[Tok<'_>]) -> Result<(), String> {
             Tok::Ident("use") if toks.get(i + 1) != Some(&Tok::Punct(b'<')) => {
                 i = check_use_tree(toks, i + 1, &mut Vec::new(), 0)?.max(i + 1);
                 continue;
-            }
-            Tok::Ident("crate")
-                if i > 0
-                    && toks[i - 1] == Tok::Ident("extern")
-                    && toks.get(i + 1) == Some(&Tok::Ident("std"))
-                    && toks.get(i + 2) == Some(&Tok::Ident("as")) =>
-            {
-                return Err(
-                    "renaming `std` is forbidden: it hides which modules a candidate uses".into(),
-                );
             }
             Tok::Ident("std") if toks.get(i + 1) == Some(&Tok::PathSep) => match toks.get(i + 2) {
                 Some(Tok::Ident(m)) if is_banned_rust_module(m) => {
@@ -436,45 +494,28 @@ fn check_blood(toks: &[Tok<'_>]) -> Result<(), String> {
 fn is_banned_zig_module(name: &str) -> bool {
     matches!(
         name,
-        "fs" | "process" | "net" | "http" | "os" | "c" | "DynLib" | "Build"
+        "fs" | "process" | "net" | "http" | "os" | "c" | "DynLib" | "Build" | "posix"
     )
 }
-/// `std.posix` names that reach files, processes, the network or clocks. Reading and writing the
-/// standard streams stays allowed.
-const ZIG_POSIX_BANNED_PREFIXES: [&str; 22] = [
-    "getenv",
-    "open",
-    "socket",
-    "connect",
-    "bind",
-    "listen",
-    "accept",
-    "send",
-    "recv",
-    "exec",
-    "fork",
-    "kill",
-    "ptrace",
-    "unlink",
-    "rename",
-    "mkdir",
-    "rmdir",
-    "link",
-    "symlink",
-    "chdir",
-    "clock_",
-    "getrandom",
-];
 
 fn check_zig(toks: &[Tok<'_>], allow_unsafe: bool) -> Result<(), String> {
     for (i, tok) in toks.iter().enumerate() {
         // Index of the `.` that would follow this mention of the standard library.
         let after_std = match *tok {
+            Tok::Ident(name) if name.contains('\\') => return Err(forbidden("escaped identifier")),
+            Tok::Ident("runtime_safety") => return Err(forbidden("runtime_safety")),
+            Tok::Ident("builtin") if toks.get(i + 1) != Some(&Tok::Punct(b'=')) => {
+                if !matches!(&toks[i+1..], [Tok::Punct(b'.'), Tok::Ident(field), ..] if *field != "mode")
+                {
+                    return Err(forbidden("builtin mode or alias"));
+                }
+                continue;
+            }
             Tok::Builtin(name @ ("cImport" | "embedFile")) => {
                 return Err(forbidden(format!("@{name}")));
             }
             Tok::Builtin("extern") if !allow_unsafe => return Err(forbidden("@extern")),
-            Tok::Ident("asm") if !allow_unsafe => return Err(forbidden("asm")),
+            Tok::Ident(name @ ("asm" | "extern")) if !allow_unsafe => return Err(forbidden(name)),
             Tok::Builtin("import") => {
                 let (Some(Tok::Punct(b'(')), Some(Tok::Str(name)), Some(Tok::Punct(b')'))) =
                     (toks.get(i + 1), toks.get(i + 2), toks.get(i + 3))
@@ -482,7 +523,19 @@ fn check_zig(toks: &[Tok<'_>], allow_unsafe: bool) -> Result<(), String> {
                     return Err("@import must name its module directly".into());
                 };
                 match *name {
-                    "builtin" => continue,
+                    "builtin" => {
+                        if i >= 2
+                            && toks[i - 2..i] == [Tok::Ident("builtin"), Tok::Punct(b'=')]
+                            && toks.get(i + 4) == Some(&Tok::Punct(b';'))
+                        {
+                            continue;
+                        }
+                        if matches!(&toks[i+4..], [Tok::Punct(b'.'), Tok::Ident(field), ..] if *field != "mode")
+                        {
+                            continue;
+                        }
+                        return Err(forbidden("builtin mode or alias"));
+                    }
                     "std" => {}
                     _ => {
                         return Err(format!(
@@ -500,11 +553,10 @@ fn check_zig(toks: &[Tok<'_>], allow_unsafe: bool) -> Result<(), String> {
                 i + 4
             }
             Tok::Ident("std") => {
-                let is_field = i > 0 && toks[i - 1] == Tok::Punct(b'.');
                 let is_definition = i > 0
                     && toks[i - 1] == Tok::Ident("const")
                     && toks.get(i + 1) == Some(&Tok::Punct(b'='));
-                if is_field || is_definition {
+                if is_definition {
                     continue;
                 }
                 i + 1
@@ -522,18 +574,8 @@ fn check_zig(toks: &[Tok<'_>], allow_unsafe: bool) -> Result<(), String> {
         if is_banned_zig_module(module) {
             return Err(forbidden(format!("std.{module}")));
         }
-        if *module == "posix" {
-            match (toks.get(after_std + 2), toks.get(after_std + 3)) {
-                (Some(Tok::Punct(b'.')), Some(Tok::Ident(name))) => {
-                    if ZIG_POSIX_BANNED_PREFIXES
-                        .iter()
-                        .any(|p| name.starts_with(p))
-                    {
-                        return Err(forbidden(format!("std.posix.{name}")));
-                    }
-                }
-                _ => return Err(forbidden("std.posix as a whole")),
-            }
+        if *module == "debug" && toks.get(after_std + 2) != Some(&Tok::Punct(b'.')) {
+            return Err(forbidden("std.debug alias"));
         }
     }
     Ok(())
@@ -544,14 +586,24 @@ fn is_banned_c_name(name: &str) -> bool {
         name,
         "system"
             | "popen"
-            | "execl"
-            | "execle"
-            | "execlp"
-            | "execv"
-            | "execve"
-            | "execveat"
-            | "execvp"
-            | "execvpe"
+            | "open"
+            | "opendir"
+            | "unlink"
+            | "rename"
+            | "kill"
+            | "ptrace"
+            | "mmap"
+            | "mmap64"
+            | "openat64"
+            | "creat64"
+            | "WinExec"
+            | "__has_include"
+            | "__has_include_next"
+            | "__has_embed"
+            | "__has_feature"
+            | "__has_extension"
+            | "NDEBUG"
+            | "__OPTIMIZE__"
             | "fexecve"
             | "fork"
             | "vfork"
@@ -574,7 +626,16 @@ fn is_banned_c_name(name: &str) -> bool {
             | "dlmopen"
             | "dlsym"
             | "dlvsym"
-    )
+    ) || [
+        "exec",
+        "CreateFile",
+        "LoadLibrary",
+        "CreateProcess",
+        "ShellExecute",
+        "__SANITIZE_",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
 }
 fn is_banned_cpp_name(name: &str) -> bool {
     matches!(
@@ -622,25 +683,70 @@ fn splice_lines(src: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// `#include <name>` with a plain name. Quoted and absolute includes read files of the host, and
-/// a kernel is a single file, so it never needs them.
-fn check_include(rest: &[Tok<'_>]) -> Result<(), String> {
-    let plain = rest.first() == Some(&Tok::Punct(b'<')) && {
-        let name = &rest[1..rest.len().min(32)];
-        name.iter()
-            .position(|t| *t == Tok::Punct(b'>'))
-            .is_some_and(|end| {
-                let name = &name[..end];
-                let dots = |w: &[Tok<'_>]| w == [Tok::Punct(b'.'), Tok::Punct(b'.')];
-                !name.is_empty() && name[0] != Tok::Punct(b'/') && !name.windows(2).any(dots)
-            })
-    };
-    if plain {
-        Ok(())
-    } else {
-        Err("only `#include <header>` of the standard library is allowed".into())
-    }
-}
+const STANDARD_HEADERS: &[&str] = &[
+    "assert.h",
+    "ctype.h",
+    "errno.h",
+    "float.h",
+    "inttypes.h",
+    "limits.h",
+    "math.h",
+    "stdbool.h",
+    "stddef.h",
+    "stdint.h",
+    "stdio.h",
+    "stdlib.h",
+    "string.h",
+    "stdarg.h",
+    "algorithm",
+    "array",
+    "bit",
+    "bitset",
+    "cassert",
+    "cctype",
+    "cerrno",
+    "cfloat",
+    "charconv",
+    "cinttypes",
+    "climits",
+    "cmath",
+    "complex",
+    "cstddef",
+    "cstdint",
+    "cstdio",
+    "cstdlib",
+    "cstring",
+    "deque",
+    "functional",
+    "iomanip",
+    "iostream",
+    "istream",
+    "iterator",
+    "limits",
+    "list",
+    "map",
+    "memory",
+    "new",
+    "numbers",
+    "numeric",
+    "optional",
+    "ostream",
+    "queue",
+    "ranges",
+    "set",
+    "span",
+    "sstream",
+    "stack",
+    "string",
+    "string_view",
+    "tuple",
+    "type_traits",
+    "unordered_map",
+    "unordered_set",
+    "utility",
+    "variant",
+    "vector",
+];
 
 fn check_c_family(src: &str, lang: Language, allow_unsafe: bool) -> Result<(), String> {
     for trigraph in ["??/", "??="] {
@@ -659,8 +765,7 @@ fn check_c_family(src: &str, lang: Language, allow_unsafe: bool) -> Result<(), S
         match *tok {
             Tok::Ident(name)
                 if is_banned_c_name(name)
-                    || (lang == Language::Cpp && is_banned_cpp_name(name))
-                    || (name == "open" && next == Some(&Tok::Punct(b'('))) =>
+                    || (lang == Language::Cpp && is_banned_cpp_name(name)) =>
             {
                 return Err(forbidden(name));
             }
@@ -674,11 +779,18 @@ fn check_c_family(src: &str, lang: Language, allow_unsafe: bool) -> Result<(), S
                 return Err("escaped characters in identifiers are forbidden".into());
             }
             Tok::Punct(b'#') => match next {
-                Some(Tok::Ident("include" | "include_next" | "import")) => {
-                    check_include(&toks[i + 2..])?;
+                Some(Tok::Ident("include")) => {
+                    if !matches!(toks.get(i+2), Some(Tok::Header(name)) if STANDARD_HEADERS.contains(name))
+                    {
+                        return Err(
+                            "only listed standard #include <header> directives are allowed".into(),
+                        );
+                    }
                 }
-                Some(Tok::Ident("embed")) => return Err(forbidden("#embed")),
-                Some(Tok::Punct(b'#')) if !allow_unsafe => {
+                Some(Tok::Ident(name @ ("embed" | "import" | "include_next"))) => {
+                    return Err(forbidden(name));
+                }
+                Some(Tok::Punct(b'#')) => {
                     return Err("`##` forbidden: it builds names the filter cannot read".into());
                 }
                 _ => {}
@@ -812,6 +924,127 @@ mod tests {
     }
 
     #[test]
+    fn c_names_and_headers_are_checked_without_calls() {
+        for lang in [Language::C, Language::Cpp] {
+            for name in [
+                "open",
+                "openat",
+                "creat",
+                "opendir",
+                "unlink",
+                "rename",
+                "kill",
+                "ptrace",
+                "mmap",
+                "fork",
+                "execv",
+                "popen",
+                "system",
+                "socket",
+                "dlopen",
+                "syscall",
+                "CreateFileW",
+                "LoadLibraryExA",
+                "WinExec",
+                "CreateProcessA",
+                "ShellExecuteW",
+            ] {
+                assert_rejected(
+                    lang,
+                    &[&format!("( {name} )(0);"), &format!("p = &{name};")],
+                );
+            }
+            assert_rejected(
+                lang,
+                &[
+                    "#include <sys/types.h>",
+                    "#include <unknown>",
+                    "#embed \"x\"",
+                    "#if __has_include(<stdio.h>)",
+                    "#include <std/**/io.h>",
+                    "#include H",
+                ],
+            );
+            assert!(check_source("#define J(a,b) a##b", lang, true).is_err());
+            assert_accepted(
+                lang,
+                &["#include <stdio.h>\n/* open */ fread(buf,1,n,stdin); fwrite(buf,1,n,stdout);"],
+            );
+        }
+    }
+
+    #[test]
+    fn rust_macro_substitution_cannot_hide_paths() {
+        assert_rejected(
+            Language::Rust,
+            &[
+                "macro_rules! m { ($a:ident,$b:ident) => { $a::$b } }",
+                "macro_rules! m { ($a:ident) => { $a!(\"x\") } }",
+                "macro_rules! m { ($a:meta) => { #[$a] mod x; } }",
+                "m!(std,fs)",
+                "m![fs]",
+                "m!{env}",
+                "m!(a, (include_bytes))",
+                "extern crate core;",
+                "use std::{io, fs};",
+                "include ! (\"x\");",
+                "option_env ! (\"x\");",
+            ],
+        );
+        assert_accepted(
+            Language::Rust,
+            &["macro_rules! sum { ($($x:expr),*) => { 0 $(+ $x)* } } sum!(1,2);"],
+        );
+    }
+
+    #[test]
+    fn zig_rejects_all_posix_and_escaped_module_names() {
+        assert_rejected(
+            Language::Zig,
+            &[
+                "const read = std.posix.read;",
+                "const file = Container.std.fs;",
+                "const p = std.@\"\\x66s\";",
+                "const p = @field(std, \"posix\");",
+                "const p = @import(\"std\").posix.write;",
+            ],
+        );
+    }
+
+    #[test]
+    fn review_build_switches_are_rejected() {
+        for lang in [Language::C, Language::Cpp] {
+            assert_rejected(
+                lang,
+                &[
+                    "#ifdef NDEBUG",
+                    "__has_feature(x)",
+                    "__has_extension(x)",
+                    "#if __OPTIMIZE__",
+                    "defined(__SANITIZE_ADDRESS__)",
+                ],
+            );
+        }
+        assert_rejected(
+            Language::Zig,
+            &[
+                "builtin.mode",
+                "@import(\"builtin\").mode",
+                "const b = @import(\"builtin\"); _ = b.mode;",
+                "std.debug.runtime_safety",
+            ],
+        );
+        assert_rejected(
+            Language::Rust,
+            &[
+                "#[cfg(debug_assertions)]",
+                "cfg!(not(debug_assertions))",
+                "#[cfg_attr(overflow_checks, inline)]",
+            ],
+        );
+    }
+
+    #[test]
     fn rust_paths_are_recognized_however_they_are_written() {
         assert_rejected(
             Language::Rust,
@@ -900,7 +1133,7 @@ mod tests {
         assert_accepted(
             Language::Zig,
             &[
-                "const std = @import(\"std\");\n// std.fs in a comment\nconst t =\n    \\\\std.fs in text\n;\npub fn main() !void { _ = try std.posix.read(std.posix.STDIN_FILENO, &buf); }",
+                "const std = @import(\"std\");\n// std.fs in a comment\nconst t =\n    \\\\std.fs in text\n;\npub fn main() !void { _ = std.io.getStdIn(); }",
                 "const print = @import(\"std\").debug.print; pub fn main() void {}",
             ],
         );
@@ -944,7 +1177,7 @@ mod tests {
         assert_accepted(
             Language::C,
             &[
-                "#include <stdio.h>\n#include <sys/types.h>\n#define MAX(a, b) \\\n  ((a) > (b) ? (a) : (b))\nint main(void) { puts(\"system(open)\"); char c = '\\''; int open = c % 2 ? 1 : 0; return open; }",
+                "#include <stdio.h>\n#include <stdint.h>\n#define MAX(a, b) \\\n  ((a) > (b) ? (a) : (b))\nint main(void) { puts(\"system(open)\"); char c = '\\''; int opened = c % 2 ? 1 : 0; return opened; }",
             ],
         );
         assert_accepted(
@@ -995,7 +1228,11 @@ mod tests {
             (Language::Go, "go_candidate/src/main.go"),
         ] {
             let src = std::fs::read_to_string(kernels.join(file)).expect("read kernel");
-            assert_eq!(check_source(&src, lang, false), Ok(()), "{file}");
+            assert_eq!(
+                crate::contract::validate_source(lang, &src, false),
+                Ok(()),
+                "{file}"
+            );
         }
     }
 

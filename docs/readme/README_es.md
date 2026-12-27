@@ -23,7 +23,7 @@ y mide latencia, Peak RSS, tamaño binario y economía de tokens de IA entre len
 
 Un LLM solo genera buenas hipótesis, pero no puede medir hardware real ni atrapar divergencias silenciosas o fugas de memoria/credenciales. **CrustyRedForge** cierra el ciclo con verificación determinista, aislamiento por capacidades y aprendizaje de revisiones:
 
-- **Oráculo inmutable bit-a-bit (Puerta 1) + aislamiento `env_clear()`:** compila tu kernel base bajo el ABI binario ([`contracts/abi_spec.md`](../../contracts/abi_spec.md)) y fija un SHA-256 sobre frames deterministas, *fuzzing* y perfiles adversariales (`--corpus-profile standard|security|stress`). Cada candidato corre aislado con `env_clear()` + `bwrap --clearenv` / `prlimit` y cada compilador limpia llaves/tokens del entorno.
+- **Oráculo inmutable bit-a-bit (Puerta 1) + aislamiento `env_clear()`:** compila tu kernel base bajo el ABI binario ([`contracts/abi_spec.md`](../../contracts/abi_spec.md)) y fija un SHA-256 sobre frames deterministas, *fuzzing* y perfiles adversariales (`--corpus-profile standard|security|stress`). Los candidatos arrancan con el entorno limpio y los compiladores retiran las variables sensibles.
 - **Adaptadores conectables + Blood `v0.0.23` con `caps: [.Stdio]`:** soporta **Rust** (`Forge` + `LLVM` con `-F unsafe-code`), **Blood `v0.0.23`** (`package.blood` bloqueado con `caps: [.Stdio]` + `test_caps: []`, `blood profile --alloc --heap-live` real y GC de cachés `v1/ws`), **Zig `0.14.0`** (`ReleaseSafe → ReleaseFast`), **C17 / C++20** (`ASan+UBSan → -O3`) **Go** (solo biblioteca estándar) y **Rattle** (`rattle-proved` en `strict`). Un módulo experimental compara funciones de **JavaScript** (`redforge js`).
 - **Arena multi-lenguaje (`redforge arena`):** enfrenta múltiples lenguajes contra el mismo oráculo SHA-256 generando tablas Markdown/JSON con Latencia, Speedup, Peak RSS, Binario, Garantía de Seguridad, perfilado de Blood y **Tokenomics** (`speedup / 1k tokens`).
 - **Puerta 1.5 (12 categorías) + ingesta automática de CodeRabbit (`redforge ingest-reviews`):** penaliza warnings (`-2 pts`) y picos anti-DoS (`>2.5×`, `-25 pts`), ingiere comentarios reales de PRs/CodeRabbit en SQLite anonimizados automáticamente, y limpia builds + almacenes `v1/ws` huérfanos (`--keep-gens 2` y `redforge clean`).
@@ -36,6 +36,18 @@ Un LLM solo genera buenas hipótesis, pero no puede medir hardware real ni atrap
 <div align="center">
   <img src="../assets/architecture.png" alt="Diagrama del pipeline multi-lenguaje de CrustyRedForge v1.5.0" width="960" />
 </div>
+
+## Aislamiento y límites
+
+Los filtros detectan patrones conocidos. **La barrera durante la ejecución es bubblewrap** en Linux. En Debian o Ubuntu, instala el paquete con `sudo apt install bubblewrap` y comprueba que `redforge doctor` indique `bwrap` o `bwrap+prlimit`. Los compiladores se ejecutan en el equipo anfitrión. Usa una máquina dedicada o virtual si el código no es de confianza.
+
+En modo estricto se exige bubblewrap para propuestas del modelo, lotes JSON y `candidate_code` de MCP. Solo para código de confianza, puedes usar `--allow-unsandboxed` en `arena` o `evolve`, o `allow_unsandboxed: true` en MCP. Sin encierro, el programa puede acceder a tus archivos y a la red. Los archivos indicados con `--entry` o `--candidate` y los ejemplos de `--dry-run` siguen funcionando con un aviso. Si se pide `--dry-run` junto con un lote, se usan los ejemplos internos. Las reparaciones del modelo requieren encierro o autorización. Cada medición de MCP devuelve `sandbox` y `sandbox_warning`.
+
+C y C++ admiten una lista de cabeceras estándar entre ángulos y permiten `fread` y `fwrite`. En Zig usa `std.io` para los flujos estándar. En Rust se rechazan macros que formen rutas, invocaciones o atributos con variables. Estos filtros también detectan consultas a la configuración de compilación.
+
+Cada compilación o mezcla de perfiles dispone de 120 segundos y 1 MiB por flujo de salida. En Linux, si está disponible, `prlimit` limita los datos y cada archivo a 4 GiB. En Unix se detiene el grupo de procesos. La reparación recibe la clase de fallo, el código de salida o la primera diferencia y las longitudes. Los errores del compilador se depuran y recortan a 4 KiB. El texto del candidato se marca como no fiable en el informe local.
+
+Usa una carpeta de trabajo dedicada. Tanto `clean` como MCP comprueban la marca `.redforge-workspace` antes de borrar compilaciones, incluidas las de `g25_*`. Se exceptúan `.redforge_tmp` y `.redforge_*_tmp`.
 
 ## Arena verificada — `kv_hash_kernel` (`strict` · `security` · 496 cuadros × 6)
 

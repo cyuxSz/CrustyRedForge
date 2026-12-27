@@ -116,7 +116,7 @@ impl Proposer for AiConfig {
             ask.attempt,
             ask.error_kind,
             ask.diagnostic,
-            ask.counterexample_hex,
+            None,
             ask.baseline_code,
             ask.allow_unsafe,
             Some(tokens),
@@ -193,16 +193,16 @@ pub fn generate_candidates_tracked(
     persistent: bool,
     tracker: Option<&RunTokenTracker>,
 ) -> Result<CandidateBatch, String> {
-    if let Some(path) = &cfg.candidates_file {
-        let raw = fs::read_to_string(path)
-            .map_err(|e| format!("failed reading candidates file {}: {e}", path.display()))?;
-        return parse_and_validate_batch(&raw, allow_unsafe_rust).map_err(|e| e.to_string());
-    }
-
     let blood_available = explore_languages.contains(&Language::Blood);
     cfg.validate_generation()?;
     if cfg.dry_run {
         return Ok(deterministic_dry_run_batch(generation, blood_available));
+    }
+
+    if let Some(path) = &cfg.candidates_file {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed reading candidates file {}: {e}", path.display()))?;
+        return parse_and_validate_batch(&raw, allow_unsafe_rust).map_err(|e| e.to_string());
     }
 
     let rules_text = learned_rules
@@ -221,14 +221,11 @@ pub fn generate_candidates_tracked(
         .iter()
         .take(8)
         .map(|d| {
-            let hex_note = d
-                .shrunk_hex
-                .as_deref()
-                .map(|h| format!(" | shrunk_input_hex={h}"))
-                .unwrap_or_default();
             format!(
-                "- [AVOID] {} ({}): {}{}",
-                d.language, d.strategy, d.failure_reason, hex_note
+                "- [AVOID] {} ({}): {}",
+                d.language,
+                d.strategy,
+                redforge_core::oracle::runtime_feedback(&d.failure_reason)
             )
         })
         .collect::<Vec<_>>()
@@ -347,7 +344,7 @@ Reference baseline (`{base_lang}`):\n```\n{baseline_code}\n```",
     parse_and_validate_single(&raw_content, allow_unsafe).map_err(|e| e.to_string())
 }
 
-/// Self-healing repair turn: feeds exact compiler stderr or shrunk Gate 1 counterexample back to the LLM.
+/// Counterexamples stay local even when a model repairs the candidate.
 #[allow(clippy::too_many_arguments)]
 pub fn repair_candidate(
     cfg: &AiConfig,
@@ -355,7 +352,7 @@ pub fn repair_candidate(
     attempt: u32,
     error_kind: &str,
     diagnostic: &str,
-    shrunk_hex: Option<&str>,
+    _shrunk_hex: Option<&str>,
     baseline_code: &str,
     allow_unsafe_rust: bool,
 ) -> Result<CandidateProposal, String> {
@@ -365,7 +362,7 @@ pub fn repair_candidate(
         attempt,
         error_kind,
         diagnostic,
-        shrunk_hex,
+        None,
         baseline_code,
         allow_unsafe_rust,
         None,
@@ -379,7 +376,7 @@ pub fn repair_candidate_tracked(
     attempt: u32,
     error_kind: &str,
     diagnostic: &str,
-    shrunk_hex: Option<&str>,
+    _shrunk_hex: Option<&str>,
     baseline_code: &str,
     allow_unsafe_rust: bool,
     tracker: Option<&RunTokenTracker>,
@@ -389,17 +386,41 @@ pub fn repair_candidate_tracked(
     }
 
     let system_prompt = include_str!("../../../AGENTS.md");
-    let shrunk_section = shrunk_hex
-        .map(|h| format!("Minimal shrunk failing input frame (hex): {h}\n"))
-        .unwrap_or_default();
+    let user_prompt = repair_prompt(failing, attempt, error_kind, diagnostic, baseline_code);
+    let (raw_content, p_tok, c_tok) = dispatch_llm(cfg, system_prompt, &user_prompt, 0.20)?;
+    if let Some(tr) = tracker {
+        tr.record(failing.language.as_str(), p_tok, c_tok, true);
+    } else {
+        record_untracked(p_tok, c_tok);
+    }
+    parse_and_validate_single(&raw_content, allow_unsafe_rust).map_err(|e| e.to_string())
+}
+
+fn repair_prompt(
+    failing: &CandidateProposal,
+    attempt: u32,
+    error_kind: &str,
+    diagnostic: &str,
+    baseline_code: &str,
+) -> String {
+    let (error_kind, diagnostic) = if error_kind == "COMPILE_ERROR" {
+        (
+            "COMPILE_ERROR",
+            redforge_core::compiler::compiler_feedback(diagnostic),
+        )
+    } else {
+        (
+            "GATE_1_FAILURE",
+            redforge_core::oracle::runtime_feedback(diagnostic),
+        )
+    };
     let lang_rules = adapter_for(failing.language).prompt_rules();
 
-    let user_prompt = format!(
+    format!(
         "REPAIR TURN #{attempt} for candidate `{id}` ({lang}/{backend}, strategy `{strat}`).\n\
 Language contract: {lang_rules}\n\
 Failure category: {error_kind}\n\
-Exact error / diagnostic:\n```\n{diagnostic}\n```\n\
-{shrunk_section}\n\
+Diagnostic:\n```\n{diagnostic}\n```\n\
 Return a SINGLE repaired candidate as STRICT JSON object (NOT a batch array) with keys:\n\
 `id`, `language`, `backend`, `strategy`, `hypothesis`, `invariants`, `source_code`.\n\
 Keep the same `id`, `language`, and `backend`. Fix the exact bug without dropping any invariant or introducing compiler warnings.\n\n\
@@ -410,15 +431,7 @@ Reference baseline source code (for exact semantics):\n```\n{baseline_code}\n```
         backend = failing.backend.as_str(),
         strat = failing.strategy,
         bad_code = failing.source_code
-    );
-
-    let (raw_content, p_tok, c_tok) = dispatch_llm(cfg, system_prompt, &user_prompt, 0.20)?;
-    if let Some(tr) = tracker {
-        tr.record(failing.language.as_str(), p_tok, c_tok, true);
-    } else {
-        record_untracked(p_tok, c_tok);
-    }
-    parse_and_validate_single(&raw_content, allow_unsafe_rust).map_err(|e| e.to_string())
+    )
 }
 
 fn build_http_agent() -> ureq::Agent {
@@ -820,6 +833,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repair_prompt_allows_only_metadata_or_redacted_compiler_errors() {
+        let batch = deterministic_dry_run_batch(1, false);
+        let candidate = &batch.candidates[0];
+        let prompt = repair_prompt(
+            candidate,
+            1,
+            "GATE_1_FAILURE",
+            "non-zero exit: 9\nSECRET_PAYLOAD",
+            "",
+        );
+        assert!(prompt.contains("non-zero exit: 9"));
+        assert!(!prompt.contains("SECRET_PAYLOAD"));
+        let prompt = repair_prompt(
+            candidate,
+            1,
+            "COMPILE_ERROR",
+            "error[E0308]: wrong type\n --> /private/file.rs",
+            "",
+        );
+        assert!(prompt.contains("wrong type"));
+        assert!(!prompt.contains("/private/file.rs"));
+    }
+
+    #[test]
     fn missing_or_blank_keys_require_explicit_dry_run() {
         let mut cfg = AiConfig::from_env(false, None);
         let generate = |cfg: &AiConfig| {
@@ -845,6 +882,8 @@ mod tests {
             assert!(err.contains("REDFORGE_API_KEY") && err.contains("--dry-run"));
         }
         cfg.dry_run = true;
+        assert!(generate(&cfg).is_ok());
+        cfg.candidates_file = Some("missing-batch.json".into());
         assert!(generate(&cfg).is_ok());
     }
 

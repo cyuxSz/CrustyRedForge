@@ -139,6 +139,9 @@ jobs:
 
       - name: Verify Internal Build Cleaner, Blood Store GC & SQLite Memory
         run: |
+          for workspace in .redforge_tmp .redforge_arena_tmp .redforge_sweep_tmp; do
+            test -f "$workspace/.redforge-workspace"
+          done
           ./target/release/redforge clean --workdir .redforge_tmp --keep-shared-cache
           ./target/release/redforge clean --workdir .redforge_arena_tmp --keep-shared-cache
           ./target/release/redforge clean --workdir .redforge_sweep_tmp --keep-shared-cache

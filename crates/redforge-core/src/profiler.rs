@@ -35,6 +35,15 @@ impl HardwareProfile {
     }
 
     pub fn format_digest(&self) -> String {
+        self.digest(true)
+    }
+
+    /// Free-form profile lines share a pipe with the candidate.
+    pub fn model_digest(&self) -> String {
+        self.digest(false)
+    }
+
+    fn digest(&self, local: bool) -> String {
         let mut parts = vec![if self.peak_rss_kb == 0 {
             "peak_rss=unavailable".into()
         } else {
@@ -61,10 +70,10 @@ impl HardwareProfile {
         if let Some(vram) = self.vram_kb {
             parts.push(format!("vram={}KB", vram));
         }
-        if let Some(bp) = &self.blood_profile_summary {
+        if local && let Some(bp) = &self.blood_profile_summary {
             parts.push(format!("blood_profile=[{bp}]"));
         }
-        if !self.blood_budget_warnings.is_empty() {
+        if local && !self.blood_budget_warnings.is_empty() {
             parts.push(format!(
                 "budget_warnings=[{}]",
                 self.blood_budget_warnings.join(" ; ")
@@ -201,7 +210,8 @@ pub(crate) fn collect_hardware_profile_with_file(
     if language == Language::Blood
         && let Some(wd) = work_dir
     {
-        prof.blood_profile_summary = collect_blood_profile_summary(wd, binary, tmp_in, timeout_ms);
+        prof.blood_profile_summary = collect_blood_profile_summary(wd, binary, tmp_in, timeout_ms)
+            .map(|s| crate::sandbox::untrusted_output(&s));
     }
 
     prof
@@ -421,16 +431,9 @@ fn collect_blood_profile_summary(
     }
 }
 
-/// Safe Windows fallback (`#![forbid(unsafe_code)]`): feeds wire input asynchronously from a temp file
-/// while concurrently draining stdout to avoid pipe deadlocks, enforcing `timeout_ms`.
-fn measure_windows_peak_rss_kb(
-    binary: &Path,
-    tmp_in: &TempInputFile,
-    timeout_ms: u64,
-) -> Option<u64> {
+fn rss_command(binary: &Path, input: &Path, timeout_ms_clamped: u64) -> Command {
     let bin_escaped = binary.to_string_lossy().replace('\'', "''");
-    let in_escaped = tmp_in.path.to_string_lossy().replace('\'', "''");
-    let timeout_ms_clamped = timeout_ms.max(250);
+    let in_escaped = input.to_string_lossy().replace('\'', "''");
 
     let ps_script = format!(
         "$psi = New-Object System.Diagnostics.ProcessStartInfo;\
@@ -438,6 +441,11 @@ fn measure_windows_peak_rss_kb(
          $psi.RedirectStandardInput = $true;\
          $psi.RedirectStandardOutput = $true;\
          $psi.UseShellExecute = $false;\
+         $psi.EnvironmentVariables.Clear();\
+         $psi.EnvironmentVariables['SystemRoot'] = $env:SystemRoot;\
+         $psi.EnvironmentVariables['LANG'] = 'C';\
+         $psi.EnvironmentVariables['LC_ALL'] = 'C';\
+         $psi.EnvironmentVariables['TZ'] = 'UTC';\
          $p = [System.Diagnostics.Process]::Start($psi);\
          $drainTask = $p.StandardOutput.BaseStream.CopyToAsync([System.IO.Stream]::Null);\
          $inStream = [System.IO.File]::OpenRead('{in_escaped}');\
@@ -456,7 +464,21 @@ fn measure_windows_peak_rss_kb(
     );
 
     let mut cmd = Command::new("powershell");
+    cmd.env_clear();
+    if let Some(root) = std::env::var_os("SYSTEMROOT") {
+        cmd.env("SYSTEMROOT", root);
+    }
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps_script]);
+    cmd
+}
+
+fn measure_windows_peak_rss_kb(
+    binary: &Path,
+    tmp_in: &TempInputFile,
+    timeout_ms: u64,
+) -> Option<u64> {
+    let timeout_ms_clamped = timeout_ms.max(250);
+    let cmd = rss_command(binary, &tmp_in.path, timeout_ms_clamped);
     let out = run_with_timeout(cmd, None, true, timeout_ms_clamped.saturating_add(2000)).ok()?;
     if !out.status.success() {
         return None;
@@ -474,6 +496,28 @@ fn parse_colon_u64(line: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_rss_clears_both_environments() {
+        let cmd = rss_command(Path::new("file.exe"), Path::new("input"), 250);
+        assert!(cmd.get_args().any(|arg| {
+            arg.to_string_lossy()
+                .contains("$psi.EnvironmentVariables.Clear()")
+        }));
+        assert!(
+            cmd.get_envs()
+                .all(|(key, _)| key.eq_ignore_ascii_case("SYSTEMROOT"))
+        );
+    }
+
+    #[test]
+    fn profile_text_stays_local() {
+        let hw = HardwareProfile {
+            blood_profile_summary: Some("SECRET".into()),
+            ..Default::default()
+        };
+        assert!(!hw.model_digest().contains("SECRET"));
+    }
 
     #[test]
     #[cfg(target_os = "linux")]

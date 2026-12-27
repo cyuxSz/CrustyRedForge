@@ -1,6 +1,19 @@
 # Changelog
 
 ## Unreleased
+- An explicit dry run selects built-in examples even when a batch file is supplied.
+- C and C++ reject restricted identifiers even as pointers and limit includes to listed standard headers.
+- Rust rejects macro substitutions that hide paths, invocations or attributes, sensitive macro arguments and external crate declarations.
+- Zig rejects all of `std.posix` and escaped identifiers that could hide module names.
+- C, C++, Rust and Zig reject checks for review or benchmark build settings.
+- Repair prompts use failure metadata or up to 4 KiB of redacted compiler diagnostics. Candidate text is labelled and bounded locally.
+- Compilers and profile merges have a 120-second deadline and output caps. Linux applies 4 GiB data and file limits with `prlimit` when available.
+- Unix supervision terminates process groups on interruption, timeout, excess output or lingering pipes.
+- Inside bubblewrap, a fork probe controls whether a 512-task limit applies.
+- `clean` and MCP check workspace ownership before removing builds, including `g25_*` directories. A folder that already held files is never marked as ours.
+- Windows peak memory measurement clears the environment of both PowerShell and the measured process.
+- Strict model and batch runs require working bubblewrap unless explicitly allowed with `--allow-unsandboxed` or MCP `allow_unsandboxed: true`.
+- MCP measurements report `sandbox` and `sandbox_warning`, including on errors.
 - Scaled benchmarks and duels generate distinct frames and preserve the size and share of custom examples.
 - JSON batches reject duplicate candidate IDs, and each build has its own directory and binary name.
 - Only duel winners can verify optimization rules. Earlier records, imported advice and manual MCP entries remain available as hints.

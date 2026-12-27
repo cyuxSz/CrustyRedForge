@@ -12,9 +12,8 @@
 //!    adversarial corpus (`-C profile-generate` → `llvm-profdata merge` → `-C profile-use`), skipped
 //!    gracefully when `llvm-profdata` is not installed on the host.
 
-use crate::compiler::{
-    ToolchainStatus, count_compiler_warnings, probe_forge, strip_secret_env_vars,
-};
+use crate::compiler::{ToolchainStatus, count_compiler_warnings, probe_forge};
+use crate::compiler::{compiler_command, run_compiler};
 use crate::contract::{Backend, CandidateProposal, Language, SecurityProfile, validate_candidate};
 use crate::corpus::{Corpus, CorpusConfig};
 use crate::duel::{Duel, DuelGround};
@@ -24,7 +23,6 @@ use crate::supervisor::{Limits, StdinSource, run_supervised};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,7 +158,9 @@ impl Gate25SweepReport {
 }
 
 fn command_stdout(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program).args(args).output().ok()?;
+    let mut cmd = compiler_command(program);
+    cmd.args(args);
+    let out = run_compiler(cmd).ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
@@ -254,21 +254,14 @@ fn compile_rust_with_flags(
     let t0 = Instant::now();
     // Always use `cargo` (LLVM backend) for target-cpu=native / fat-LTO / PGO sweeps
     // so LLVM vectorization and PGO intrinsics are guaranteed active.
-    let mut cmd = Command::new("cargo");
+    let mut cmd = compiler_command("cargo");
     cmd.current_dir(work_dir)
         .args(["build", "--release"])
         .env("CARGO_TARGET_DIR", shared_target)
         .env("RUSTFLAGS", &rustflags);
-    strip_secret_env_vars(&mut cmd);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("cargo spawn failed: {e}"))?;
+    let out = run_compiler(cmd).map_err(|e| format!("cargo spawn failed: {e}"))?;
     let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let diag = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let diag = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), out.stderr);
     if !out.status.success() {
         return Err(format!("cargo build failed:\n{}", diag.trim()));
     }
@@ -312,7 +305,7 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
 
     let _tc = ToolchainStatus::detect();
     let _forge = probe_forge();
-    fs::create_dir_all(&cfg.workspace_dir).map_err(|e| e.to_string())?;
+    crate::compiler::init_workspace(&cfg.workspace_dir).map_err(|e| e.to_string())?;
     let shared_target = cfg.workspace_dir.join(".shared_target");
     fs::create_dir_all(&shared_target).map_err(|e| e.to_string())?;
     let shared_target = fs::canonicalize(&shared_target).unwrap_or(shared_target);
@@ -545,19 +538,17 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
                 ));
             }
             // Merge `.profraw` -> `merged.profdata`
-            let mut merge_cmd = Command::new(profdata);
+            let mut merge_cmd = compiler_command(profdata);
             merge_cmd
                 .args(["merge", "-o"])
                 .arg(&merged_path)
                 .arg(&prof_raw_abs);
-            strip_secret_env_vars(&mut merge_cmd);
-            let merge_out = merge_cmd
-                .output()
-                .map_err(|e| format!("llvm-profdata merge failed: {e}"))?;
+            let merge_out =
+                run_compiler(merge_cmd).map_err(|e| format!("llvm-profdata merge failed: {e}"))?;
             if !merge_out.status.success() || !merged_path.exists() {
                 return Err(format!(
                     "llvm-profdata merge error: {}",
-                    String::from_utf8_lossy(&merge_out.stderr).trim()
+                    merge_out.stderr.trim()
                 ));
             }
             let merged_abs = fs::canonicalize(&merged_path).unwrap_or(merged_path);

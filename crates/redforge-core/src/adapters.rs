@@ -16,10 +16,10 @@ use crate::compiler::{
     CompileArtifact, CompileError, ToolchainStatus, compile_blood_internal, compile_rust_internal,
     count_compiler_warnings, truncate_stderr,
 };
+use crate::compiler::{compiler_command, run_compiler};
 use crate::contract::{Backend, Language};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Instant;
 
 /// Per-language compilation, safety, and prompt-guidance adapter.
@@ -244,7 +244,7 @@ impl LanguageAdapter for ZigAdapter {
     }
 
     fn prompt_rules(&self) -> &'static str {
-        "Zig (0.14): single-file `src/main.zig` with `pub fn main() !void`, `std.io.bufferedReader`/`bufferedWriter` over stdin/stdout, stack/comptime LUTs and `@Vector` SIMD; strict compiles Gate 1 with `-OReleaseSafe` (overflow/bounds checks) and Gate 2 with `-OReleaseFast`; no std.fs/std.net/std.process/@cImport."
+        "Zig (0.14): single-file `src/main.zig` with `pub fn main() !void`, `std.io.bufferedReader`/`bufferedWriter` over stdin/stdout, stack/comptime LUTs and `@Vector` SIMD; strict compiles Gate 1 with `-OReleaseSafe` (overflow/bounds checks) and Gate 2 with `-OReleaseFast`; use std.io for streams, no std.posix/std.os/std.fs/std.net/std.process/std.c/std.DynLib/@embedFile/@cImport."
     }
 
     fn compile(
@@ -274,20 +274,15 @@ impl LanguageAdapter for ZigAdapter {
 
         let build_zig_mode =
             |mode: &str, out_bin: &Path, strip: bool| -> Result<String, CompileError> {
-                let mut cmd = Command::new("zig");
+                let mut cmd = compiler_command("zig");
                 cmd.current_dir(work_dir)
                     .args(["build-exe", "src/main.zig", mode])
                     .arg(format!("-femit-bin={}", out_bin.display()));
                 if strip {
                     cmd.arg("-fstrip");
                 }
-                crate::compiler::strip_secret_env_vars(&mut cmd);
-                let out = cmd.output()?;
-                let diag = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
+                let out = run_compiler(cmd)?;
+                let diag = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), out.stderr);
                 if !out.status.success() {
                     return Err(CompileError::BuildFailed {
                         compiler: format!("zig-{zig_ver}({mode})"),
@@ -378,7 +373,7 @@ fn compile_c_family(
         // Gate 1 mandatory sanitizer build (catches OOB, UAF, signed overflow, misaligned loads).
         // If `clang`/`clang++` is missing `libclang_rt.asan` on the host, transparently fall back to `gcc`/`g++`.
         let run_asan = |compiler_bin: &str| -> Result<(bool, String), CompileError> {
-            let mut asan_cmd = Command::new(compiler_bin);
+            let mut asan_cmd = compiler_command(compiler_bin);
             asan_cmd
                 .current_dir(work_dir)
                 .args([
@@ -393,12 +388,11 @@ fn compile_c_family(
                     "-o",
                 ])
                 .arg(&asan_bin);
-            crate::compiler::strip_secret_env_vars(&mut asan_cmd);
-            let asan_out = asan_cmd.output()?;
+            let asan_out = run_compiler(asan_cmd)?;
             let diag = format!(
                 "{}\n{}",
                 String::from_utf8_lossy(&asan_out.stdout),
-                String::from_utf8_lossy(&asan_out.stderr)
+                asan_out.stderr
             );
             Ok((asan_out.status.success(), diag))
         };
@@ -425,7 +419,7 @@ fn compile_c_family(
     }
 
     // Gate 2 optimized release build
-    let mut opt_cmd = Command::new(cc);
+    let mut opt_cmd = compiler_command(cc);
     opt_cmd
         .current_dir(work_dir)
         .args([
@@ -435,12 +429,11 @@ fn compile_c_family(
     if !cfg!(windows) {
         opt_cmd.arg("-s");
     }
-    crate::compiler::strip_secret_env_vars(&mut opt_cmd);
-    let opt_out = opt_cmd.output()?;
+    let opt_out = run_compiler(opt_cmd)?;
     let opt_diag = format!(
         "{}\n{}",
         String::from_utf8_lossy(&opt_out.stdout),
-        String::from_utf8_lossy(&opt_out.stderr)
+        opt_out.stderr
     );
     if allow_unsafe {
         combined_diag.push_str(&opt_diag);
@@ -662,21 +655,16 @@ impl LanguageAdapter for RattleAdapter {
         let out_bin = work_dir.join(crate_name);
         let rattle_bin = resolve_rattle_bin();
         let t0 = Instant::now();
-        let mut cmd = Command::new(&rattle_bin);
+        let mut cmd = compiler_command(&rattle_bin);
         cmd.current_dir(work_dir).arg("build");
         if backend == Backend::RattleUnproved {
             cmd.arg("--unproved");
         }
         cmd.arg("src/main.rt").arg("-o").arg(&out_bin);
-        crate::compiler::strip_secret_env_vars(&mut cmd);
 
-        let out = cmd.output()?;
+        let out = run_compiler(cmd)?;
         let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let diag = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let diag = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), out.stderr);
         let ver = tc
             .rattle_version
             .as_deref()

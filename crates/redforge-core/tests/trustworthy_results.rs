@@ -245,7 +245,8 @@ fn arena_keeps_failed_requests_without_substituting_the_baseline() {
         corpus: CorpusConfig::default(),
         weights: ScoreWeights::default(),
     };
-    let report = run_arena(&cfg, &[], None, Some(&Fails)).unwrap();
+    let report =
+        redforge_core::arena::run_arena_with_policy(&cfg, &[], None, Some(&Fails), true).unwrap();
     assert_eq!(report.entries.len(), 2);
     assert_eq!(report.failures().len(), 2);
     assert!(report.failures()[0].contains("generation unavailable"));

@@ -83,6 +83,39 @@ fn arena_only_fails_on_an_unverified_entry_when_asked_to() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn strict_batch_requires_opt_in_before_compiling() {
+    let dir = work_dir("batch_policy");
+    // A non-executable wrapper also models an installed but unusable sandbox.
+    std::fs::write(dir.join("bwrap"), b"unavailable").unwrap();
+    let mut args = vec![
+        "arena",
+        "--target",
+        "absent.rs",
+        "--candidates-file",
+        "batch.json",
+        "--workdir",
+        "ws",
+    ];
+    let denied = redforge_on_an_empty_machine(&dir, &args);
+    assert!(!denied.status.success());
+    let err = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        err.contains("--allow-unsandboxed") && err.contains("bubblewrap"),
+        "{err}"
+    );
+    assert!(!dir.join("ws").exists());
+    args.push("--dry-run");
+    let dry = redforge_on_an_empty_machine(&dir, &args);
+    assert!(String::from_utf8_lossy(&dry.stderr).contains("failed reading baseline"));
+    args.pop();
+    args.push("--allow-unsandboxed");
+    let allowed = redforge_on_an_empty_machine(&dir, &args);
+    let err = String::from_utf8_lossy(&allowed.stderr);
+    assert!(err.contains("failed reading baseline"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Runs `redforge` where no compiler can be found and nobody can answer a question.
 fn redforge_on_an_empty_machine(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_redforge"))

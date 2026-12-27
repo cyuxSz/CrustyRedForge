@@ -289,9 +289,30 @@ pub fn run_arena(
     candidates_file: Option<&Path>,
     proposer: Option<&dyn Proposer>,
 ) -> Result<ArenaReport, String> {
+    run_arena_with_policy(cfg, source_files, candidates_file, proposer, false)
+}
+
+pub fn run_arena_with_policy(
+    cfg: &ArenaConfig,
+    source_files: &[(Language, Option<Backend>, PathBuf)],
+    candidates_file: Option<&Path>,
+    proposer: Option<&dyn Proposer>,
+    allow_unsandboxed: bool,
+) -> Result<ArenaReport, String> {
+    let isolation = crate::sandbox::sandbox_status()
+        .require_for_candidate(cfg.security_profile, allow_unsandboxed);
+    // Explicit entries are trusted, but a replacement from a repair turn is model code.
+    let proposer = if source_files.is_empty() {
+        if candidates_file.is_some() || proposer.is_some() {
+            isolation?;
+        }
+        proposer
+    } else {
+        proposer.filter(|_| isolation.is_ok())
+    };
     let corpus = Corpus::generate(&cfg.corpus)?;
     let tc = ToolchainStatus::detect();
-    fs::create_dir_all(&cfg.workspace_dir).map_err(|e| e.to_string())?;
+    crate::compiler::init_workspace(&cfg.workspace_dir).map_err(|e| e.to_string())?;
     let baseline_code = fs::read_to_string(&cfg.baseline_source).map_err(|e| {
         format!(
             "failed reading baseline {}: {e}",
@@ -532,18 +553,17 @@ pub fn run_arena(
                     let Some(proposer) = repairer(attempt).filter(|_| !gate1.passed) else {
                         break Ok((art, gate1, attempt));
                     };
-                    let reason = gate1
-                        .failure_reason
-                        .clone()
-                        .unwrap_or_else(|| "bit-for-bit divergence".into());
+                    let reason = crate::oracle::runtime_feedback(
+                        gate1.failure_reason.as_deref().unwrap_or_default(),
+                    );
                     attempt += 1;
                     match proposer.repair(
                         &Repair {
                             failing: &proposal,
                             attempt,
-                            error_kind: "GATE_1_BIT_MISMATCH",
+                            error_kind: "GATE_1_FAILURE",
                             diagnostic: &reason,
-                            counterexample_hex: gate1.shrunk_counterexample_hex.as_deref(),
+                            counterexample_hex: None,
                             baseline_code: &baseline_code,
                             allow_unsafe,
                         },
@@ -566,7 +586,7 @@ pub fn run_arena(
                             failing: &proposal,
                             attempt,
                             error_kind: "COMPILE_ERROR",
-                            diagnostic: &err_str,
+                            diagnostic: &crate::compiler::compiler_feedback(&err_str),
                             counterexample_hex: None,
                             baseline_code: &baseline_code,
                             allow_unsafe,

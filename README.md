@@ -40,7 +40,7 @@ and benchmark latency, Peak RSS, binary size, hardware/Blood profiles, and AI to
 
 An LLM alone is a great hypothesis generator, but a poor judge: it guesses performance, misses subtle edge cases, wastes tokens on broken builds, and forgets failed attempts between sessions. **CrustyRedForge** closes the loop with deterministic bit-exact verification, capability & environment isolation, automated PR/CodeRabbit review learning, and real hardware + token telemetry:
 
-- **Immutable Bit-Exact Oracle (Gate 1) + Full Env/Secret Isolation:** Compiles your baseline kernel under the framed binary ABI ([`contracts/abi_spec.md`](contracts/abi_spec.md)) and locks a SHA-256 digest across deterministic boundary, property-based, mutational fuzzing, and adversarial probes (`--corpus-profile standard|security|stress`). Every candidate runs inside `env_clear()` + `bwrap --clearenv` / `prlimit`, and every compiler invocation strips host API keys/tokens so untrusted code can never read secrets. Any single-byte divergence, ASan/UBSan crash, or `ReleaseSafe` trap triggers **delta-debugging input shrinking** and targeted **self-healing repair turns** preserving `(id, language, backend)`.
+- **Immutable Bit-Exact Oracle (Gate 1) + Environment Filtering:** Compiles your baseline kernel under the framed binary ABI ([`contracts/abi_spec.md`](contracts/abi_spec.md)) and locks a SHA-256 digest across deterministic boundary, property-based, mutational fuzzing, and adversarial probes (`--corpus-profile standard|security|stress`). Candidate runs start with a cleared environment. Compilers remove sensitive environment variables. A mismatch can be shrunk locally, and repairs preserve `(id, language, backend)`.
 - **Pluggable `LanguageAdapter` + Compiler-Enforced Sandboxing:** Explores across **Rust** (`Forge` native & `LLVM` with `-F unsafe-code`), **Blood `v0.0.23`** (`package.blood` locked to `caps: [.Stdio]` + `test_caps: []`, `blood check`, real `blood profile --alloc --heap-live`, and workspace-scoped `BLOOD_CACHE_DIR` with automatic orphan `v1/ws` GC), **Zig `0.14.0`** (`-OReleaseSafe` in Gate 1 → `-OReleaseFast` in Gate 2), **C17 / C++20** (`ASan+UBSan` in Gate 1 → `-O3` in Gate 2), **Go** (standard library only, without `cgo` or `unsafe`), and **Rattle** (`rattle-proved` enforced in `strict`). An experimental module compares **JavaScript** functions that stay readable JavaScript (`redforge js`).
 - **Differential Multi-Language Arena (`redforge arena`):** Benchmarks multiple languages head-to-head against the exact same immutable SHA-256 oracle, reporting Latency, Speedup, Peak RSS, Binary size, Safety guarantee, `blood profile` diagnostics, and isolated per-run AI **Tokenomics** (`prompt`, `completion`, `repair`, `speedup / 1k tokens`).
 - **Duels and Margins of Error:** A finalist only wins if it beats the original in turns, on inputs the search never saw, and the whole 95% interval is above the noise. Otherwise the original stays.
@@ -58,7 +58,7 @@ An LLM alone is a great hypothesis generator, but a poor judge: it guesses perfo
 
 1. **Baseline & Cached Oracle Lock:** Compile the baseline kernel in any supported language, generate the deterministic + adversarial corpus (`standard|security|stress`), cache Gate 1/2 wires in shared `TempInputFile` descriptors, and lock the reference SHA-256 + baseline telemetry.
 2. **Adaptive Beam Fan-Out (`P1..Pn`) or Arena (`redforge arena`):** Query target-scoped rules verified by a duel and isolated `dead_ends`, track per-run & per-language tokens via `RunTokenTracker`, and chain each generation on top of the previous beam champions across `--explore rust,blood,zig,c,go`.
-3. **Gate 0/1 (Parallel) + Two-Stage Safety + Gate 1.5:** Validate with the 36-token lexer-aware 256-bit `[u64; 4]` + 8B SWAR scanner (plus Blood `caps: [.Stdio]` compiler lock and stripped compiler secrets), compile via each language's `LanguageAdapter`, count warnings with the 7.16× dogfooded 32B SWAR scanner, and verify bit-exact SHA-256 inside `env_clear()` + `bwrap --clearenv` / `prlimit` under a zero-polling `Condvar` watchdog.
+3. **Gate 0/1 (Parallel) + Two-Stage Safety + Gate 1.5:** Validate with the 36-token lexer-aware 256-bit `[u64; 4]` + 8B SWAR scanner (plus Blood `caps: [.Stdio]` compiler lock and stripped compiler secrets), compile via each language's `LanguageAdapter`, count warnings with the 7.16× dogfooded 32B SWAR scanner, and verify bit-exact SHA-256 under a `Condvar` watchdog and the available isolation reported by `doctor`.
 4. **Gate 2 + Real `blood profile` + Rolling GC + Export:** Benchmark bit-exact survivors sequentially on the optimized binary (re-verifying SHA-256!), capture GNU `time`, `perf stat`, and real Blood `v0.0.23` `blood profile --alloc --heap-live` diagnostics, reclaim artifacts + orphaned Blood `v1/ws` caches older than `gen - keep_gens`, and export the champion cleanly (even on `Ctrl+C` / UI `STOP`).
 
 ---
@@ -87,7 +87,7 @@ An LLM alone is a great hypothesis generator, but a poor judge: it guesses perfo
 | **Target Output Language** | `--output-lang` | `auto` *(default)* / `rust` / `blood` / `zig` / `c` / `cpp` / `go` / `rattle` | Allows intermediate cross-language exploration, preserves `best_for_output_lang` across every generation, and exports the final verified champion in the requested language. |
 | **Adversarial Corpus** | `--corpus-profile` | `standard` *(default)* / `security` / `stress` | Injects Unicode bidi/tags/C1, ANSI escapes, path/delimiter traps, sparse IDs (`10_000_000` / `u64::MAX`), and 32 KiB streaming probes. |
 | **Review Ingestion** | `ingest-reviews` | `--file` / `--repo --pr` | Parses GitHub / CodeRabbit PR review comments into anonymized hints and `dead_ends` across 12 categories in SQLite. |
-| **Rolling Build & Blood GC** | `--keep-gens` / `clean` | `2` *(default)* / `0..N` | Automatically deletes candidate workspaces, `.shared_target` binaries, and orphaned Blood `v0.0.23` `v1/ws` stores older than `gen - keep_gens` without ever touching `baseline/` or original files. Run `redforge clean` anytime. |
+| **Rolling Build & Blood GC** | `--keep-gens` / `clean` | `2` *(default)* / `0..N` | Rolling collection keeps the baseline. Explicit `clean` removes temporary builds including `baseline`, `candidate` and `g25_*` only in marked workspaces or default temporary directories. |
 
 ---
 
@@ -148,7 +148,19 @@ Tables 2 and 3 were measured when each version was released, on one machine and 
 
 ## Quickstart
 
-Model generation requires a nonblank `REDFORGE_API_KEY`. To run offline, pass `--dry-run` (the default in MCP, where `dry_run: false` calls the model), provide a JSON batch with `--candidates-file`, or supply arena entries with `--entry`. The evolution example below uses built-in candidates. To generate new ones, set the key and remove `--dry-run`.
+Model generation requires a nonblank `REDFORGE_API_KEY`. To run offline, pass `--dry-run` (the default in MCP, where `dry_run: false` calls the model), provide a JSON batch with `--candidates-file`, or supply arena entries with `--entry`. An explicit dry run selects built-in examples even if a batch file is also supplied. The evolution example below uses built-in candidates. To generate new ones, set the key and remove `--dry-run`.
+
+### Running untrusted candidates
+
+The source filters catch known patterns. **Bubblewrap provides the runtime boundary** on Linux. Install it with `sudo apt install bubblewrap` on Debian or Ubuntu and check `redforge doctor` for `bwrap` or `bwrap+prlimit`. Compilers run on the host. Use a dedicated machine or VM for untrusted source.
+
+In strict mode, model proposals, JSON batches and MCP `candidate_code` require working bubblewrap. Only for code you trust, pass `--allow-unsandboxed` to `arena` or `evolve`, or set `allow_unsandboxed: true` in MCP. Without isolation, candidates can reach your files and network. Explicit `--entry` and `--candidate` files and built-in dry runs still work with a warning. Model repairs of explicit entries require the same isolation or opt-in. MCP returns `sandbox` and `sandbox_warning` with every measurement.
+
+C and C++ accept only listed standard angle-bracket headers. Use `fread` and `fwrite` on standard streams. Zig uses `std.io` instead of `std.posix`. Rust macros cannot construct paths, invocations or attributes from variables. All three filters reject known checks for build settings.
+
+Builds and profile merges have 120 seconds and 1 MiB per output stream. Linux `prlimit`, when available, caps data and individual files at 4 GiB. Unix supervision stops whole job groups. Repair feedback contains failure class, exit code or the first differing byte offset and lengths. Compiler diagnostics are redacted and capped at 4 KiB. Treat local candidate output as untrusted.
+
+Use a dedicated work directory. The CLI and MCP check for `.redforge-workspace` before cleaning, except in `.redforge_tmp` and `.redforge_*_tmp`.
 
 Use `--corpus-dir PATH` (MCP `corpus_dir`) to add examples to evaluation, evolution, the arena or the compiler sweep. Each file supplies one frame. Scaled runs include small variations of those examples.
 
@@ -217,7 +229,7 @@ cargo run --release -p redforge-ui
 
 ## MCP Server & AI Agents
 
-CrustyRedForge exposes a strict **JSON-RPC 2.0 MCP** server over `stdin`/`stdout` with cached `BaselineOracle` evaluation, lexer-aware pre-compile validation, secret-isolated execution, Gate 2.5 PGO sweeps, and multi-language schema discovery:
+CrustyRedForge exposes a strict **JSON-RPC 2.0 MCP** server over `stdin`/`stdout` with cached `BaselineOracle` evaluation, lexer-aware pre-compile validation, reported runtime isolation, Gate 2.5 PGO sweeps, and multi-language schema discovery:
 
 ```bash
 cargo run --release -p redforge-cli -- mcp --db redforge_memory.db

@@ -4,13 +4,12 @@
 
 use crate::adapters::LanguageAdapter;
 use crate::compiler::{
-    CompileArtifact, CompileError, ToolchainStatus, count_compiler_warnings, strip_secret_env_vars,
-    truncate_stderr,
+    CompileArtifact, CompileError, ToolchainStatus, count_compiler_warnings, truncate_stderr,
 };
+use crate::compiler::{compiler_command, run_compiler};
 use crate::contract::{Backend, Language};
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use std::time::Instant;
 
 pub(crate) struct GoAdapter;
@@ -62,7 +61,7 @@ impl LanguageAdapter for GoAdapter {
         fs::write(work_dir.join("src/main.go"), source_code)?;
         let out_bin = work_dir.join(crate_name);
 
-        let mut cmd = Command::new("go");
+        let mut cmd = compiler_command("go");
         cmd.current_dir(work_dir)
             .args(["build", "-trimpath", "-ldflags=-s -w", "-o"])
             .arg(&out_bin)
@@ -74,11 +73,10 @@ impl LanguageAdapter for GoAdapter {
             .env("GOTOOLCHAIN", "local")
             .env("GOPROXY", "off")
             .env("CGO_ENABLED", "0");
-        strip_secret_env_vars(&mut cmd);
         let started = Instant::now();
-        let out = cmd.output()?;
+        let out = run_compiler(cmd)?;
         let compile_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let diagnostics = String::from_utf8_lossy(&out.stderr);
+        let diagnostics = out.stderr;
         let label = tc
             .go_version
             .as_deref()

@@ -65,4 +65,10 @@ On Linux with `bwrap`, a run starts from an empty root. Only these are mounted, 
 
 `blood profile` compiles and runs the candidate, so it works on a private copy of the package with its own cache, the only folder it can write to, deleted afterwards.
 
-Without `bwrap` the run keeps the empty environment and the limits, and the program says that the isolation is weaker.
+The runtime boundary is bubblewrap. Token filters reject known ambient I/O and build-mode checks, including indirect names, unlisted C and C++ headers, Rust macro substitutions and Zig POSIX access. They cannot prove safety. The host still runs the compiler.
+
+The strict policy checks the candidate source before starting a model or batch run. Without working `bwrap`, the CLI requires `--allow-unsandboxed` and MCP requires `allow_unsandboxed: true` for these runs and inline MCP code. Built-in dry runs and direct local files remain available with a warning. An explicit entry cannot receive a model repair without the same check. MCP measurement results carry `sandbox` and `sandbox_warning`.
+
+Compiler and profile merge commands retain their working directory and filtered environment under the supervisor. Their limits are 120 seconds and 1 MiB per stream, plus 4 GiB each for data and file size with Linux `prlimit`. Unix jobs run in separate process groups so the watchdog and CLI can terminate descendants, even after the leader leaves a pipe open. Only inside bubblewrap, a fork probe enables `--nproc=512` if a small limit permits work and a tighter one blocks it. The Windows RSS helper clears both environments.
+
+Runtime repair feedback is reconstructed from the failure class, exit code, first differing byte offset and lengths. Shrunk inputs and bounded untrusted text stay local. Compiler feedback removes paths and sensitive environment values before a 4 KiB cap. Each workspace gets a `.redforge-workspace` marker. CLI and MCP cleanup check it before deleting artifacts including `g25_*`, except for legacy `.redforge_tmp` and `.redforge_*_tmp` directories.

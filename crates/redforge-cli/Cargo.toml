@@ -13,7 +13,7 @@ path = "src/main.rs"
 [features]
 default = ["ai", "js"]
 # Candidates written by a language model, the evolution loop, its SQLite memory and the MCP server.
-ai = ["dep:redforge-evolve", "dep:ctrlc"]
+ai = ["dep:redforge-evolve"]
 # Experimental: JavaScript functions that stay JavaScript.
 js = ["dep:redforge-lang-js", "redforge-evolve?/js"]
 
@@ -22,5 +22,5 @@ redforge-core = { path = "../redforge-core" }
 redforge-evolve = { path = "../redforge-evolve", optional = true }
 redforge-lang-js = { path = "../redforge-lang-js", optional = true }
 clap.workspace = true
-ctrlc = { workspace = true, optional = true }
+ctrlc.workspace = true
 serde_json.workspace = true

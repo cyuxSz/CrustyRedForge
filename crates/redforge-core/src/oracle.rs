@@ -140,10 +140,13 @@ fn run_isolated(
     };
     let out = run_supervised(cmd, stdin, true, &limits)?;
     if !out.status.success() {
+        let code = out
+            .status
+            .code()
+            .map_or_else(|| "signal".into(), |n| n.to_string());
         return Err(format!(
-            "non-zero exit ({:?}): {}",
-            out.status.code(),
-            out.stderr
+            "non-zero exit: {code}\n{}",
+            crate::sandbox::untrusted_output(&out.stderr)
         ));
     }
     Ok(RunCapture {
@@ -151,6 +154,56 @@ fn run_isolated(
         stderr: out.stderr,
         elapsed_ms: out.elapsed_ms,
     })
+}
+
+fn mismatch(expected: &[u8], actual: &[u8]) -> String {
+    let offset = expected
+        .iter()
+        .zip(actual)
+        .position(|(a, b)| a != b)
+        .unwrap_or_else(|| expected.len().min(actual.len()));
+    format!(
+        "bit-for-bit divergence: offset={offset} expected_len={} actual_len={}",
+        expected.len(),
+        actual.len()
+    )
+}
+
+/// Only reconstruct known fields. Old history rows may contain arbitrary stderr.
+pub fn runtime_feedback(reason: &str) -> String {
+    let line = reason.lines().next().unwrap_or_default();
+    if let Some(code) = line.strip_prefix("non-zero exit: ")
+        && let Ok(code) = code.parse::<i32>()
+    {
+        return format!("non-zero exit: {code}");
+    }
+    if let Some(fields) = line.strip_prefix("bit-for-bit divergence: offset=")
+        && let Some((offset, lens)) = fields.split_once(" expected_len=")
+        && let Some((expected, actual)) = lens.split_once(" actual_len=")
+        && let (Ok(offset), Ok(expected), Ok(actual)) = (
+            offset.parse::<usize>(),
+            expected.parse::<usize>(),
+            actual.parse::<usize>(),
+        )
+    {
+        return format!(
+            "bit-for-bit divergence: offset={offset} expected_len={expected} actual_len={actual}"
+        );
+    }
+    for class in [
+        "non-zero exit",
+        "bit-for-bit divergence",
+        "timeout exceeded",
+        "stdout exceeded",
+        "stderr exceeded",
+        "non-deterministic output",
+        "Compiler",
+    ] {
+        if line.starts_with(class) {
+            return class.into();
+        }
+    }
+    "execution failed".into()
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -526,11 +579,7 @@ impl BaselineOracle {
                 passed: false,
                 output_sha256: actual_sha.clone(),
                 frames_checked: corpus.frames.len(),
-                failure_reason: Some(format!(
-                    "bit-for-bit divergence (expected {}, got {})",
-                    &self.expected_sha256[..12],
-                    &actual_sha[..12]
-                )),
+                failure_reason: Some(mismatch(&self.expected_raw, &cap.stdout)),
                 shrunk_counterexample_hex: shrunk.map(hex::encode),
             };
         }
@@ -867,6 +916,30 @@ pub fn compute_score_delta_with_quality(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repair_metadata_never_contains_candidate_bytes() {
+        for (actual, offset) in [(b"acSECRET".as_slice(), 1), (b"ab", 2), (b"a", 1)] {
+            let reason = mismatch(b"abc", actual);
+            assert_eq!(
+                runtime_feedback(&reason),
+                format!(
+                    "bit-for-bit divergence: offset={offset} expected_len=3 actual_len={}",
+                    actual.len()
+                )
+            );
+        }
+        let local = crate::sandbox::untrusted_output(&"SECRET\n".repeat(2000));
+        assert!(local.contains("untrusted") && local.len() < 4200);
+        assert_eq!(
+            runtime_feedback(&format!("non-zero exit: 7\n{local}")),
+            "non-zero exit: 7"
+        );
+        assert_eq!(
+            runtime_feedback("non-zero exit (Some(1)): SECRET"),
+            "non-zero exit"
+        );
+    }
 
     #[test]
     fn scaled_stdout_budget_tracks_the_answer_without_clipping() {

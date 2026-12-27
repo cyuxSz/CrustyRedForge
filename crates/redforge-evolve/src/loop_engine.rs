@@ -274,6 +274,19 @@ pub fn run_evolution_loop_cancellable<F>(
 where
     F: FnMut(ProgressEvent) + Send,
 {
+    run_evolution_with_policy(cfg, ai_cfg, cancel_flag, on_event, false)
+}
+
+pub fn run_evolution_with_policy<F>(
+    cfg: &LoopConfig,
+    ai_cfg: &AiConfig,
+    cancel_flag: Arc<AtomicBool>,
+    on_event: F,
+    allow_unsandboxed: bool,
+) -> Result<LoopOutcome, String>
+where
+    F: FnMut(ProgressEvent) + Send,
+{
     let is_cancelled = || cancel_flag.load(Ordering::Relaxed);
     let emitter = Arc::new(Mutex::new(on_event));
     let emit = |ev: ProgressEvent| {
@@ -286,10 +299,14 @@ where
         return Err("Evolution cycle cancelled by user".into());
     }
 
-    let corpus = Corpus::generate(&cfg.corpus)?;
+    if !ai_cfg.dry_run {
+        redforge_core::sandbox::sandbox_status()
+            .require_for_candidate(cfg.security_profile, allow_unsandboxed)?;
+    }
     ai_cfg.validate_generation()?;
+    let corpus = Corpus::generate(&cfg.corpus)?;
     let toolchain = ToolchainStatus::detect();
-    fs::create_dir_all(&cfg.workspace_dir).map_err(|e| e.to_string())?;
+    redforge_core::compiler::init_workspace(&cfg.workspace_dir).map_err(|e| e.to_string())?;
 
     let baseline_code = fs::read_to_string(&cfg.baseline_source).map_err(|e| {
         format!(
@@ -347,7 +364,7 @@ where
         )
         .map_err(|e| e.to_string())?;
 
-    let baseline_hw_digest = oracle.baseline_telemetry.hw.format_digest();
+    let baseline_hw_digest = oracle.baseline_telemetry.hw.model_digest();
     emit(ProgressEvent::BaselineEstablished {
         sha256: oracle.expected_sha256.clone(),
         median_ms: oracle.baseline_telemetry.median_ms,
@@ -656,10 +673,9 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                                 }
 
                                 // Gate 1 failed and we have repair turns remaining
-                                let reason = gate1
-                                    .failure_reason
-                                    .clone()
-                                    .unwrap_or_else(|| "bit-for-bit divergence".into());
+                                let reason = redforge_core::oracle::runtime_feedback(
+                                    gate1.failure_reason.as_deref().unwrap_or_default(),
+                                );
                                 attempt += 1;
                                 emit_local(ProgressEvent::CandidateRepairing {
                                     generation,
@@ -672,9 +688,9 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                                     ai_ref,
                                     &proposal,
                                     attempt,
-                                    "GATE_1_BIT_MISMATCH",
+                                    "GATE_1_FAILURE",
                                     &reason,
-                                    gate1.shrunk_counterexample_hex.as_deref(),
+                                    None,
                                     base_code_ref,
                                     allow_unsafe,
                                     Some(tracker_ref),
@@ -885,7 +901,7 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                         .map_err(|e| e.to_string())?;
                 }
 
-                let mut digest = tel.hw.format_digest();
+                let mut digest = tel.hw.model_digest();
                 if tel.warning_count > 0 {
                     digest.push_str(&format!(", warnings={}", tel.warning_count));
                 }

@@ -107,12 +107,25 @@ fn spawn_capped_reader(
     rx
 }
 
-/// Safe (`#![forbid(unsafe_code)]`) cross-platform process termination by PID used by the watchdog.
-fn kill_process_by_pid(pid: u32) {
+static ACTIVE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Called from the CLI's Ctrl+C handler thread. Unix jobs have left the terminal group.
+pub fn interrupt_jobs() {
+    for &pid in ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        kill_job(pid);
+    }
+}
+
+fn kill_job(pid: u32) {
     #[cfg(unix)]
     {
-        let _ = Command::new("kill")
-            .args(["-9", &pid.to_string()])
+        let kill = if std::path::Path::new("/bin/kill").is_file() {
+            "/bin/kill"
+        } else {
+            "kill"
+        };
+        let _ = Command::new(kill)
+            .args(["-9", "--", &format!("-{pid}")])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
@@ -153,6 +166,9 @@ pub(crate) fn run_supervised(
 
     let budget = Duration::from_millis(limits.timeout_ms.max(250));
     let t0 = Instant::now();
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
     let mut child = cmd.spawn().map_err(|e| {
         format!(
             "failed to spawn {}: {e}",
@@ -160,6 +176,8 @@ pub(crate) fn run_supervised(
         )
     })?;
     let pid = child.id();
+    active.push(pid);
+    drop(active);
     let shared = Arc::new(Shared {
         state: Mutex::new(State {
             phase: Phase::Running,
@@ -192,17 +210,30 @@ pub(crate) fn run_supervised(
             .unwrap_or_else(|e| e.into_inner());
         // Once the process has ended, the caller is only draining its output, against a deadline of
         // its own: calling that a timeout would hide what is holding the pipe.
-        if state.phase == Phase::Running && !state.reaped {
-            state.phase = Phase::TimedOut;
+        if state.phase == Phase::Running {
+            if state.reaped {
+                state = watchdog_shared
+                    .changed
+                    .wait_while(state, |s| s.phase == Phase::Running)
+                    .unwrap_or_else(|e| e.into_inner());
+            } else {
+                state.phase = Phase::TimedOut;
+            }
         }
-        if state.phase != Phase::Finished && !state.reaped {
-            kill_process_by_pid(pid);
+        // A group can outlive its leader. Never signal a recycled individual PID.
+        if state.phase != Phase::Finished && (!state.reaped || cfg!(unix)) {
+            kill_job(pid);
         }
     });
 
     let waited = child.wait();
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     shared.lock().reaped = true;
+    #[cfg(windows)]
+    ACTIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&id| id != pid);
 
     // Collect the output before declaring success: bytes still in the pipe count against the cap.
     // The wait is bounded too, because a grandchild may outlive the process and hold the pipe open.
@@ -210,9 +241,7 @@ pub(crate) fn run_supervised(
         let Some(rx) = rx else {
             return Vec::new();
         };
-        let left = budget
-            .saturating_sub(t0.elapsed())
-            .max(Duration::from_millis(250));
+        let left = Duration::from_millis(500);
         rx.recv_timeout(left).unwrap_or_else(|_| {
             shared.finish_with(Phase::LeftOpen(name));
             Vec::new()
@@ -222,6 +251,11 @@ pub(crate) fn run_supervised(
     let stderr = collect(stderr_rx, "stderr");
     shared.finish_with(Phase::Finished);
     let _ = watchdog.join();
+    #[cfg(not(windows))]
+    ACTIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&id| id != pid);
 
     let status = waited.map_err(|e| format!("wait error: {e}"))?;
     let phase = shared.lock().phase;
@@ -309,6 +343,18 @@ mod tests {
             assert!(err.contains("left a process behind"), "{err}");
             assert!(t0.elapsed() < Duration::from_secs(10));
         }
+    }
+
+    #[test]
+    fn descendants_cannot_keep_running_after_exit_or_timeout() {
+        let dir = crate::sandbox::PrivateDir::new("supervisor").unwrap();
+        for tail in ["", "wait"] {
+            let mut cmd = sh(&format!("(sleep 1; echo leaked > marker) & {tail}"));
+            cmd.current_dir(dir.path());
+            assert!(run_supervised(cmd, StdinSource::Null, true, &limits(300, 64)).is_err());
+        }
+        thread::sleep(Duration::from_millis(1100));
+        assert!(!dir.path().join("marker").exists());
     }
 
     #[test]

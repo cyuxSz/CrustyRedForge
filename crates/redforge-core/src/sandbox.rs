@@ -14,7 +14,7 @@ use crate::supervisor::{Limits, StdinSource, run_supervised};
 use std::ffi::{OsStr, OsString};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::OnceLock;
 
 /// Memory a candidate may use, whichever mechanism enforces it.
@@ -176,9 +176,26 @@ pub struct SandboxStatus {
     pub warning: Option<String>,
 }
 
+impl SandboxStatus {
+    pub fn require_for_candidate(
+        &self,
+        profile: crate::contract::SecurityProfile,
+        allow_unsandboxed: bool,
+    ) -> Result<(), String> {
+        if profile.allow_unsafe_rust() || allow_unsandboxed || self.label.starts_with("bwrap") {
+            return Ok(());
+        }
+        Err(format!(
+            "Strict mode requires working bubblewrap for model or batch candidates. {} Install bubblewrap on Linux (sudo apt install bubblewrap) and check redforge doctor. Only for trusted code, use --allow-unsandboxed or MCP allow_unsandboxed: true.",
+            self.warning.as_deref().unwrap_or_default()
+        ))
+    }
+}
+
 struct Sandbox {
     bwrap: Option<PathBuf>,
     prlimit: Option<PathBuf>,
+    nproc: bool,
     status: SandboxStatus,
 }
 
@@ -198,24 +215,39 @@ pub fn resolve_exe_path(name: &str) -> Option<PathBuf> {
 
 /// Runs `/bin/true` under the wrapper: being installed does not mean it is allowed to work.
 fn probe(wrapper: &Path, args: &[OsString]) -> Result<(), String> {
-    match Command::new(wrapper)
-        .args(args)
-        .args(["--", "/bin/true"])
-        .stdin(Stdio::null())
-        .output()
-    {
+    let mut cmd = Command::new(wrapper);
+    cmd.env_clear().args(args).args(["--", "/bin/true"]);
+    match run_supervised(cmd, StdinSource::Null, true, &Limits::with_timeout(3000)) {
         Ok(out) if out.status.success() => Ok(()),
         Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let line = stderr.lines().next().unwrap_or("").trim().to_string();
+            let line = out.stderr.lines().next().unwrap_or("").trim().to_string();
             Err(if line.is_empty() {
                 out.status.to_string()
             } else {
                 line
             })
         }
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(e),
     }
+}
+
+// A tight limit must actually prevent a fork, and a small one must allow it.
+// Older kernels can charge unrelated processes of the host user to this limit.
+fn probe_nproc(bwrap: &Path, prlimit: &Path) -> bool {
+    let can_fork = |limit| {
+        let mut cmd = Command::new(bwrap);
+        cmd.env_clear()
+            .args(bwrap_args(&[prlimit.to_path_buf()], &[]))
+            .arg("--")
+            .arg(prlimit)
+            .arg(format!("--nproc={limit}"))
+            .args(["--", "/bin/sh", "-c", "echo ready; /bin/true & wait $!"]);
+        run_supervised(cmd, StdinSource::Null, true, &Limits::with_timeout(3000))
+            .ok()
+            .filter(|out| out.stdout == b"ready\n")
+            .map(|out| out.status.success())
+    };
+    can_fork(8) == Some(true) && can_fork(1) == Some(false)
 }
 
 fn detect() -> Sandbox {
@@ -223,6 +255,7 @@ fn detect() -> Sandbox {
         return Sandbox {
             bwrap: None,
             prlimit: None,
+            nproc: false,
             status: SandboxStatus {
                 label: "none",
                 warning: Some(
@@ -257,7 +290,12 @@ fn detect() -> Sandbox {
             }),
         ),
     };
+    let nproc = bwrap
+        .as_deref()
+        .zip(prlimit.as_deref())
+        .is_some_and(|(b, p)| probe_nproc(b, p));
     Sandbox {
+        nproc,
         bwrap,
         prlimit,
         status: SandboxStatus { label, warning },
@@ -272,6 +310,18 @@ fn sandbox() -> &'static Sandbox {
 /// The isolation in force on this host, probed once per process.
 pub fn sandbox_status() -> &'static SandboxStatus {
     &sandbox().status
+}
+
+pub(crate) fn untrusted_output(text: &str) -> String {
+    let mut preview = String::from("[untrusted output] ");
+    for c in text.chars().flat_map(char::escape_debug) {
+        if preview.len() + c.len_utf8() > 4080 {
+            preview.push_str("...[truncated]");
+            break;
+        }
+        preview.push(c);
+    }
+    preview
 }
 
 /// Runs `program` with `args` under the same isolation and limits as every candidate. For modules
@@ -296,7 +346,7 @@ pub fn run_isolated(
     if out.status.success() {
         Ok(out.stdout)
     } else {
-        Err(out.stderr.trim().to_string())
+        Err(untrusted_output(&out.stderr))
     }
 }
 
@@ -363,7 +413,11 @@ impl<'a> SandboxedRun<'a> {
         self
     }
 
-    pub(crate) fn into_command(mut self) -> Command {
+    pub(crate) fn into_command(self) -> Command {
+        self.command_with(sandbox())
+    }
+
+    fn command_with(mut self, sandbox: &Sandbox) -> Command {
         let mut env: Vec<(&str, OsString)> = vec![
             ("LC_ALL", "C".into()),
             ("LANG", "C".into()),
@@ -375,7 +429,6 @@ impl<'a> SandboxedRun<'a> {
         }
         env.extend(self.extra_env);
 
-        let sandbox = sandbox();
         let mut argv: Vec<OsString> = Vec::new();
         if let Some(bwrap) = &sandbox.bwrap {
             argv.push(bwrap.into());
@@ -391,6 +444,10 @@ impl<'a> SandboxedRun<'a> {
         }
         if let Some(prlimit) = &sandbox.prlimit {
             argv.push(prlimit.into());
+            if sandbox.bwrap.is_some() && sandbox.nproc {
+                // Leave room for runtime worker threads on large hosts.
+                argv.push("--nproc=512".into());
+            }
             let cpu_secs = self.timeout_ms.div_ceil(1000).max(2);
             argv.push(format!("--cpu={cpu_secs}").into());
             if !self.policy.disable_as_limit {
@@ -422,5 +479,55 @@ impl<'a> SandboxedRun<'a> {
             cmd.env("SYSTEMROOT", sys_root);
         }
         cmd
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_candidates_require_working_bubblewrap_or_opt_in() {
+        use crate::contract::SecurityProfile::{Relaxed, Strict};
+        for label in ["none", "prlimit", "bwrap", "bwrap+prlimit"] {
+            let status = SandboxStatus {
+                label,
+                warning: None,
+            };
+            assert!(status.require_for_candidate(Relaxed, false).is_ok());
+            assert!(status.require_for_candidate(Strict, true).is_ok());
+            let result = status.require_for_candidate(Strict, false);
+            assert_eq!(result.is_ok(), label.starts_with("bwrap"));
+            if let Err(msg) = result {
+                for hint in [
+                    "apt install bubblewrap",
+                    "--allow-unsandboxed",
+                    "allow_unsandboxed: true",
+                ] {
+                    assert!(msg.contains(hint));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn process_limit_requires_both_isolation_and_probe() {
+        for (wrapped, probed) in [(false, false), (false, true), (true, false), (true, true)] {
+            let sandbox = Sandbox {
+                bwrap: wrapped.then(|| PathBuf::from("bwrap")),
+                prlimit: Some("prlimit".into()),
+                nproc: probed,
+                status: SandboxStatus {
+                    label: "test",
+                    warning: None,
+                },
+            };
+            let cmd = SandboxedRun::new(Path::new("candidate"), 1000, RunPolicy::default())
+                .command_with(&sandbox);
+            assert_eq!(
+                cmd.get_args().any(|a| a == "--nproc=512"),
+                wrapped && probed
+            );
+        }
     }
 }

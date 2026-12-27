@@ -13,7 +13,7 @@ use redforge_core::sandbox::sandbox_status;
 use redforge_evolve::ai_client::AiConfig;
 #[cfg(feature = "ai")]
 use redforge_evolve::loop_engine::{
-    LoopConfig, OutputLanguage, ProgressEvent, run_evolution_loop_cancellable, save_outcome_json,
+    LoopConfig, OutputLanguage, ProgressEvent, run_evolution_with_policy, save_outcome_json,
 };
 #[cfg(feature = "ai")]
 use redforge_evolve::mcp::run_mcp_stdio_server;
@@ -102,6 +102,9 @@ enum Commands {
         candidates_file: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
+        /// Allow trusted model or batch code to run without bubblewrap.
+        #[arg(long)]
+        allow_unsandboxed: bool,
         #[arg(long)]
         report_json: Option<PathBuf>,
         #[arg(long)]
@@ -137,6 +140,9 @@ enum Commands {
         candidates_file: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
+        /// Allow trusted model or batch code to run without bubblewrap.
+        #[arg(long)]
+        allow_unsandboxed: bool,
         /// Exit with an error unless every entry compiles, runs and matches the oracle (for CI)
         #[arg(long)]
         require_all: bool,
@@ -328,9 +334,10 @@ fn run_arena(
     entries: &[(Language, Option<Backend>, PathBuf)],
     dry_run: bool,
     candidates_file: Option<PathBuf>,
+    allow_unsandboxed: bool,
 ) -> Result<ArenaReport, String> {
     let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
-    redforge_evolve::arena::run_arena(cfg, &ai_cfg, entries)
+    redforge_evolve::arena::run_arena_with_policy(cfg, &ai_cfg, entries, allow_unsandboxed)
 }
 
 #[cfg(not(feature = "ai"))]
@@ -339,6 +346,7 @@ fn run_arena(
     entries: &[(Language, Option<Backend>, PathBuf)],
     dry_run: bool,
     candidates_file: Option<PathBuf>,
+    allow_unsandboxed: bool,
 ) -> Result<ArenaReport, String> {
     if entries.is_empty() && candidates_file.is_none() && !dry_run {
         return Err(
@@ -346,7 +354,17 @@ fn run_arena(
                 .to_string(),
         );
     }
-    redforge_core::arena::run_arena(cfg, entries, candidates_file.as_deref(), None)
+    redforge_core::arena::run_arena_with_policy(
+        cfg,
+        entries,
+        if dry_run {
+            None
+        } else {
+            candidates_file.as_deref()
+        },
+        None,
+        allow_unsandboxed,
+    )
 }
 
 fn list_modules() {
@@ -514,6 +532,20 @@ fn exit_if_unverified(what: &str, failures: &[String]) {
 
 fn main() {
     let cli = Cli::parse();
+    #[cfg(feature = "ai")]
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    #[cfg(feature = "ai")]
+    let graceful = matches!(&cli.cmd, Commands::Evolve { .. }).then(|| Arc::clone(&cancel_flag));
+    ctrlc::set_handler(move || {
+        #[cfg(feature = "ai")]
+        if let Some(flag) = &graceful && !flag.swap(true, Ordering::SeqCst) {
+            redforge_core::supervisor::interrupt_jobs();
+            eprintln!("\n[REDFORGE] Stopping active jobs to export the best champion. Press Ctrl+C again to exit immediately.");
+            return;
+        }
+        redforge_core::supervisor::interrupt_jobs();
+        std::process::exit(130);
+    }).expect("install Ctrl+C handler");
     match cli.cmd {
         Commands::Doctor => {
             let st = ToolchainStatus::detect();
@@ -556,6 +588,10 @@ fn main() {
             keep_shared_cache,
         } => {
             let rep = clean_workspace(&workdir, keep_shared_cache);
+            if let Some(warning) = &rep.warning {
+                eprintln!("[CLEAN] {warning}");
+                return;
+            }
             let mb = (rep.reclaimed_bytes as f64) / (1024.0 * 1024.0);
             println!(
                 "[CLEAN] {} -> removed {} dir(s), {} file(s), reclaimed {:.2} MiB ({} B)",
@@ -580,6 +616,7 @@ fn main() {
             timeout_ms,
             candidates_file,
             dry_run,
+            allow_unsandboxed,
             require_all,
             workdir,
             report_json,
@@ -629,7 +666,13 @@ fn main() {
                 },
                 weights: ScoreWeights::default(),
             };
-            match run_arena(&arena_cfg, &source_entries, dry_run, candidates_file) {
+            match run_arena(
+                &arena_cfg,
+                &source_entries,
+                dry_run,
+                candidates_file,
+                allow_unsandboxed,
+            ) {
                 Ok(report) => {
                     println!("{}", report.to_markdown());
                     if let Some(p) = report_json
@@ -674,6 +717,7 @@ fn main() {
             corpus_dir,
             candidates_file,
             dry_run,
+            allow_unsandboxed,
             report_json,
             export_champion,
         } => {
@@ -719,18 +763,7 @@ fn main() {
                 weights: ScoreWeights::default(),
             };
             let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
-            let cancel_flag = Arc::new(AtomicBool::new(false));
-            let handler_flag = Arc::clone(&cancel_flag);
-            let _ = ctrlc::set_handler(move || {
-                if handler_flag.swap(true, Ordering::SeqCst) {
-                    eprintln!("\n[REDFORGE] Second Ctrl+C — exiting immediately.");
-                    std::process::exit(130);
-                }
-                eprintln!(
-                    "\n[REDFORGE] Ctrl+C received — finishing current step to export best champion (press Ctrl+C again to force exit)..."
-                );
-            });
-            let res = run_evolution_loop_cancellable(
+            let res = run_evolution_with_policy(
                 &cfg,
                 &ai_cfg,
                 Arc::clone(&cancel_flag),
@@ -822,6 +855,7 @@ fn main() {
                     }
                     _ => {}
                 },
+                allow_unsandboxed,
             );
 
             match res {
@@ -946,6 +980,10 @@ fn main() {
                 std::process::exit(1);
             }
 
+            if let Err(err) = redforge_core::compiler::init_workspace(&workdir) {
+                eprintln!("workspace error: {err}");
+                std::process::exit(1);
+            }
             let base_art = compile_candidate_with_toolchain(
                 &workdir.join("baseline"),
                 "eval_baseline",

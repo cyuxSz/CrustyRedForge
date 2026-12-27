@@ -23,6 +23,53 @@ fn repo_root() -> PathBuf {
 }
 
 #[test]
+fn mcp_clean_skips_an_unmarked_directory() {
+    let tmp = redforge_core::sandbox::PrivateDir::new("mcp_clean").unwrap();
+    let user_dir = tmp.path().join("candidate");
+    std::fs::create_dir(&user_dir).unwrap();
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "redforge_clean_workspace", "arguments": {"workdir": tmp.path()}}});
+    let response = handle_jsonrpc_line(
+        &request.to_string(),
+        Path::new("unused"),
+        &mut McpServerState::default(),
+    )
+    .unwrap();
+    assert!(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Nothing removed")
+    );
+    assert!(user_dir.exists());
+}
+
+#[test]
+fn mcp_measurements_report_isolation_even_on_error() {
+    let mut state = McpServerState::default();
+    for name in [
+        "redforge_evaluate_candidate",
+        "redforge_run_evolve",
+        "redforge_run_arena",
+        "redforge_gate25_sweep",
+        "redforge_compare_javascript",
+    ] {
+        let request =
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name}});
+        let response =
+            handle_jsonrpc_line(&request.to_string(), Path::new("unused"), &mut state).unwrap();
+        let result: serde_json::Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(
+            result["sandbox"],
+            redforge_core::sandbox::sandbox_status().label
+        );
+        assert!(result.get("sandbox_warning").is_some());
+    }
+}
+
+#[test]
 fn e2e_dry_run_evolution_and_shrinker_rejection() {
     let root = repo_root();
     let baseline = root.join("examples/kernels/rust_baseline/src/main.rs");
@@ -414,6 +461,7 @@ fn mcp_validates_security_ignores_notifications_and_caches_oracle() {
                 "arguments": {
                     "baseline_path": baseline.to_string_lossy(),
                     "candidate_code": good_code,
+                    "allow_unsandboxed": true,
                     "language": "rust",
                     "backend": "llvm",
                     "record_memory": false
@@ -424,6 +472,11 @@ fn mcp_validates_security_ignores_notifications_and_caches_oracle() {
 
     let r1 = handle_jsonrpc_line(&good_req(2).to_string(), &db, &mut state).expect("r1");
     let t1 = r1["result"]["content"][0]["text"].as_str().unwrap_or("");
+    let measured: serde_json::Value = serde_json::from_str(t1).unwrap();
+    assert_eq!(
+        measured["sandbox"],
+        redforge_core::sandbox::sandbox_status().label
+    );
     assert!(
         t1.contains("\"oracle_cached\": false"),
         "first call populates cache: {t1}"
@@ -581,6 +634,7 @@ fn mcp_initialize_version_and_tools_list_advertise_v110_options() {
         .expect("evolve properties");
     for key in [
         "persistent",
+        "allow_unsandboxed",
         "security_profile",
         "output_lang",
         "corpus_profile",
@@ -609,6 +663,7 @@ fn mcp_initialize_version_and_tools_list_advertise_v110_options() {
         .as_object()
         .expect("eval properties");
     assert!(eval_props.contains_key("security_profile"));
+    assert!(eval_props.contains_key("allow_unsandboxed"));
     assert!(eval_props.contains_key("bench_scale"));
     assert!(
         eval_props["backend"]["enum"]
@@ -742,8 +797,13 @@ fn main() -> io::Result<()> {
     let ai_file = AiConfig::from_env(false, Some(cand_file));
 
     // Strict profile MUST reject the unsafe candidate
-    let strict_res =
-        run_evolution_loop(&base_cfg(SecurityProfile::Strict, 1, "ws_strict"), &ai_file);
+    let strict_res = redforge_evolve::loop_engine::run_evolution_with_policy(
+        &base_cfg(SecurityProfile::Strict, 1, "ws_strict"),
+        &ai_file,
+        Default::default(),
+        |_| {},
+        true,
+    );
     assert!(
         strict_res.is_err(),
         "strict profile must reject unsafe candidate"
@@ -818,9 +878,14 @@ fn main() -> io::Result<()> {
         let mut cfg_blood = base_cfg(SecurityProfile::Strict, 1, "ws_out_blood");
         cfg_blood.beam_width = 1;
         cfg_blood.output_language = OutputLanguage::Blood;
-        let out_blood =
-            run_evolution_loop(&cfg_blood, &AiConfig::from_env(false, Some(mixed_file)))
-                .expect("output_lang=blood evolution should succeed");
+        let out_blood = redforge_evolve::loop_engine::run_evolution_with_policy(
+            &cfg_blood,
+            &AiConfig::from_env(false, Some(mixed_file)),
+            Default::default(),
+            |_| {},
+            true,
+        )
+        .expect("output_lang=blood evolution should succeed");
         assert_eq!(
             out_blood.best_language,
             Language::Blood,

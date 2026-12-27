@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use crate::ai_client::AiConfig;
-use crate::arena::run_arena;
-use crate::loop_engine::{LoopConfig, run_evolution_loop};
+use crate::arena::run_arena_with_policy;
+use crate::loop_engine::{LoopConfig, run_evolution_with_policy};
 use crate::memory::EvolutionaryMemory;
 use redforge_core::adapters::adapter_for;
 use redforge_core::arena::ArenaConfig;
@@ -114,6 +114,7 @@ pub fn handle_jsonrpc_line(
                             "properties": {
                                 "corpus_dir": { "type": "string" },
                                 "baseline_path": { "type": "string" },
+                                "allow_unsandboxed": { "type": "boolean", "default": false, "description": "Allow trusted code to run without bubblewrap." },
                                 "candidate_code": { "type": "string" },
                                 "language": { "type": "string", "enum": ["rust", "blood", "zig", "c", "cpp", "rattle", "go"] },
                                 "backend": { "type": "string", "enum": ["forge", "llvm", "blood", "zig-safe", "zig-fast", "clang", "gcc", "rattle-proved", "rattle-unproved", "go"] },
@@ -136,6 +137,7 @@ pub fn handle_jsonrpc_line(
                             "properties": {
                                 "target_path": { "type": "string" },
                                 "target_name": { "type": "string", "default": "mcp_evolve" },
+                                "allow_unsandboxed": { "type": "boolean", "default": false, "description": "Allow trusted code to run without bubblewrap." },
                                 "generations": { "type": "integer", "default": 2 },
                                 "dry_run": { "type": "boolean", "default": true, "description": "Use the built-in example candidates instead of calling a model." },
                                 "persistent": { "type": "boolean", "default": false },
@@ -161,6 +163,7 @@ pub fn handle_jsonrpc_line(
                             "properties": {
                                 "target_path": { "type": "string" },
                                 "target_name": { "type": "string", "default": "mcp_arena" },
+                                "allow_unsandboxed": { "type": "boolean", "default": false, "description": "Allow trusted code to run without bubblewrap." },
                                 "languages": { "type": "array", "items": { "type": "string", "enum": ["rust", "blood", "zig", "c", "cpp", "rattle", "go"] } },
                                 "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
                                 "corpus_dir": { "type": "string" },
@@ -289,7 +292,19 @@ pub fn handle_jsonrpc_line(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let result_val = dispatch_tool(tool_name, &args, default_db, state);
+            let mut result_val = dispatch_tool(tool_name, &args, default_db, state);
+            if matches!(
+                tool_name,
+                "redforge_run_evolve"
+                    | "redforge_run_arena"
+                    | "redforge_evaluate_candidate"
+                    | "redforge_compare_javascript"
+                    | "redforge_gate25_sweep"
+            ) {
+                let status = redforge_core::sandbox::sandbox_status();
+                result_val["sandbox"] = status.label.into();
+                result_val["sandbox_warning"] = json!(status.warning);
+            }
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -433,6 +448,10 @@ fn compare_javascript(_: &Value) -> Result<Value, String> {
 }
 
 fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpServerState) -> Value {
+    let allow_unsandboxed = args
+        .get("allow_unsandboxed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let resolve_db = |a: &Value| -> PathBuf {
         a.get("db_path")
             .and_then(Value::as_str)
@@ -518,12 +537,15 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 .unwrap_or("mcp_evolve")
                 .to_string();
             let generations = args.get("generations").and_then(Value::as_u64).unwrap_or(2) as u32;
-            // A model costs money, so it is only called when the client says so.
-            let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
             let candidates_file = args
                 .get("candidates_file")
                 .and_then(Value::as_str)
                 .map(PathBuf::from);
+            // A file never calls the model. An explicit dry run selects built-in examples.
+            let dry_run = args
+                .get("dry_run")
+                .and_then(Value::as_bool)
+                .unwrap_or(candidates_file.is_none());
             let db = resolve_db(args);
             let seq = MCP_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
 
@@ -608,7 +630,13 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 weights: ScoreWeights::default(),
             };
             let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
-            match run_evolution_loop(&cfg, &ai_cfg) {
+            match run_evolution_with_policy(
+                &cfg,
+                &ai_cfg,
+                Default::default(),
+                |_| {},
+                allow_unsandboxed,
+            ) {
                 Ok(outcome) => {
                     let mut result = serde_json::to_value(outcome).unwrap_or(json!({}));
                     result["dry_run"] = dry_run.into();
@@ -667,12 +695,15 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
                 .max(1) as usize;
-            // A model costs money, so it is only called when the client says so.
-            let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
             let candidates_file = args
                 .get("candidates_file")
                 .and_then(Value::as_str)
                 .map(PathBuf::from);
+            // A file never calls the model. An explicit dry run selects built-in examples.
+            let dry_run = args
+                .get("dry_run")
+                .and_then(Value::as_bool)
+                .unwrap_or(candidates_file.is_none());
             let seq = MCP_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
             let arena_cfg = ArenaConfig {
                 target_name,
@@ -701,7 +732,7 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 weights: ScoreWeights::default(),
             };
             let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
-            match run_arena(&arena_cfg, &ai_cfg, &[]) {
+            match run_arena_with_policy(&arena_cfg, &ai_cfg, &[], allow_unsandboxed) {
                 Ok(report) => {
                     let markdown = report.to_markdown();
                     json!({
@@ -896,7 +927,18 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 });
             }
 
+            if !allow_unsafe
+                && let Err(error) = redforge_core::sandbox::sandbox_status().require_for_candidate(
+                    redforge_core::contract::SecurityProfile::Strict,
+                    allow_unsandboxed,
+                )
+            {
+                return json!({ "error": error });
+            }
             let ws = PathBuf::from(".redforge_mcp_tmp");
+            if let Err(err) = redforge_core::compiler::init_workspace(&ws) {
+                return json!({ "error": format!("workspace error: {err}") });
+            }
             let base_src = match std::fs::read_to_string(base_path) {
                 Ok(s) => s,
                 Err(e) => return json!({ "error": format!("read baseline failed: {e}") }),
