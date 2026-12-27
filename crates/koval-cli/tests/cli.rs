@@ -153,6 +153,8 @@ fn main() {
     assert!(std::env::var_os("KOVAL_TEST_SECRET").is_none());
     let x = if cfg!(after) { 1.0005 } else { 1.0 };
     std::fs::write("out.txt", format!("x={x}\n")).unwrap();
+    let level = if cfg!(after) { b"\x0b" } else { b"\x0a" };
+    std::fs::write("out.pgm", [b"P5 1 1 255\n", &level[..]].concat()).unwrap();
     println!("{input}{file}{arg}");
     std::process::exit(3);
 }
@@ -218,6 +220,17 @@ fn two_builds_of_a_program_are_compared_with_their_own_files() {
     if cfg!(windows) || Path::new("/usr/bin/time").exists() {
         assert!(json["peak_memory_kb"]["candidate"]["median"].as_u64() > Some(0));
     }
+
+    let (ok, stdout, _) = run(&["--output", "out.pgm", "--picture-max", "0.5"]);
+    assert!(!ok && stdout.contains("1.00 levels away"), "{stdout}");
+    let limits = ["--picture-max", "1", "--picture-average", "1"];
+    let (ok, stdout, stderr) = run(&[&["--output", "out.pgm"], &limits[..]].concat());
+    assert!(
+        ok && stdout.contains("up to 1.00 of 255"),
+        "{stdout}{stderr}"
+    );
+    let (ok, _, stderr) = run(&["--picture-average", "1"]);
+    assert!(!ok && stderr.contains("--picture-max"), "{stderr}");
 
     // Nothing that small makes a program half its size. A busy machine must not give another reason.
     let half = ["--goal", "size", "--min-gain", "50", "--max-slower", "1000"];

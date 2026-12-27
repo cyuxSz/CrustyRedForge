@@ -16,6 +16,7 @@ use koval_core::goal::{Goal, Request};
 use koval_core::hotspots::find_hotspots;
 use koval_core::installer;
 use koval_core::oracle::{BaselineOracle, ScoreWeights, sha256_hex};
+use koval_core::picture::PictureLimits;
 use koval_core::program::{Case, ProgramConfig, Tolerance, compare_programs};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -304,7 +305,9 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
                     "outputs": { "type": "array", "items": { "type": "string" }, "description": "Files they write that have to be the same, relative to that folder" },
                     "startup_args": { "type": "array", "items": { "type": "string" }, "description": "Arguments of a run that only starts, for example --version" },
                     "tolerance": { "type": "number", "minimum": 0, "description": "Largest difference between numbers in text: absolute up to 1, relative above" },
-                    "byte_tolerance": { "type": "integer", "minimum": 0, "description": "Largest difference between bytes, for uncompressed pictures" },
+                    "byte_tolerance": { "type": "integer", "minimum": 0, "description": "Largest difference between bytes, for raw data" },
+                    "picture_max": { "type": "number", "minimum": 0, "maximum": 255, "description": "Largest difference between the colors of PNG, PPM and PGM pictures. With 0 only their compression may change" },
+                    "picture_average": { "type": "number", "minimum": 0, "maximum": 255, "description": "Largest average difference of the pictures. It needs picture_max" },
                     "rounds": { "type": "integer", "minimum": 1, "default": defaults::PROGRAM_ROUNDS },
                     "timeout_ms": { "type": "integer", "minimum": 250, "default": defaults::PROGRAM_TIMEOUT_MS }
                 }
@@ -648,6 +651,13 @@ fn compare_two_programs(args: &Value) -> Result<Value, String> {
     require_unsandboxed(args)?;
     let path = |key: &str| PathBuf::from(args[key].as_str().unwrap_or_default());
     let bytes = args["byte_tolerance"].as_u64().map(u8::try_from);
+    let average = args["picture_average"].as_f64();
+    let pictures = args["picture_max"]
+        .as_f64()
+        .map(|largest| PictureLimits { largest, average });
+    if average.is_some() && pictures.is_none() {
+        return Err("picture_average needs picture_max".into());
+    }
     let report = compare_programs(
         &ProgramConfig {
             before: path("before_path"),
@@ -659,6 +669,7 @@ fn compare_two_programs(args: &Value) -> Result<Value, String> {
                 bytes: bytes
                     .transpose()
                     .map_err(|_| "byte_tolerance goes up to 255")?,
+                pictures,
             },
             rounds: count(args, "rounds", defaults::PROGRAM_ROUNDS),
             weights: score_weights(args)?,

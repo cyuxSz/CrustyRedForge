@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `koval program` can compare PNG, PPM and PGM pictures by their pixels: `--picture-max` limits the largest difference of a color and `--picture-average` the average. With `--picture-max 0` only the compression may change. Without them every byte still has to be the same.
 - `koval hotspots` (`koval_hotspots` over MCP) shows which functions of a program take the most work, memory and size, and the most that improving each one could save.
 - `koval budget` (`koval_budget` over MCP) saves the size, memory and time of a program and fails when a later build needs more than the limit and the noise explain.
 - `koval program` compares two builds of any program with its own arguments, input and files. Both have to end with the same code and write the same, or stay within a tolerance you declare. Then it compares time, startup, memory and size. It fails when the new one is worse for the goal, or when there is no output to compare. Over MCP it is `koval_compare_programs`.

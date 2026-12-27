@@ -10,6 +10,7 @@ use crate::duel::{
     Duel, MEMORY_ROUNDS, Paired, Sides, Spread, Verdict, proven_score, rss_differs, verdict,
 };
 use crate::oracle::{ScoreWeights, Telemetry, first_difference};
+use crate::picture::{PictureDifference, PictureLimits};
 use crate::profiler::measure_program_peak_kb;
 use crate::sandbox::PrivateDir;
 use crate::supervisor::{DEFAULT_MAX_STDOUT_BYTES, Limits, StdinSource, run_supervised};
@@ -60,6 +61,30 @@ pub struct Tolerance {
     pub numbers: Option<f64>,
     /// Largest difference between two bytes, for pictures and other raw data.
     pub bytes: Option<u8>,
+    /// For PNG, PPM and PGM pictures, whatever their compression.
+    #[serde(default)]
+    pub pictures: Option<PictureLimits>,
+}
+
+/// Two answers that count as the same.
+#[derive(Clone, Copy)]
+struct Match {
+    identical: bool,
+    /// The largest difference between their pictures, when that is what was accepted.
+    pictures: Option<PictureDifference>,
+}
+
+impl Match {
+    fn and(self, other: Self) -> Self {
+        let pictures = match (self.pictures, other.pictures) {
+            (Some(a), Some(b)) => Some(a.worst(b)),
+            (a, b) => a.or(b),
+        };
+        Self {
+            identical: self.identical && other.identical,
+            pictures,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +101,8 @@ pub struct ProgramReport {
     pub same_answers: bool,
     /// Whether they were identical, without using the tolerance.
     pub identical: bool,
+    /// The largest difference between the pictures of any run, when they were not identical.
+    pub picture_difference: Option<PictureDifference>,
     pub tolerance: Tolerance,
     pub failure_reason: Option<String>,
     pub exit_code: i32,
@@ -379,30 +406,45 @@ impl Tolerance {
         self.numbers.is_some_and(text) || self.bytes.is_some_and(raw)
     }
 
-    /// Whether the answers were identical, or why they are not even close enough.
-    fn compare(&self, expected: &Answer, actual: &Answer) -> Result<bool, String> {
+    /// How close the answers were, or why they are not close enough.
+    fn compare(&self, expected: &Answer, actual: &Answer) -> Result<Match, String> {
         if expected.exit_code != actual.exit_code {
             return Err(format!(
                 "it ended with code {} instead of {}",
                 actual.exit_code, expected.exit_code
             ));
         }
-        let mut identical = true;
+        let mut found = Match {
+            identical: true,
+            pictures: None,
+        };
         for ((name, before), (_, after)) in expected.parts.iter().zip(&actual.parts) {
             if before == after {
                 continue;
             }
-            identical = false;
-            if !self.accepts(before, after) {
-                return Err(format!(
-                    "{name} differs from byte {} on ({} and {} bytes long)",
-                    first_difference(before, after),
-                    before.len(),
-                    after.len()
-                ));
+            found.identical = false;
+            if self.accepts(before, after) {
+                continue;
             }
+            let why = match self.pictures.map(|limits| limits.compare(before, after)) {
+                Some(Ok(gap)) => {
+                    found = found.and(Match {
+                        identical: false,
+                        pictures: Some(gap),
+                    });
+                    continue;
+                }
+                Some(Err(why)) => format!(": {why}"),
+                None => String::new(),
+            };
+            return Err(format!(
+                "{name} differs from byte {} on ({} and {} bytes long){why}",
+                first_difference(before, after),
+                before.len(),
+                after.len()
+            ));
         }
-        Ok(identical)
+        Ok(found)
     }
 }
 
@@ -457,7 +499,7 @@ struct Comparison<'a> {
     before: Invocation<'a>,
     after: Invocation<'a>,
     expected: Answer,
-    identical: std::cell::Cell<bool>,
+    found: std::cell::Cell<Match>,
 }
 
 impl Comparison<'_> {
@@ -476,11 +518,11 @@ impl Comparison<'_> {
 
     fn time_after(&self) -> Result<f64, Stop> {
         let (answer, ms) = self.case.run(&self.after).map_err(Stop::Rejected)?;
-        let identical = self
+        let found = self
             .tolerance
             .compare(&self.expected, &answer)
             .map_err(Stop::Rejected)?;
-        self.identical.set(self.identical.get() && identical);
+        self.found.set(self.found.get().and(found));
         Ok(ms)
     }
 
@@ -541,6 +583,9 @@ pub fn compare_programs(
     {
         return Err("the tolerance is a number from 0 up".into());
     }
+    if let Some(limits) = &cfg.tolerance.pictures {
+        limits.check()?;
+    }
     let (before, before_bytes) = program_path(&cfg.before)?;
     let (after, after_bytes) = program_path(&cfg.after)?;
     let case = cfg.case.prepare()?;
@@ -548,6 +593,7 @@ pub fn compare_programs(
     let mut report = ProgramReport {
         same_answers: false,
         identical: false,
+        picture_difference: None,
         tolerance: cfg.tolerance,
         failure_reason: None,
         exit_code: 0,
@@ -581,7 +627,10 @@ pub fn compare_programs(
         before: original,
         after: case.invoke(&after, &cfg.case.args),
         expected,
-        identical: std::cell::Cell::new(true),
+        found: std::cell::Cell::new(Match {
+            identical: true,
+            pictures: None,
+        }),
     };
 
     on_step("Timing both in turns and comparing every answer");
@@ -599,7 +648,9 @@ pub fn compare_programs(
         }
     };
     report.same_answers = true;
-    report.identical = comparison.identical.get();
+    let found = comparison.found.get();
+    report.identical = found.identical;
+    report.picture_difference = found.pictures;
 
     if !cfg.startup_args.is_empty() {
         on_step("Timing how long both take to start");
@@ -665,6 +716,12 @@ impl ProgramReport {
                 format!(", but both ended with code {}", self.exit_code)
             }
         )];
+        lines.extend(self.picture_difference.map(|gap| {
+            format!(
+                "Pictures up to {:.2} of 255 levels away, {:.4} on average",
+                gap.largest, gap.average
+            )
+        }));
         let timing = |name: &str, timing: &Timing| {
             let word = match timing.duel.verdict {
                 Verdict::Faster => " faster",
@@ -743,11 +800,11 @@ mod tests {
     fn a_tolerance_only_covers_what_it_names() {
         let numbers = Tolerance {
             numbers: Some(0.1),
-            bytes: None,
+            ..Default::default()
         };
         let bytes = Tolerance {
-            numbers: None,
             bytes: Some(2),
+            ..Default::default()
         };
         assert!(numbers.accepts(b"1.00", b"1.05") && !bytes.accepts(b"1.00", b"1.05"));
         assert!(bytes.accepts(&[200, 10], &[202, 9]) && !numbers.accepts(&[200, 10], &[202, 9]));
@@ -760,6 +817,7 @@ mod tests {
         let report = |score_delta| ProgramReport {
             same_answers: true,
             identical: true,
+            picture_difference: None,
             tolerance: Tolerance::default(),
             failure_reason: None,
             exit_code: 3,

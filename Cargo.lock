@@ -1815,6 +1815,7 @@ name = "koval-core"
 version = "1.6.0"
 dependencies = [
  "hex",
+ "png",
  "serde",
  "serde_json",
  "sha2",
