@@ -12,7 +12,6 @@ use crate::compiler::{compiler_command, count_compiler_warnings, run_compiler};
 use crate::contract::{Backend, CandidateProposal, Language, SecurityProfile, validate_candidate};
 use crate::corpus::{Corpus, CorpusConfig};
 use crate::duel::{Duel, DuelDetails, DuelGround, MIN_RUNS_FOR_P95, Verdict};
-use crate::goal::Limits;
 use crate::oracle::{BaselineOracle, ScoreWeights};
 use crate::sandbox::{RunPolicy, SandboxedRun, sandbox_status};
 use crate::supervisor::{Limits, StdinSource, run_supervised};
@@ -776,7 +775,7 @@ impl Sweep<'_> {
 
 /// Whether a second duel supports a win: as fast again if speed was the reason, and not slower if
 /// it won by memory or size, or by no more than the limit when there is one.
-fn confirms(variant: &Gate25VariantResult, again: &Duel, limits: &Limits) -> bool {
+fn confirms(variant: &Gate25VariantResult, again: &Duel, limits: &crate::goal::Limits) -> bool {
     match (&variant.duel, limits.slower) {
         (_, Some(_)) => limits.allows_time(again),
         (Some(first), None) if first.verdict == Verdict::Faster => {
