@@ -64,8 +64,8 @@ fn read_png(file: &[u8]) -> Result<Picture, String> {
     let meaning = format!(
         "{:?}",
         (
-            &info.source_gamma,
-            &info.source_chromaticities,
+            &info.gama_chunk,
+            &info.chrm_chunk,
             &info.srgb,
             &info.icc_profile,
             &info.coding_independent_code_points,
@@ -80,6 +80,8 @@ fn read_png(file: &[u8]) -> Result<Picture, String> {
     let mut samples = vec![0; bytes];
     let frame = reader.next_frame(&mut samples).map_err(|e| e.to_string())?;
     samples.truncate(frame.buffer_size());
+    // The pixels may be complete in a file that is cut later.
+    reader.finish().map_err(|e| e.to_string())?;
     Ok(Picture {
         width,
         height,
@@ -281,10 +283,11 @@ mod tests {
                 e.set_source_gamma(png::ScaledFloat::new(1.0));
             }),
             before[..before.len() / 2].to_vec(),
+            before[..before.len() - 12].to_vec(),
             b"P6 2 1 255\n0123456".to_vec(),
             b"text".to_vec(),
         ] {
-            assert!(any.compare(&before, &other).is_err());
+            assert!(any.compare(&before, &other).is_err(), "{other:02x?}");
         }
     }
 
