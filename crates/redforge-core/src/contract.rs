@@ -97,6 +97,21 @@ pub enum Backend {
 }
 
 impl Backend {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Forge,
+            Self::Llvm,
+            Self::Blood,
+            Self::ZigSafe,
+            Self::ZigFast,
+            Self::Clang,
+            Self::Gcc,
+            Self::RattleProved,
+            Self::RattleUnproved,
+            Self::Go,
+        ]
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Backend::Forge => "forge",

@@ -9,7 +9,7 @@ use std::process::Command;
 use std::time::Instant;
 use thiserror::Error;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ToolchainStatus {
     pub blood_available: bool,
     pub blood_version: Option<String>,
@@ -572,6 +572,29 @@ fn clean_blood_cache_dir(cache_path: &Path, keep_shared_cache: bool, report: &mu
 
 const WORKSPACE_MARKER: &str = ".redforge-workspace";
 
+/// Keep the handle alive for the whole run. Unlinking the file would allow a second lock.
+#[must_use]
+pub struct WorkspaceLock {
+    _file: fs::File,
+}
+
+pub fn lock_workspace(path: &Path) -> Result<WorkspaceLock, String> {
+    let failure = |e: std::io::Error| format!("cannot lock workspace {}: {e}", path.display());
+    init_workspace(path).map_err(failure)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.join(".redforge.lock"))
+        .map_err(failure)?;
+    file.try_lock().map_err(|err| match err {
+        fs::TryLockError::WouldBlock => format!("workspace {} is already in use", path.display()),
+        fs::TryLockError::Error(e) => failure(e),
+    })?;
+    Ok(WorkspaceLock { _file: file })
+}
+
 /// Creates the workspace and marks it as safe to clean. A folder that already held something else
 /// is used without the mark, because `clean` could not tell its contents from ours.
 pub fn init_workspace(path: &Path) -> std::io::Result<()> {
@@ -625,6 +648,13 @@ pub fn clean_workspace(workspace_dir: &Path, keep_shared_cache: bool) -> CleanRe
         clean_blood_cache_dir(&external_blood_cache, keep_shared_cache, &mut report);
         return report;
     }
+    let _lock = match lock_workspace(workspace_dir) {
+        Ok(lock) => lock,
+        Err(reason) => {
+            report.warning = Some(reason);
+            return report;
+        }
+    };
 
     let mut cleaned_inline_blood_cache = false;
     if let Ok(entries) = fs::read_dir(workspace_dir) {
@@ -1376,6 +1406,25 @@ mod tests {
                 "must be rejected: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn workspace_lock_excludes_runs_and_clean_only_in_the_same_directory() {
+        let tmp = crate::sandbox::PrivateDir::new("locks").unwrap();
+        let root = tmp.path().join("busy");
+        let guard = lock_workspace(&root).unwrap();
+        let _other = lock_workspace(&tmp.path().join("other")).unwrap();
+        fs::create_dir(root.join("baseline")).unwrap();
+        let err = lock_workspace(&root.join(".")).err().unwrap();
+        assert!(err.contains("busy") && err.contains("in use"), "{err}");
+        let report = clean_workspace(&root, false);
+        assert!(report.warning.unwrap().contains("in use"));
+        assert!(root.join("baseline").exists());
+        drop(guard);
+        assert_eq!(clean_workspace(&root, false).removed_dirs, 1);
+        let absent = tmp.path().join(".redforge_tmp");
+        assert!(clean_workspace(&absent, false).warning.is_none());
+        assert!(!absent.exists(), "cleaning must not create a workspace");
     }
 
     #[test]

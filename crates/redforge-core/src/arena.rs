@@ -397,9 +397,9 @@ pub fn run_arena_live(
         proposer.filter(|_| isolation.is_ok())
     };
     let cancelled = || cancel.load(Ordering::Relaxed);
+    let _lock = crate::compiler::lock_workspace(&cfg.workspace_dir)?;
     let corpus = Corpus::generate(&cfg.corpus)?;
     let tc = ToolchainStatus::detect();
-    crate::compiler::init_workspace(&cfg.workspace_dir).map_err(|e| e.to_string())?;
     let baseline_code = fs::read_to_string(&cfg.baseline_source).map_err(|e| {
         format!(
             "failed reading baseline {}: {e}",
