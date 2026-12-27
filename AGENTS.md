@@ -2,7 +2,7 @@
 
 You are operating inside **CrustyRedForge** (`redforge`), an automated evolutionary superoptimization, differential Arena, and **Gate 2.5 PGO recompilation sweep** engine built around pluggable `LanguageAdapter` pipelines:
 - **Rust + Forge (`v0.2.3`) & LLVM:** `#![forbid(unsafe_code)]` enforced via `RUSTFLAGS="-F unsafe-code"` in `strict`, fast native codegen (`forge build --release`) + LLVM cross-check (`forge build --release --llvm`), shared `~/.forge/store` (BLAKE3 CoW cache).
-- **Blood (`v0.0.23`):** architectural exploration without lifetime ceremony, compile-time ownership, zero `unsafe`, compiler-enforced capability sandbox (`caps: [.Stdio]`, `test_caps: []` in `package.blood`), typed effects (`needs`/`provide`), `@budget`, `blood check` (~0.2 s), `blood profile <ENTRY> --release --alloc --heap-live --no-checksum`, `blood rewrite --pass`, and workspace-scoped `BLOOD_CACHE_DIR` with automatic orphan `v1/ws` eviction.
+- **Blood (`v0.0.24`):** architectural exploration without lifetime ceremony, compile-time ownership, zero `unsafe`, compiler-enforced capability sandbox (`caps: [.Stdio]`, `test_caps: []` in `package.blood`), typed effects (`needs`/`provide`), `@budget`, `blood check` (~0.2 s), `blood profile <ENTRY> --release --alloc --heap-live --no-checksum`, `blood rewrite --pass`, and workspace-scoped `BLOOD_CACHE_DIR` with automatic orphan `v1/ws` eviction.
 - **Zig (`0.14.0`):** two-stage strict safety — Gate 1 executes `-OReleaseSafe` (bounds/overflow traps enabled) while Gate 2 benchmarks `-OReleaseFast -fstrip` (both bit-exact SHA-256 verified).
 - **C17 / C++20 (Clang / GCC):** two-stage strict safety — Gate 1 executes `-O1 -g -Wall -Wextra -fsanitize=address,undefined` (auto-falling back to `gcc`/`g++` if `clang` lacks `libclang_rt.asan`) while Gate 2 benchmarks `-O3 -DNDEBUG -s` (both bit-exact SHA-256 verified).
 - **Rattle (Tier 2 Linux x86_64):** `rattle-proved` (compile-time ownership verification) is allowed in `strict`; `rattle-unproved` is strictly blocked in `strict` and permitted only in `relaxed`.
@@ -14,7 +14,7 @@ You are operating inside **CrustyRedForge** (`redforge`), an automated evolution
    - All candidate runs execute inside `bwrap --clearenv` / `prlimit` with `Command::env_clear()` (only `LC_ALL=C`, `LANG=C`, `TZ=UTC`) and all compiler invocations strip API keys, tokens, and secret environment variables.
    - Hot path MUST be strictly pure (no filesystem, network, process spawn, env reads, clocks, debug macros, or FFI):
      - **Rust / Rattle:** no `SystemTime::now`, `Instant::now`, `rand::`, `std::fs`, `std::net`, `std::process`, `std::env`, `std::os`, `std::thread::sleep`, grouped `use std::{io, env}`, `env!`, `option_env!`, `include!`, `include_bytes!`, `include_str!`, `asm!`, `global_asm!`, `#[link`, `#[no_mangle]`, `#[export_name`, `#[path`, or `extern` (in `strict`).
-     - **Blood (`v0.0.23`):** `package.blood` MUST lock `caps: [.Stdio]` and `test_caps: []`. Only `std.sys.Stdio` and `std.sys.IoError` are permitted under `std.sys.*`; NO `std.perf`, `dbg(...)`, `std.os`, `std.fs_ops`, `std.time`, `std.rand`, `std.ffi`, `std.Unsafe`, `std.r#test`, `@export`, `@c_fn`, `@objc`, `@ptr`, or `extern`.
+     - **Blood (`v0.0.24`):** `package.blood` MUST lock `caps: [.Stdio]` and `test_caps: []`. Only `std.sys.Stdio` and `std.sys.IoError` are permitted under `std.sys.*`; NO `std.perf`, `dbg(...)`, `std.os`, `std.fs_ops`, `std.time`, `std.rand`, `std.ffi`, `std.Unsafe`, `std.r#test`, `@export`, `@c_fn`, `@objc`, `@ptr`, or `extern`.
      - **Zig:** no `std.fs`, `std.process`, `std.net`, `std.posix.{getenv,socket,open}`, or `@cImport`.
      - **C / C++:** no `system`, `popen`, `exec*`, `fork`, `socket`, `connect`, `fopen`, `getenv`, `dlopen`, `std::filesystem`, `std::ifstream`, `std::ofstream`.
 
@@ -51,7 +51,7 @@ You are operating inside **CrustyRedForge** (`redforge`), an automated evolution
    - **Automated PR/CodeRabbit Ingestion:** ingest new review feedback into SQLite via `redforge ingest-reviews` (or MCP `redforge_ingest_reviews`) so every future generation avoids past audit findings automatically (all snippets anonymized before storage).
 
 6. **Language-Specific Compilation Rules (Verified to Compile on First Try):**
-   - **Blood `v0.0.23`:**
+   - **Blood `v0.0.24`:**
      - Manifest is `package.blood` with `entry: "<ns>.main"`, `caps: [.Stdio]`, and `test_caps: []`.
      - Start source with `namespace <ns>` (no `import` keyword — use fully qualified `std.*` paths).
      - **`Vec` is in the prelude (`Vec.new()`, `Vec.with_capacity(n)`, or `std.Vec<T>`).** `std.collections` does **NOT** exist in Blood!

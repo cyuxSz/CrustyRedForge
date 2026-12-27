@@ -105,19 +105,14 @@ impl EchoBench {
             &tc,
             true,
         );
-        let mut corpus = Corpus::generate(&CorpusConfig {
-            seed: 7,
-            property_cases: 4,
-            fuzz_cases: 4,
-            max_payload_bytes: 64,
-            custom_corpus_dir: None,
-            profile: Default::default(),
-        });
-        corpus.frames = vec![
-            b"plain".to_vec(),
-            b"has a Z inside".to_vec(),
-            b"tail".to_vec(),
-        ];
+        let corpus = Corpus::from_frames(
+            7,
+            vec![
+                b"plain".to_vec(),
+                b"has a Z inside".to_vec(),
+                b"tail".to_vec(),
+            ],
+        );
         let oracle = BaselineOracle::establish(
             &art.binary_path,
             Some(&art.work_dir),
@@ -218,6 +213,122 @@ fn arena_with_a_relative_workspace_verifies_every_installed_language() {
 }
 
 #[test]
+fn arena_keeps_failed_requests_without_substituting_the_baseline() {
+    use redforge_core::contract::CandidateProposal;
+    use redforge_core::proposer::{Challenge, Proposer, Repair, RunTokenTracker};
+    struct Fails;
+    impl Proposer for Fails {
+        fn rewrite(
+            &self,
+            _: &Challenge<'_>,
+            _: &RunTokenTracker,
+        ) -> Result<CandidateProposal, String> {
+            Err("generation unavailable".into())
+        }
+        fn repair(&self, _: &Repair<'_>, _: &RunTokenTracker) -> Result<CandidateProposal, String> {
+            unreachable!()
+        }
+    }
+    let dir = TempDir::new("arena_requests");
+    let cfg = ArenaConfig {
+        target_name: "requests".into(),
+        baseline_source: kernels().join("rust_baseline/src/main.rs"),
+        baseline_language: Language::Rust,
+        languages: vec![Language::Rust, Language::Zig],
+        workspace_dir: dir.0.join("ws"),
+        security_profile: SecurityProfile::Strict,
+        max_repair_attempts: 0,
+        warmup_runs: 0,
+        bench_runs: 1,
+        bench_scale: 1,
+        timeout_ms: 60_000,
+        corpus: CorpusConfig::default(),
+        weights: ScoreWeights::default(),
+    };
+    let report =
+        redforge_core::arena::run_arena_with_policy(&cfg, &[], None, Some(&Fails), true).unwrap();
+    assert_eq!(report.entries.len(), 2);
+    assert_eq!(report.failures().len(), 2);
+    assert!(report.failures()[0].contains("generation unavailable"));
+    assert_eq!(report.entries[1].language, Language::Zig);
+    assert!(report.winner_id.is_none());
+    let missing = dir.0.join("missing.rs");
+    let report = run_arena(&cfg, &[(Language::Rust, None, missing)], None, None).unwrap();
+    assert_eq!(report.entries.len(), 1);
+    assert!(report.failures()[0].contains("missing.rs"));
+}
+
+#[test]
+fn a_stopped_arena_keeps_what_it_measured_and_names_no_winner() {
+    use redforge_core::arena::{ArenaProgress, CANCELLED, run_arena_cancellable};
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = TempDir::new("arena_stop");
+    let (slow, program) = (dir.0.join("slow.rs"), dir.0.join("echo.rs"));
+    std::fs::write(&slow, slow_echo()).unwrap();
+    std::fs::write(&program, echo_program("")).unwrap();
+    let cfg = ArenaConfig {
+        target_name: "stop".into(),
+        baseline_source: slow,
+        baseline_language: Language::Rust,
+        languages: vec![],
+        workspace_dir: dir.0.join("ws"),
+        security_profile: SecurityProfile::Strict,
+        max_repair_attempts: 0,
+        warmup_runs: 1,
+        bench_runs: 15,
+        bench_scale: 1,
+        timeout_ms: 60_000,
+        corpus: CorpusConfig::default(),
+        weights: ScoreWeights::default(),
+    };
+    let entries = vec![(Language::Rust, None, program); 3];
+    let cancel = AtomicBool::new(false);
+    let seen = RefCell::new(Vec::new());
+    let report = run_arena_cancellable(&cfg, &entries, None, None, &cancel, |event| {
+        seen.borrow_mut().push(match event {
+            ArenaProgress::Started { total } => format!("0/{total}"),
+            ArenaProgress::EntryStarted { id, .. } => id,
+            ArenaProgress::EntryFinished { done, total, entry } => {
+                cancel.store(true, Ordering::Relaxed);
+                format!("{done}/{total} {}", entry.id)
+            }
+        });
+    })
+    .expect("what was measured is kept");
+    assert_eq!(
+        seen.into_inner(),
+        ["0/3", "P1", "1/3 P1", "2/3 P2", "3/3 P3"]
+    );
+    assert!(
+        report.entries[0].score_delta > 0.0,
+        "it would have won: {:?}",
+        report.entries[0]
+    );
+    for skipped in &report.entries[1..] {
+        assert_eq!(skipped.error.as_deref(), Some(CANCELLED));
+    }
+    let best = &report.best_by_goal;
+    assert!(report.winner_id.is_none() && best.time.is_none());
+    assert!(best.memory.is_none() && best.size.is_none());
+    assert!(!report.to_markdown().contains("the original"));
+    cancel.store(false, Ordering::Relaxed);
+    let before_the_second_duel =
+        run_arena_cancellable(&cfg, &entries[..1], None, None, &cancel, |event| {
+            if matches!(event, ArenaProgress::EntryFinished { .. }) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        })
+        .expect("what was measured is kept");
+    let leader = &before_the_second_duel.entries[0];
+    assert!(leader.duel.is_some() && before_the_second_duel.was_stopped());
+    assert!(before_the_second_duel.winner_id.is_none());
+    let early = run_arena_cancellable(&cfg, &entries, None, None, &cancel, |_| {});
+    assert_eq!(early.err().as_deref(), Some(CANCELLED));
+}
+
+#[test]
 fn arena_report_says_why_an_entry_was_not_verified() {
     let dir = TempDir::new("arena_failures");
     let broken = dir.0.join("broken.rs");
@@ -255,6 +366,12 @@ fn echo_program(extra: &str) -> String {
         "use std::io::{{Read, Write}};\nfn main() {{\n    let mut data = Vec::new();\n    \
          std::io::stdin().lock().read_to_end(&mut data).unwrap();\n    {extra}\n    \
          std::io::stdout().lock().write_all(&data).unwrap();\n}}\n"
+    )
+}
+
+fn slow_echo() -> String {
+    echo_program(
+        "for _ in 0..40 { for b in data.iter_mut() { *b = std::hint::black_box(*b).reverse_bits(); } }",
     )
 }
 
@@ -297,12 +414,56 @@ fn a_program_does_not_win_against_itself() {
 }
 
 #[test]
+fn caching_the_same_work_does_not_win_the_duel() {
+    let dir = TempDir::new("duel_cache");
+    let program = |cache: bool| {
+        let body = r#"
+            fn solve(frame: &[u8]) -> u64 {
+                let mut sum = 0u64;
+                for _ in 0..4 {
+                    for &byte in frame {
+                        sum = sum.wrapping_mul(31).wrapping_add(u64::from(byte));
+                    }
+                }
+                sum
+            }
+            @MAP@
+            let mut input = data.as_slice();
+            let mut output = Vec::new();
+            while !input.is_empty() {
+                let n = u32::from_le_bytes(input[..4].try_into().unwrap()) as usize;
+                let frame = &input[4..4+n];
+                let answer = @ANSWER@;
+                output.extend_from_slice(&8u32.to_le_bytes());
+                output.extend_from_slice(&answer.to_le_bytes());
+                input = &input[4+n..];
+            }
+            data = output;
+        "#;
+        let (map, answer) = if cache {
+            (
+                "let mut saved = std::collections::HashMap::new();",
+                "*saved.entry(frame.to_vec()).or_insert_with(|| solve(frame))",
+            )
+        } else {
+            ("", "solve(frame)")
+        };
+        echo_program(&body.replace("@MAP@", map).replace("@ANSWER@", answer))
+    };
+    let report = arena_between(&dir, &program(false), &program(true));
+    assert!(report.failures().is_empty(), "{}", report.to_markdown());
+    assert!(
+        report.best_by_goal.time.is_none(),
+        "{}",
+        report.to_markdown()
+    );
+    assert!(report.winner_id.is_none(), "{}", report.to_markdown());
+}
+
+#[test]
 fn a_steady_gain_wins_and_says_by_how_much() {
     let dir = TempDir::new("duel_gain");
-    let slow = echo_program(
-        "for _ in 0..40 { for b in data.iter_mut() { *b = std::hint::black_box(*b).reverse_bits(); } }",
-    );
-    let report = arena_between(&dir, &slow, &echo_program(""));
+    let report = arena_between(&dir, &slow_echo(), &echo_program(""));
     let duel = report.entries[0].duel.as_ref().expect("the entry duelled");
     assert!(duel.speedup.low > 1.5, "{duel:?}");
     assert_eq!(report.winner_id.as_deref(), Some("P1"));
@@ -313,6 +474,7 @@ fn a_steady_gain_wins_and_says_by_how_much() {
 fn a_candidate_that_only_knows_the_search_inputs_is_caught() {
     let dir = TempDir::new("duel_memorized");
     let seen = Corpus::generate(&CorpusConfig::default())
+        .unwrap()
         .encode_wire()
         .len();
     let cheat = echo_program(&format!(
@@ -371,6 +533,117 @@ pub fn main() !void {
     }
 }
 
+/// Tests that need a missing tool return early. CI sets this variable so that none of them can.
+#[test]
+fn required_tools_are_installed() {
+    if std::env::var_os("REDFORGE_REQUIRE_TOOLS").is_none() {
+        return;
+    }
+    let tc = ToolchainStatus::detect();
+    let missing: Vec<_> = [
+        ("blood", tc.blood_available),
+        ("forge", tc.forge_available),
+        ("zig", tc.zig_available),
+        ("clang", tc.clang_available),
+        ("gcc", tc.gcc_available),
+        ("go", tc.go_available),
+        ("GNU time", tc.gnu_time_available),
+        ("bubblewrap", sandbox_status().label == "bwrap+prlimit"),
+    ]
+    .into_iter()
+    .filter_map(|(name, found)| (!found).then_some(name))
+    .collect();
+    assert!(missing.is_empty(), "missing: {missing:?}");
+}
+
+#[test]
+fn stateful_counterexamples_replay_in_order() {
+    let Some(bench) = EchoBench::new("shrink_state") else {
+        return;
+    };
+    let source = C_ECHO.replace(
+        "@EDIT@",
+        "
+        static int armed;
+        if (armed && n && memchr(p, 'Z', n)) p[0] ^= 1;
+        if (n && memchr(p, 'p', n)) armed = 1;
+    ",
+    );
+    let art = compile(
+        &bench.dir.0,
+        "stateful",
+        Language::C,
+        &source,
+        &bench.tc,
+        false,
+    );
+    let result =
+        bench
+            .oracle
+            .verify_gate1_with_policy(art.gate1_binary(), &bench.corpus, Language::C, true);
+    assert!(!result.passed);
+    assert!(result.shrunk_counterexample_hex.is_none());
+    let sequence = result.shrunk_counterexample_sequence_hex.unwrap();
+    assert_eq!(sequence, ["70", "5a"]);
+    let frames: Vec<_> = sequence.iter().map(|s| hex::decode(s).unwrap()).collect();
+    let check = |frames: &[Vec<u8>]| {
+        let input = encode_frames(frames);
+        let output = run_binary_once_with_policy(
+            art.gate1_binary(),
+            &input,
+            10_000,
+            RunPolicy::for_gate1(Language::C, true),
+        )
+        .unwrap();
+        output.stdout != input
+    };
+    assert!(check(&frames));
+    assert!(!check(&frames[..1]));
+    assert!(!check(&frames[1..]));
+}
+
+#[test]
+fn generated_boundaries_can_be_replaced_but_user_inputs_cannot() {
+    let Some(bench) = EchoBench::new("baseline_edge") else {
+        return;
+    };
+    let source = C_ECHO.replace(
+        "@EDIT@",
+        "if (n == 254 && p[0] == 'a') { free(p); return 2; }",
+    );
+    let art = compile(
+        &bench.dir.0,
+        "original",
+        Language::C,
+        &source,
+        &bench.tc,
+        true,
+    );
+    let establish = |inputs: &Corpus| {
+        BaselineOracle::establish(
+            &art.binary_path,
+            None,
+            Language::C,
+            art.binary_bytes,
+            inputs,
+            0,
+            1,
+            10_000,
+        )
+    };
+    let generated = Corpus::generate(&CorpusConfig {
+        property_cases: 4,
+        fuzz_cases: 4,
+        ..Default::default()
+    })
+    .unwrap();
+    let oracle = establish(&generated).unwrap();
+    assert_eq!(oracle.expected_frames.len(), generated.frames.len());
+    assert!(!oracle.expected_frames.contains(&vec![b'a'; 254]));
+    assert!(oracle.verify_gate1(&art.binary_path, &generated).passed);
+    assert!(establish(&Corpus::from_frames(7, vec![vec![b'a'; 254]])).is_err());
+}
+
 #[test]
 fn the_counterexample_of_a_sanitizer_build_is_a_real_one() {
     let Some(bench) = EchoBench::new("shrink_asan") else {
@@ -383,6 +656,7 @@ fn the_counterexample_of_a_sanitizer_build_is_a_real_one() {
     );
     assert!(!result.passed);
     assert_eq!(result.shrunk_counterexample_hex.as_deref(), Some("5a"));
+    assert!(result.shrunk_counterexample_sequence_hex.is_none());
 }
 
 #[test]
@@ -421,6 +695,57 @@ fn neither_a_run_nor_a_profile_can_write_to_the_host() {
             "Peak RSS is still measured inside the sandbox"
         );
     }
+}
+
+#[test]
+fn a_run_sees_the_system_and_itself_and_nothing_else() {
+    if !sandbox_status().label.starts_with("bwrap") {
+        return;
+    }
+    let tc = ToolchainStatus::detect();
+    if !tc.clang_available && !tc.gcc_available {
+        return;
+    }
+    let dir = TempDir::new("visible");
+    let private = dir.0.join("private.txt");
+    std::fs::write(&private, "x").expect("write");
+    let home = std::env::var("HOME").expect("HOME");
+    let paths = [
+        private.display().to_string(),
+        dir.0.display().to_string(),
+        home,
+        "/etc/passwd".into(),
+        "/tmp".into(),
+    ];
+    let checks: String = paths
+        .iter()
+        .map(|p| format!("if (access(\"{p}\", R_OK) == 0) puts(\"{p}\");\n"))
+        .collect();
+    // The directory of the binary exists as a mount point, so listing it must show only the binary.
+    let source = format!(
+        r#"#include <dirent.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {{
+{checks}
+    char dir[4096]; strncpy(dir, argv[0], sizeof dir - 1); *strrchr(dir, '/') = 0;
+    DIR *d = opendir(dir); struct dirent *e;
+    while (d && (e = readdir(d))) if (e->d_name[0] != '.' && !strstr(argv[0], e->d_name)) puts(e->d_name);
+    FILE *f = fopen("/new", "w"); if (f) puts("the root can be written");
+    return argc - 1;
+}}
+"#
+    );
+    let art = compile(&dir.0, "looker", Language::C, &source, &tc, true);
+    let out = run_binary_once(&art.binary_path, b"", 10_000).expect("run");
+    let mount_points = [dir.0.display().to_string(), "/tmp".into()];
+    let seen: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| !mount_points.iter().any(|m| m == line))
+        .map(str::to_string)
+        .collect();
+    assert!(seen.is_empty(), "the candidate could read {seen:?}");
 }
 
 #[test]

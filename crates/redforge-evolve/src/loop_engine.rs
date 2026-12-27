@@ -10,11 +10,14 @@ use redforge_core::compiler::{
     gc_stale_workspace_artifacts,
 };
 pub use redforge_core::contract::SecurityProfile;
-use redforge_core::contract::{CandidateProposal, Language, validate_repair_identity};
+use redforge_core::contract::{Backend, CandidateProposal, Language, validate_repair_identity};
 use redforge_core::corpus::{Corpus, CorpusConfig};
-use redforge_core::duel::{Duel, DuelGround, proven_score};
-use redforge_core::oracle::{BaselineOracle, EvalReport, Gate1Result, ScoreWeights, Telemetry};
+use redforge_core::duel::{Duel, DuelDetails, DuelGround, Verdict, proven_score, with_duel_memory};
+use redforge_core::oracle::{
+    BaselineOracle, EvalReport, Gate1Result, ScoreWeights, Telemetry, sha256_hex,
+};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,17 +63,18 @@ impl OutputLanguage {
     }
 
     pub fn from_str_opt(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "auto" => Some(Self::Auto),
-            "rust" | "rs" => Some(Self::Rust),
-            "blood" => Some(Self::Blood),
-            "zig" => Some(Self::Zig),
-            "c" => Some(Self::C),
-            "cpp" | "c++" | "cxx" => Some(Self::Cpp),
-            "rattle" | "rt" => Some(Self::Rattle),
-            "go" | "golang" => Some(Self::Go),
-            _ => None,
+        if s.trim().eq_ignore_ascii_case("auto") {
+            return Some(Self::Auto);
         }
+        Some(match Language::from_str_opt(s)? {
+            Language::Rust => Self::Rust,
+            Language::Blood => Self::Blood,
+            Language::Zig => Self::Zig,
+            Language::C => Self::C,
+            Language::Cpp => Self::Cpp,
+            Language::Rattle => Self::Rattle,
+            Language::Go => Self::Go,
+        })
     }
 
     pub fn as_str(self) -> &'static str {
@@ -137,11 +141,26 @@ pub struct GenerationSummary {
     pub winner_score: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopStatus {
+    #[default]
+    Completed,
+    NoImprovement,
+    OutputLanguageNotMet,
+    Cancelled,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoopOutcome {
+    #[serde(default)]
+    pub status: LoopStatus,
     pub target_name: String,
     pub toolchain: ToolchainStatus,
+    /// Of the answers of the original, not of its code.
     pub baseline_sha256: String,
+    #[serde(default)]
+    pub baseline_source_sha256: String,
     pub baseline_ms: f64,
     pub baseline_rss_kb: u64,
     pub baseline_bytes: u64,
@@ -149,12 +168,16 @@ pub struct LoopOutcome {
     pub generations: Vec<GenerationSummary>,
     pub best_score: f64,
     /// How the champion did against the original in turns, on inputs the search never saw.
-    /// Missing when the champion is the original itself.
+    /// Missing when there is no champion.
     #[serde(default)]
     pub confirmation: Option<Duel>,
+    /// Times, memory and scale behind that confirmation.
+    #[serde(default)]
+    pub confirmation_details: Option<DuelDetails>,
     /// Finalists that did not hold up in their duel, and why.
     #[serde(default)]
     pub discarded_finalists: Vec<String>,
+    /// Falls back to the baseline language when no source is available.
     pub best_language: Language,
     pub best_source_path: Option<PathBuf>,
     pub best_source_code: Option<String>,
@@ -206,6 +229,7 @@ pub enum ProgressEvent {
 #[derive(Debug, Clone)]
 struct BeamEntry {
     lang: Language,
+    fingerprint: String,
     code: String,
     score: f64,
     source_path: Option<PathBuf>,
@@ -217,9 +241,24 @@ struct BeamEntry {
 
 #[derive(Debug, Clone)]
 struct Build {
+    from_lang: Language,
+    strategy: String,
+    hypothesis: String,
     checked_bin: PathBuf,
     release_bin: PathBuf,
     telemetry: Telemetry,
+}
+
+fn fingerprint(lang: Language, backend: Backend, compiler: &str, code: &str) -> String {
+    format!(
+        "{lang:?}/{backend:?}/{compiler}/{}",
+        sha256_hex(code.as_bytes())
+    )
+}
+
+fn retain_distinct(beam: &mut Vec<BeamEntry>) {
+    let mut seen = HashSet::new();
+    beam.retain(|entry| seen.insert(entry.fingerprint.clone()));
 }
 
 struct PreparedCandidate {
@@ -255,6 +294,19 @@ pub fn run_evolution_loop_cancellable<F>(
 where
     F: FnMut(ProgressEvent) + Send,
 {
+    run_evolution_with_policy(cfg, ai_cfg, cancel_flag, on_event, false)
+}
+
+pub fn run_evolution_with_policy<F>(
+    cfg: &LoopConfig,
+    ai_cfg: &AiConfig,
+    cancel_flag: Arc<AtomicBool>,
+    on_event: F,
+    allow_unsandboxed: bool,
+) -> Result<LoopOutcome, String>
+where
+    F: FnMut(ProgressEvent) + Send,
+{
     let is_cancelled = || cancel_flag.load(Ordering::Relaxed);
     let emitter = Arc::new(Mutex::new(on_event));
     let emit = |ev: ProgressEvent| {
@@ -262,13 +314,28 @@ where
             cb(ev);
         }
     };
+    let finish = |outcome: LoopOutcome| {
+        emit(ProgressEvent::Completed(outcome.clone()));
+        Ok(outcome)
+    };
+    let mut outcome = LoopOutcome::empty(cfg);
 
     if is_cancelled() {
-        return Err("Evolution cycle cancelled by user".into());
+        return finish(outcome);
     }
 
-    let toolchain = ToolchainStatus::detect();
-    fs::create_dir_all(&cfg.workspace_dir).map_err(|e| e.to_string())?;
+    if !ai_cfg.dry_run {
+        redforge_core::sandbox::sandbox_status()
+            .require_for_candidate(cfg.security_profile, allow_unsandboxed)?;
+    }
+    ai_cfg.validate_generation()?;
+    let _lock = redforge_core::compiler::lock_workspace(&cfg.workspace_dir)?;
+    let corpus = Corpus::for_search(&cfg.corpus)?;
+    outcome.toolchain = ToolchainStatus::detect();
+    if is_cancelled() {
+        return finish(outcome);
+    }
+    let toolchain = &outcome.toolchain;
 
     let baseline_code = fs::read_to_string(&cfg.baseline_source).map_err(|e| {
         format!(
@@ -277,16 +344,15 @@ where
         )
     })?;
 
-    let corpus = Corpus::generate(&cfg.corpus);
     let base_dir = cfg.workspace_dir.join("baseline");
     let base_adapter = adapter_for(cfg.baseline_language);
-    if !base_adapter.is_available(&toolchain) {
+    if !base_adapter.is_available(toolchain) {
         return Err(format!(
             "baseline language `{}` compiler is not installed on host",
             cfg.baseline_language.as_str()
         ));
     }
-    let base_backend = base_adapter.default_backend(&toolchain);
+    let base_backend = base_adapter.default_backend(toolchain);
 
     let allow_unsafe = cfg.security_profile.allow_unsafe_rust();
     let base_art = compile_candidate_with_toolchain(
@@ -295,14 +361,13 @@ where
         cfg.baseline_language,
         base_backend,
         &baseline_code,
-        &toolchain,
+        toolchain,
         allow_unsafe,
-    )
-    .map_err(|e| format!("baseline compile failed: {e}"))?;
-
+    );
     if is_cancelled() {
-        return Err("Evolution cycle cancelled by user".into());
+        return finish(outcome);
     }
+    let base_art = base_art.map_err(|e| format!("baseline compile failed: {e}"))?;
 
     let oracle = BaselineOracle::establish_with_scale(
         &base_art.binary_path,
@@ -314,7 +379,11 @@ where
         cfg.bench_runs,
         cfg.timeout_ms,
         cfg.bench_scale,
-    )?;
+    );
+    if is_cancelled() {
+        return finish(outcome);
+    }
+    let oracle = oracle?;
 
     let memory = EvolutionaryMemory::open(&cfg.memory_db).map_err(|e| e.to_string())?;
     let run_id = memory
@@ -327,7 +396,7 @@ where
         )
         .map_err(|e| e.to_string())?;
 
-    let baseline_hw_digest = oracle.baseline_telemetry.hw.format_digest();
+    let baseline_hw_digest = oracle.baseline_telemetry.hw.model_digest();
     emit(ProgressEvent::BaselineEstablished {
         sha256: oracle.expected_sha256.clone(),
         median_ms: oracle.baseline_telemetry.median_ms,
@@ -338,6 +407,12 @@ where
 
     let mut beam = vec![BeamEntry {
         lang: cfg.baseline_language,
+        fingerprint: fingerprint(
+            cfg.baseline_language,
+            base_backend,
+            &base_art.compiler_used,
+            &baseline_code,
+        ),
         code: baseline_code.clone(),
         score: 0.0,
         source_path: Some(cfg.baseline_source.clone()),
@@ -345,11 +420,7 @@ where
         hw_digest: baseline_hw_digest.clone(),
         build: None,
     }];
-    let original = beam[0].clone();
-    let mut best_for_output_lang: Option<BeamEntry> = cfg
-        .output_language
-        .target_lang()
-        .and_then(|req| beam.iter().find(|b| b.lang == req).cloned());
+    let mut best_for_output_lang: Option<BeamEntry> = None;
     let collect_keep_dirs = |beam: &[BeamEntry], best_target: &Option<BeamEntry>| -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = beam.iter().filter_map(|b| b.work_dir.clone()).collect();
         if let Some(wd) = best_target.as_ref().and_then(|b| b.work_dir.clone())
@@ -373,10 +444,7 @@ where
     } else {
         cfg.explore_languages.clone()
     };
-    explore_languages.retain(|&l| adapter_for(l).is_available(&toolchain));
-    if explore_languages.is_empty() {
-        explore_languages.push(cfg.baseline_language);
-    }
+    explore_languages.retain(|&l| adapter_for(l).is_available(toolchain));
 
     let token_tracker = RunTokenTracker::new();
     let mut history = Vec::new();
@@ -403,10 +471,7 @@ where
     type CandidatePrepErr = Box<(CandidateProposal, String, Vec<PathBuf>)>;
 
     for generation in 1..=total_generations {
-        if is_cancelled() {
-            if history.is_empty() {
-                return Err("Evolution cycle cancelled by user".into());
-            }
+        if is_cancelled() || explore_languages.is_empty() {
             break;
         }
 
@@ -513,6 +578,9 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
             champion.hw_digest
         );
 
+        if is_cancelled() {
+            break;
+        }
         let batch = generate_candidates_tracked(
             ai_cfg,
             generation,
@@ -527,7 +595,17 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
             stagnant_gens,
             cfg.persistent,
             Some(&token_tracker),
-        )?;
+        );
+        if is_cancelled() {
+            break;
+        }
+        let mut batch = batch?;
+        // File and model batches can both ignore the requested languages.
+        if !cfg.explore_languages.is_empty() {
+            batch
+                .candidates
+                .retain(|p| explore_languages.contains(&p.language));
+        }
 
         // Phase A (Parallel): Compile + Gate 1 Bit-Exact (with ASan/UBSan/ReleaseSafe policy) + Self-Healing Repair Loop
         let mut compile_errors: Vec<(CandidateProposal, String, Vec<PathBuf>)> = Vec::new();
@@ -535,9 +613,9 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
 
         let results: Vec<Result<PreparedCandidate, CandidatePrepErr>> = thread::scope(|s| {
             let mut handles = Vec::new();
-            for initial_proposal in batch.candidates {
+            for (slot, initial_proposal) in batch.candidates.into_iter().enumerate() {
                 let ws = cfg.workspace_dir.clone();
-                let tc_ref = &toolchain;
+                let tc_ref = toolchain;
                 let max_repairs = cfg.max_repair_attempts;
                 let oracle_ref = &oracle;
                 let corpus_ref = &corpus;
@@ -579,10 +657,10 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                         }
 
                         let cand_dir =
-                            ws.join(format!("gen_{generation}_{}_r{attempt}", proposal.id));
+                            ws.join(format!("gen_{generation}_{slot}{}_r{attempt}", proposal.id));
                         created_dirs.push(cand_dir.clone());
                         let crate_name = format!(
-                            "rf_g{}_{}_r{attempt}",
+                            "rf_g{}_{slot}{}_r{attempt}",
                             generation,
                             proposal.id.to_lowercase()
                         );
@@ -630,10 +708,9 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                                 }
 
                                 // Gate 1 failed and we have repair turns remaining
-                                let reason = gate1
-                                    .failure_reason
-                                    .clone()
-                                    .unwrap_or_else(|| "bit-for-bit divergence".into());
+                                let reason = redforge_core::oracle::runtime_feedback(
+                                    gate1.failure_reason.as_deref().unwrap_or_default(),
+                                );
                                 attempt += 1;
                                 emit_local(ProgressEvent::CandidateRepairing {
                                     generation,
@@ -646,9 +723,9 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                                     ai_ref,
                                     &proposal,
                                     attempt,
-                                    "GATE_1_BIT_MISMATCH",
+                                    "GATE_1_FAILURE",
                                     &reason,
-                                    gate1.shrunk_counterexample_hex.as_deref(),
+                                    None,
                                     base_code_ref,
                                     allow_unsafe,
                                     Some(tracker_ref),
@@ -758,9 +835,6 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
         if is_cancelled() {
             let keep_dirs = collect_keep_dirs(&beam, &best_for_output_lang);
             cleanup_losing_candidates(&gen_created_dirs, &keep_dirs);
-            if history.is_empty() {
-                return Err("Evolution cycle cancelled by user".into());
-            }
             break;
         }
 
@@ -799,6 +873,11 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                 prep.artifact.budget_warnings.clone(),
                 prep.artifact.warning_count,
             );
+            // Stopping kills the running job, which says nothing about the candidate.
+            if !report.gate1.passed && is_cancelled() {
+                cancelled_in_gen = true;
+                break;
+            }
 
             let _ = memory.record_candidate(
                 run_id,
@@ -816,16 +895,11 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
             );
 
             if !report.gate1.passed {
-                let _ = memory.record_dead_end(
+                let _ = memory.record_gate_failure(
                     &cfg.target_name,
                     prep.proposal.language.as_str(),
                     &prep.proposal.strategy,
-                    report
-                        .gate1
-                        .failure_reason
-                        .as_deref()
-                        .unwrap_or("gate1 failed"),
-                    report.gate1.shrunk_counterexample_hex.as_deref(),
+                    &report.gate1,
                 );
             } else if let Some(tel) = &report.telemetry {
                 if report.score_delta > prev_best_score {
@@ -836,27 +910,30 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                     } else {
                         0.0
                     };
-                    let rss_pct = if oracle.baseline_telemetry.hw.peak_rss_kb > 0 {
-                        (oracle.baseline_telemetry.hw.peak_rss_kb as f64
-                            - tel.hw.peak_rss_kb as f64)
-                            / oracle.baseline_telemetry.hw.peak_rss_kb as f64
-                            * 100.0
-                    } else {
-                        0.0
-                    };
-                    let _ = memory.record_verified_rule(
-                        &cfg.target_name,
-                        prev_best_lang.as_str(),
-                        prep.proposal.language.as_str(),
-                        &prep.proposal.strategy,
-                        &prep.proposal.hypothesis,
-                        report.score_delta,
-                        lat_pct,
-                        rss_pct,
-                    );
+                    let rss_pct =
+                        if oracle.baseline_telemetry.hw.peak_rss_kb > 0 && tel.hw.peak_rss_kb > 0 {
+                            (oracle.baseline_telemetry.hw.peak_rss_kb as f64
+                                - tel.hw.peak_rss_kb as f64)
+                                / oracle.baseline_telemetry.hw.peak_rss_kb as f64
+                                * 100.0
+                        } else {
+                            0.0
+                        };
+                    memory
+                        .record_hint(
+                            &cfg.target_name,
+                            prev_best_lang.as_str(),
+                            prep.proposal.language.as_str(),
+                            &prep.proposal.strategy,
+                            &prep.proposal.hypothesis,
+                            report.score_delta,
+                            lat_pct,
+                            rss_pct,
+                        )
+                        .map_err(|e| e.to_string())?;
                 }
 
-                let mut digest = tel.hw.format_digest();
+                let mut digest = tel.hw.model_digest();
                 if tel.warning_count > 0 {
                     digest.push_str(&format!(", warnings={}", tel.warning_count));
                 }
@@ -866,12 +943,21 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
 
                 let entry = BeamEntry {
                     lang: prep.proposal.language,
+                    fingerprint: fingerprint(
+                        prep.proposal.language,
+                        prep.proposal.backend,
+                        &prep.artifact.compiler_used,
+                        &prep.proposal.source_code,
+                    ),
                     code: prep.proposal.source_code.clone(),
                     score: report.score_delta,
                     source_path: Some(prep.src_file.clone()),
                     work_dir: Some(prep.artifact.work_dir.clone()),
                     hw_digest: digest,
                     build: Some(Build {
+                        from_lang: prev_best_lang,
+                        strategy: prep.proposal.strategy.clone(),
+                        hypothesis: prep.proposal.hypothesis.clone(),
                         checked_bin: prep.artifact.gate1_binary().to_path_buf(),
                         release_bin: prep.artifact.binary_path.clone(),
                         telemetry: tel.clone(),
@@ -905,7 +991,7 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
 
         // Keep top-K diverse beam sorted by score descending
         beam.sort_by(|a, b| b.score.total_cmp(&a.score));
-        beam.dedup_by(|a, b| a.code == b.code && a.lang == b.lang);
+        retain_distinct(&mut beam);
         beam.truncate(cfg.beam_width.max(1));
 
         // Clean up losing candidate directories from this generation, plus rolling GC of stale
@@ -944,9 +1030,6 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
         }
 
         if cancelled_in_gen {
-            if history.is_empty() {
-                return Err("Evolution cycle cancelled by user".into());
-            }
             break;
         }
 
@@ -964,80 +1047,169 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
     }
 
     let wanted = cfg.output_language.target_lang();
-    let finalists: Vec<&BeamEntry> = match wanted {
-        Some(req) => best_for_output_lang
-            .iter()
-            .chain(beam.iter().filter(|b| b.lang == req))
-            .collect(),
-        None => beam.iter().collect(),
-    };
-    let confirmed = confirm_champion(cfg, &oracle, &original, &finalists, is_cancelled)?;
-    let best = &confirmed.entry;
-    let outcome = LoopOutcome {
-        target_name: cfg.target_name.clone(),
-        toolchain,
-        baseline_sha256: oracle.expected_sha256,
-        baseline_ms: oracle.baseline_telemetry.median_ms,
-        baseline_rss_kb: oracle.baseline_telemetry.hw.peak_rss_kb,
-        baseline_bytes: oracle.baseline_telemetry.binary_bytes,
-        baseline_hw_digest,
-        generations: history,
-        best_score: best.score,
-        confirmation: confirmed.duel,
-        discarded_finalists: confirmed.discarded,
-        best_language: best.lang,
-        best_source_path: best.source_path.clone(),
-        best_source_code: Some(best.code.clone()),
-        token_usage: token_tracker.snapshot(),
-        disk_reclaimed_bytes: total_reclaimed_bytes,
-    };
-    emit(ProgressEvent::Completed(outcome.clone()));
-    Ok(outcome)
+    let mut seen = HashSet::new();
+    let finalists: Vec<_> = best_for_output_lang
+        .iter()
+        .chain(&beam)
+        .filter(|b| wanted.is_none_or(|lang| b.lang == lang))
+        .filter(|b| b.build.is_some() && seen.insert(&b.fingerprint))
+        .collect();
+    // Stopping a persistent search is a normal way to end it, so its finalists still get their
+    // duel. Stopping after the search always stops.
+    let search_was_stopped = cfg.persistent && is_cancelled();
+    let stop_duels = || !search_was_stopped && is_cancelled();
+    let results = duel_finalists(
+        cfg,
+        &oracle,
+        &finalists,
+        &memory,
+        stop_duels,
+        &mut outcome.discarded_finalists,
+    )?;
+    outcome.baseline_sha256 = oracle.expected_sha256;
+    outcome.baseline_source_sha256 = sha256_hex(baseline_code.as_bytes());
+    outcome.baseline_ms = oracle.baseline_telemetry.median_ms;
+    outcome.baseline_rss_kb = oracle.baseline_telemetry.hw.peak_rss_kb;
+    outcome.baseline_bytes = oracle.baseline_telemetry.binary_bytes;
+    outcome.baseline_hw_digest = baseline_hw_digest;
+    outcome.generations = history;
+    outcome.token_usage = token_tracker.snapshot();
+    outcome.disk_reclaimed_bytes = total_reclaimed_bytes;
+    outcome.select(results, wanted, is_cancelled());
+    finish(outcome)
 }
 
-struct Confirmed {
-    entry: BeamEntry,
-    duel: Option<Duel>,
-    discarded: Vec<String>,
+struct Confirmed<'a> {
+    entry: &'a BeamEntry,
+    duel: Duel,
+    details: Option<DuelDetails>,
+    rank: f64,
+    score: f64,
 }
 
-/// Takes the finalists from best to worst and returns the first one that still verifies and still
-/// beats the original on fresh inputs. The original wins when none does, except when the user
-/// asked for another language: there, a verified translation is the point even without a gain.
-fn confirm_champion(
+impl<'a> Confirmed<'a> {
+    fn new(
+        cfg: &LoopConfig,
+        baseline: &Telemetry,
+        entry: &'a BeamEntry,
+        telemetry: &Telemetry,
+        (duel, details): (Duel, DuelDetails),
+    ) -> Self {
+        let measured = with_duel_memory(baseline, telemetry, &details);
+        Self {
+            entry,
+            score: proven_score(baseline, &measured, &duel, &cfg.weights),
+            rank: finalist_rank(&cfg.weights, baseline, &measured, &duel),
+            duel,
+            details: Some(details),
+        }
+    }
+}
+
+impl LoopOutcome {
+    fn empty(cfg: &LoopConfig) -> Self {
+        Self {
+            status: LoopStatus::Cancelled,
+            target_name: cfg.target_name.clone(),
+            toolchain: ToolchainStatus::default(),
+            baseline_sha256: String::new(),
+            baseline_source_sha256: String::new(),
+            baseline_ms: 0.0,
+            baseline_rss_kb: 0,
+            baseline_bytes: 0,
+            baseline_hw_digest: String::new(),
+            generations: Vec::new(),
+            best_score: 0.0,
+            confirmation: None,
+            confirmation_details: None,
+            discarded_finalists: Vec::new(),
+            best_language: cfg.baseline_language,
+            best_source_path: None,
+            best_source_code: None,
+            token_usage: TokenUsage::default(),
+            disk_reclaimed_bytes: 0,
+        }
+    }
+
+    fn select(&mut self, results: Vec<Confirmed<'_>>, wanted: Option<Language>, cancelled: bool) {
+        // A completed translation can trade speed for language. A stop keeps only gains.
+        let best = results
+            .into_iter()
+            .filter(|r| !cancelled || r.score > 0.0)
+            .reduce(|best, next| if next.rank > best.rank { next } else { best });
+        self.status = if cancelled {
+            LoopStatus::Cancelled
+        } else if best.is_some() {
+            LoopStatus::Completed
+        } else if wanted.is_some_and(|lang| lang != self.best_language) {
+            LoopStatus::OutputLanguageNotMet
+        } else {
+            LoopStatus::NoImprovement
+        };
+        if let Some(best) = best {
+            self.best_score = best.score;
+            self.confirmation = Some(best.duel);
+            self.confirmation_details = best.details;
+            self.best_language = best.entry.lang;
+            self.best_source_path = best.entry.source_path.clone();
+            self.best_source_code = Some(best.entry.code.clone());
+        }
+    }
+}
+
+/// What a finalist is chosen by. A search for time alone counts only the gain the interval
+/// guarantees, with the same penalties as any other score.
+fn finalist_rank(
+    weights: &ScoreWeights,
+    baseline: &Telemetry,
+    candidate: &Telemetry,
+    duel: &Duel,
+) -> f64 {
+    let mut counted = duel.clone();
+    if weights.latency > 0.0
+        && weights.memory == 0.0
+        && weights.binary_size == 0.0
+        && weights.cpu_cycles == 0.0
+    {
+        counted.speedup.median = counted.speedup.low;
+    }
+    proven_score(baseline, candidate, &counted, weights)
+}
+
+fn duel_finalists<'a>(
     cfg: &LoopConfig,
     oracle: &BaselineOracle,
-    original: &BeamEntry,
-    finalists: &[&BeamEntry],
+    finalists: &[&'a BeamEntry],
+    memory: &EvolutionaryMemory,
     is_cancelled: impl Fn() -> bool,
-) -> Result<Confirmed, String> {
+    discarded: &mut Vec<String>,
+) -> Result<Vec<Confirmed<'a>>, String> {
     let translation = cfg
         .output_language
         .target_lang()
-        .is_some_and(|wanted| wanted != original.lang);
-    let mut discarded = Vec::new();
+        .is_some_and(|wanted| wanted != cfg.baseline_language);
     let mut ground = None;
+    let mut fought = 0;
+    let mut results = Vec::new();
     for &finalist in finalists {
         if is_cancelled() {
             break;
         }
         let Some(build) = &finalist.build else {
-            break;
+            continue;
         };
         let ground = match &mut ground {
             Some(ground) => ground,
-            empty => empty.insert(DuelGround::prepare(
-                &oracle.binary_path,
-                original.lang,
-                &cfg.corpus,
-                cfg.bench_runs,
-                cfg.timeout_ms,
-            )?),
+            empty => match prepare_ground(cfg, oracle) {
+                Ok(ready) => empty.insert(ready),
+                Err(_) if is_cancelled() => break,
+                Err(error) => return Err(error),
+            },
         };
         if is_cancelled() {
             break;
         }
-        let result = ground.duel(
+        let result = ground.duel_with_details(
             &build.checked_bin,
             &build.release_bin,
             finalist.lang,
@@ -1045,36 +1217,288 @@ fn confirm_champion(
         );
         let label = finalist.lang.as_str();
         match result {
-            Ok(duel) => {
-                let score = proven_score(
-                    &oracle.baseline_telemetry,
-                    &build.telemetry,
-                    &duel,
-                    &cfg.weights,
-                );
-                if score > 0.0 || translation {
-                    return Ok(Confirmed {
-                        entry: BeamEntry {
-                            score,
-                            ..finalist.clone()
-                        },
-                        duel: Some(duel),
-                        discarded,
-                    });
+            Ok(measured) => {
+                fought += 1;
+                let baseline = &oracle.baseline_telemetry;
+                let result = Confirmed::new(cfg, baseline, finalist, &build.telemetry, measured);
+                if result.score <= 0.0 && !translation {
+                    let duel = &result.duel;
+                    discarded.push(format!("{label}: no gain beyond the noise ({duel})"));
+                    continue;
                 }
-                discarded.push(format!("{label}: no gain beyond the noise ({duel})"));
+                results.push(result);
             }
-            Err(reason) => discarded.push(format!("{label}: {reason}")),
+            Err(_) if is_cancelled() => break,
+            Err(reason) => {
+                fought += 1;
+                discarded.push(format!("{label}: {reason}"));
+            }
         }
     }
-    Ok(Confirmed {
-        entry: original.clone(),
-        duel: None,
-        discarded,
-    })
+    results.sort_by(|a, b| b.rank.total_cmp(&a.rank));
+    if fought > 1 && !results.is_empty() && !is_cancelled() {
+        confirm_best(
+            cfg,
+            oracle,
+            &mut results,
+            translation,
+            &is_cancelled,
+            discarded,
+        )?;
+    }
+    for result in &results {
+        record_rule(cfg, oracle, memory, result)?;
+    }
+    if let (Some(ground), Some(best)) = (&ground, results.first_mut())
+        && !is_cancelled()
+        && let (Some(build), Some(details)) = (&best.entry.build, &mut best.details)
+    {
+        details.heap_requests = ground.heap_requests(&build.release_bin, best.entry.lang);
+    }
+    Ok(results)
+}
+
+fn prepare_ground(cfg: &LoopConfig, oracle: &BaselineOracle) -> Result<DuelGround, String> {
+    DuelGround::prepare_scaled(
+        &oracle.binary_path,
+        cfg.baseline_language,
+        &cfg.corpus,
+        cfg.bench_runs,
+        cfg.timeout_ms,
+        cfg.bench_scale,
+    )
+}
+
+/// The best of several may have been lucky in its duel, so it repeats it on other inputs. When the
+/// gain does not hold, the next one gets the chance.
+fn confirm_best(
+    cfg: &LoopConfig,
+    oracle: &BaselineOracle,
+    results: &mut Vec<Confirmed<'_>>,
+    translation: bool,
+    is_cancelled: impl Fn() -> bool,
+    discarded: &mut Vec<String>,
+) -> Result<(), String> {
+    let ground = match prepare_ground(cfg, oracle) {
+        Ok(ground) => ground,
+        Err(_) if is_cancelled() => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    while let Some(best) = results.first_mut() {
+        let Some(build) = &best.entry.build else {
+            return Ok(());
+        };
+        let label = best.entry.lang.as_str();
+        let again = ground.duel_with_details(
+            &build.checked_bin,
+            &build.release_bin,
+            best.entry.lang,
+            !cfg.security_profile.allow_unsafe_rust(),
+        );
+        let reason = match again {
+            Err(_) if is_cancelled() => return Ok(()),
+            Err(reason) => reason,
+            Ok(measured) => {
+                let baseline = &oracle.baseline_telemetry;
+                let again = Confirmed::new(cfg, baseline, best.entry, &build.telemetry, measured);
+                if again.score > 0.0 || translation {
+                    // Keeps its place: the others were not measured again.
+                    *best = Confirmed {
+                        rank: best.rank,
+                        ..again
+                    };
+                    return Ok(());
+                }
+                format!("the gain did not repeat in a second duel ({})", again.duel)
+            }
+        };
+        discarded.push(format!("{label}: {reason}"));
+        results.remove(0);
+    }
+    Ok(())
+}
+
+fn record_rule(
+    cfg: &LoopConfig,
+    oracle: &BaselineOracle,
+    memory: &EvolutionaryMemory,
+    result: &Confirmed<'_>,
+) -> Result<(), String> {
+    let Some(build) = &result.entry.build else {
+        return Ok(());
+    };
+    if result.score <= 0.0 || result.duel.verdict != Verdict::Faster {
+        return Ok(());
+    }
+    let baseline = &oracle.baseline_telemetry;
+    let base = baseline.hw.peak_rss_kb;
+    let rss = result
+        .details
+        .as_ref()
+        .map_or(build.telemetry.hw.peak_rss_kb, |details| {
+            with_duel_memory(baseline, &build.telemetry, details)
+                .hw
+                .peak_rss_kb
+        });
+    let rss_pct = if base > 0 && rss > 0 {
+        100.0 * (1.0 - rss as f64 / base as f64)
+    } else {
+        0.0
+    };
+    memory
+        .record_verified_rule(
+            &cfg.target_name,
+            build.from_lang.as_str(),
+            result.entry.lang.as_str(),
+            &build.strategy,
+            &build.hypothesis,
+            result.score,
+            100.0 * (1.0 - 1.0 / result.duel.speedup.median),
+            rss_pct,
+        )
+        .map_err(|e| e.to_string())
 }
 
 pub fn save_outcome_json(outcome: &LoopOutcome, out_path: &Path) -> Result<(), String> {
     let json = serde_json::to_string_pretty(outcome).map_err(|e| e.to_string())?;
     fs::write(out_path, json).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use redforge_core::duel::Interval;
+
+    #[test]
+    fn an_outcome_says_how_it_ended_and_only_keeps_what_was_confirmed() {
+        let slower = entry("slower", Backend::Llvm);
+        let faster = entry("faster", Backend::Llvm);
+        let confirmed = |entry, score| Confirmed {
+            entry,
+            duel: duel(1.1, 1.2),
+            details: None,
+            rank: score,
+            score,
+        };
+        let end = |results, wanted, cancelled| {
+            let mut out = LoopOutcome {
+                status: LoopStatus::Completed,
+                target_name: String::new(),
+                toolchain: ToolchainStatus::default(),
+                baseline_sha256: String::new(),
+                baseline_source_sha256: String::new(),
+                baseline_ms: 0.,
+                baseline_rss_kb: 0,
+                baseline_bytes: 0,
+                baseline_hw_digest: String::new(),
+                generations: Vec::new(),
+                best_score: 0.,
+                confirmation: None,
+                confirmation_details: None,
+                discarded_finalists: Vec::new(),
+                best_language: Language::Rust,
+                best_source_path: None,
+                best_source_code: None,
+                token_usage: TokenUsage::default(),
+                disk_reclaimed_bytes: 0,
+            };
+            out.select(results, wanted, cancelled);
+            (out.status, out.best_source_code)
+        };
+        let both = || vec![confirmed(&slower, -1.), confirmed(&faster, 5.)];
+        assert_eq!(
+            end(both(), None, false),
+            (LoopStatus::Completed, Some("faster".into()))
+        );
+        assert_eq!(
+            end(both(), None, true),
+            (LoopStatus::Cancelled, Some("faster".into()))
+        );
+        assert_eq!(
+            end(vec![confirmed(&slower, -1.)], None, true),
+            (LoopStatus::Cancelled, None)
+        );
+        assert_eq!(end(vec![], None, false), (LoopStatus::NoImprovement, None));
+        assert_eq!(
+            end(vec![], Some(Language::Rust), false),
+            (LoopStatus::NoImprovement, None)
+        );
+        assert_eq!(
+            end(vec![], Some(Language::Zig), false),
+            (LoopStatus::OutputLanguageNotMet, None)
+        );
+    }
+
+    fn entry(code: &str, backend: Backend) -> BeamEntry {
+        BeamEntry {
+            lang: Language::Rust,
+            fingerprint: fingerprint(Language::Rust, backend, "rust", code),
+            code: code.into(),
+            score: 0.,
+            source_path: None,
+            work_dir: None,
+            hw_digest: String::new(),
+            build: None,
+        }
+    }
+
+    fn duel(low: f64, median: f64) -> Duel {
+        Duel {
+            seed: 1,
+            rounds: 9,
+            speedup: Interval {
+                low,
+                median,
+                high: 2.,
+            },
+            verdict: Verdict::Faster,
+            compute_speedup: None,
+        }
+    }
+
+    #[test]
+    fn beam_removes_nonadjacent_copies_but_keeps_other_compilers() {
+        let mut beam = vec![
+            entry("a", Backend::Llvm),
+            entry("b", Backend::Llvm),
+            entry("a", Backend::Llvm),
+            entry("a", Backend::Forge),
+        ];
+        retain_distinct(&mut beam);
+        assert_eq!(beam.len(), 3);
+        assert_ne!(beam[0].fingerprint, beam[2].fingerprint);
+    }
+
+    #[test]
+    fn finalists_rank_by_the_guaranteed_gain_and_keep_their_penalties() {
+        let telemetry = |warning_count| Telemetry {
+            min_ms: 100.,
+            median_ms: 100.,
+            p95_ms: 100.,
+            stddev_ms: 0.,
+            jitter_pct: 0.,
+            binary_bytes: 1000,
+            warning_count,
+            rss_regression_warning: None,
+            hw: Default::default(),
+        };
+        let time = ScoreWeights {
+            latency: 100.,
+            memory: 0.,
+            cpu_cycles: 0.,
+            binary_size: 0.,
+        };
+        let rank = |weights: &ScoreWeights, warnings, low, median| {
+            finalist_rank(
+                weights,
+                &telemetry(0),
+                &telemetry(warnings),
+                &duel(low, median),
+            )
+        };
+        assert!(rank(&time, 0, 1.3, 1.4) > rank(&time, 0, 1.05, 1.8));
+        let mixed = ScoreWeights::default();
+        assert!(rank(&mixed, 0, 1.3, 1.4) < rank(&mixed, 0, 1.05, 1.8));
+        assert!(rank(&time, 0, 1.10, 1.15) > rank(&time, 5, 1.12, 1.16));
+    }
 }

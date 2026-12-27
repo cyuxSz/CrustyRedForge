@@ -3,17 +3,22 @@
 use clap::{Parser, Subcommand};
 use redforge_core::adapters::adapter_for;
 use redforge_core::arena::{ArenaConfig, ArenaReport, save_arena_json, save_arena_markdown};
-use redforge_core::compiler::{ToolchainStatus, clean_workspace, compile_candidate_with_toolchain};
+use redforge_core::compiler::{
+    ToolchainStatus, clean_workspace, compile_candidate_with_toolchain, lock_workspace,
+};
 use redforge_core::contract::{Backend, Language, SecurityProfile, validate_source};
 use redforge_core::corpus::{Corpus, CorpusConfig, CorpusProfile};
+use redforge_core::defaults;
+use redforge_core::duel::DuelGround;
 use redforge_core::installer;
-use redforge_core::oracle::{BaselineOracle, ScoreWeights};
+use redforge_core::oracle::{BaselineOracle, ScoreWeights, sha256_hex};
 use redforge_core::sandbox::sandbox_status;
 #[cfg(feature = "ai")]
 use redforge_evolve::ai_client::AiConfig;
 #[cfg(feature = "ai")]
 use redforge_evolve::loop_engine::{
-    LoopConfig, OutputLanguage, ProgressEvent, run_evolution_loop_cancellable, save_outcome_json,
+    LoopConfig, LoopStatus, OutputLanguage, ProgressEvent, run_evolution_with_policy,
+    save_outcome_json,
 };
 #[cfg(feature = "ai")]
 use redforge_evolve::mcp::run_mcp_stdio_server;
@@ -60,41 +65,41 @@ enum Commands {
         target: PathBuf,
         #[arg(long, default_value = "kernel")]
         name: String,
-        #[arg(long)]
-        lang: Option<String>,
+        #[arg(long, value_parser = parse_language)]
+        lang: Option<Language>,
         /// Comma-separated exploration languages (e.g. `rust,blood,zig,c`); defaults to available `rust,blood`
-        #[arg(long)]
-        explore: Option<String>,
+        #[arg(long, value_parser = parse_lang_csv)]
+        explore: Option<Languages>,
         #[arg(long, alias = "workspace", default_value = ".redforge_tmp")]
         workdir: PathBuf,
         #[arg(long, default_value = "redforge_memory.db")]
         db: PathBuf,
-        #[arg(long, default_value_t = 3)]
+        #[arg(long, default_value_t = defaults::GENERATIONS)]
         generations: u32,
-        #[arg(long, default_value_t = 2)]
+        #[arg(long, default_value_t = defaults::BEAM_WIDTH)]
         beam_width: usize,
-        #[arg(long, default_value_t = 2)]
+        #[arg(long, default_value_t = defaults::MAX_REPAIRS)]
         max_repairs: u32,
-        #[arg(long, default_value_t = 7)]
+        #[arg(long, default_value_t = defaults::BENCH_RUNS)]
         bench_runs: usize,
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = defaults::BENCH_SCALE)]
         bench_scale: usize,
         /// Relentless optimization mode: raises patience (8), lowers convergence delta (0.25), and runs up to max(generations, 25) rounds until convergence or Ctrl+C
         #[arg(long)]
         persistent: bool,
         /// Security profile: `strict` (default, #![forbid(unsafe_code)] + ASan/UBSan/ReleaseSafe Gate 1) or `relaxed` (permits unsafe/SIMD max-perf while keeping Gate 1 bit-exact SHA-256)
-        #[arg(long, default_value = "strict")]
-        security_profile: String,
+        #[arg(long, default_value = "strict", value_parser = parse_security_profile)]
+        security_profile: SecurityProfile,
         /// Target final output language after intermediate exploration: `auto` (default), `rust`, `blood`, `zig`, `c`, `cpp`, `rattle`, or `go`
-        #[arg(long, default_value = "auto")]
-        output_lang: String,
+        #[arg(long, default_value = "auto", value_parser = parse_output_language)]
+        output_lang: OutputLanguage,
         /// Adversarial corpus profile: `standard` (default), `security` (Unicode/bidi/ANSI/paths/sparse-ID), or `stress` (adds 32 KiB streaming probe)
-        #[arg(long, default_value = "standard")]
-        corpus_profile: String,
+        #[arg(long, default_value = "standard", value_parser = parse_corpus_profile)]
+        corpus_profile: CorpusProfile,
         /// Rolling GC window: automatically reclaim candidate build artifacts older than N generations behind (default: 2; original baseline is never touched)
-        #[arg(long, default_value_t = 2)]
+        #[arg(long, default_value_t = defaults::KEEP_GENERATIONS)]
         keep_gens: u32,
-        #[arg(long, default_value_t = 15000)]
+        #[arg(long, default_value_t = defaults::TIMEOUT_MS)]
         timeout_ms: u64,
         #[arg(long)]
         corpus_dir: Option<PathBuf>,
@@ -102,6 +107,9 @@ enum Commands {
         candidates_file: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
+        /// Allow trusted model or batch code to run without bubblewrap.
+        #[arg(long)]
+        allow_unsandboxed: bool,
         #[arg(long)]
         report_json: Option<PathBuf>,
         #[arg(long)]
@@ -114,29 +122,32 @@ enum Commands {
         #[arg(long, default_value = "arena_kernel")]
         name: String,
         /// Comma-separated languages to benchmark (default: `rust,blood,zig,c`)
-        #[arg(long, default_value = "rust,blood,zig,c")]
-        langs: String,
+        #[arg(long, default_value = "rust,blood,zig,c", value_parser = parse_lang_csv)]
+        langs: Languages,
         /// Explicit candidate source files: `<path>`, `<lang>:<path>`, or `<lang>:<backend>:<path>` (repeatable)
-        #[arg(long = "entry")]
-        entries: Vec<String>,
-        #[arg(long, default_value = "strict")]
-        security_profile: String,
-        #[arg(long, default_value = "standard")]
-        corpus_profile: String,
+        #[arg(long = "entry", value_parser = parse_arena_entry)]
+        entries: Vec<ArenaSource>,
+        #[arg(long, default_value = "strict", value_parser = parse_security_profile)]
+        security_profile: SecurityProfile,
+        #[arg(long, default_value = "standard", value_parser = parse_corpus_profile)]
+        corpus_profile: CorpusProfile,
         #[arg(long)]
         corpus_dir: Option<PathBuf>,
-        #[arg(long, default_value_t = 7)]
+        #[arg(long, default_value_t = defaults::BENCH_RUNS)]
         bench_runs: usize,
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = defaults::BENCH_SCALE)]
         bench_scale: usize,
-        #[arg(long, default_value_t = 2)]
+        #[arg(long, default_value_t = defaults::MAX_REPAIRS)]
         max_repairs: u32,
-        #[arg(long, default_value_t = 15000)]
+        #[arg(long, default_value_t = defaults::TIMEOUT_MS)]
         timeout_ms: u64,
         #[arg(long)]
         candidates_file: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
+        /// Allow trusted model or batch code to run without bubblewrap.
+        #[arg(long)]
+        allow_unsandboxed: bool,
         /// Exit with an error unless every entry compiles, runs and matches the oracle (for CI)
         #[arg(long)]
         require_all: bool,
@@ -157,14 +168,16 @@ enum Commands {
         backend: Option<String>,
         #[arg(long, alias = "workspace", default_value = ".redforge_eval_tmp")]
         workdir: PathBuf,
-        #[arg(long, default_value_t = 7)]
+        #[arg(long, default_value_t = defaults::BENCH_RUNS)]
         bench_runs: usize,
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = defaults::BENCH_SCALE)]
         bench_scale: usize,
-        #[arg(long, default_value = "strict")]
-        security_profile: String,
-        #[arg(long, default_value = "standard")]
-        corpus_profile: String,
+        #[arg(long, default_value = "strict", value_parser = parse_security_profile)]
+        security_profile: SecurityProfile,
+        #[arg(long, default_value = "standard", value_parser = parse_corpus_profile)]
+        corpus_profile: CorpusProfile,
+        #[arg(long)]
+        corpus_dir: Option<PathBuf>,
     },
     /// Gate 2.5: automated Rust compiler flag & PGO recompilation sweep (`target-cpu=native`, `lto=fat`, PGO) with SHA-256 verification
     Sweep {
@@ -172,17 +185,17 @@ enum Commands {
         target: PathBuf,
         #[arg(long, default_value = "gate25_target")]
         name: String,
-        #[arg(long, default_value = "strict")]
-        security_profile: String,
-        #[arg(long, default_value = "standard")]
-        corpus_profile: String,
+        #[arg(long, default_value = "strict", value_parser = parse_security_profile)]
+        security_profile: SecurityProfile,
+        #[arg(long, default_value = "standard", value_parser = parse_corpus_profile)]
+        corpus_profile: CorpusProfile,
         #[arg(long)]
         corpus_dir: Option<PathBuf>,
-        #[arg(long, default_value_t = 7)]
+        #[arg(long, default_value_t = defaults::BENCH_RUNS)]
         bench_runs: usize,
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = defaults::BENCH_SCALE)]
         bench_scale: usize,
-        #[arg(long, default_value_t = 15000)]
+        #[arg(long, default_value_t = defaults::TIMEOUT_MS)]
         timeout_ms: u64,
         /// Skip 2-stage Profile-Guided Optimization even if `llvm-profdata` is installed
         #[arg(long)]
@@ -210,9 +223,9 @@ enum Commands {
         #[arg(long)]
         cases: PathBuf,
         /// Pairs of processes to time
-        #[arg(long, default_value_t = 11)]
+        #[arg(long, default_value_t = defaults::JS_ROUNDS)]
         rounds: usize,
-        #[arg(long, default_value_t = 60000)]
+        #[arg(long, default_value_t = defaults::JS_TIMEOUT_MS)]
         timeout_ms: u64,
         #[arg(long, default_value_t = 1)]
         seed: u64,
@@ -266,58 +279,109 @@ enum Commands {
     },
 }
 
-fn parse_security_profile(s: &str) -> SecurityProfile {
-    match s.to_ascii_lowercase().as_str() {
-        "relaxed" | "unsafe" | "max-perf" => SecurityProfile::Relaxed,
-        _ => SecurityProfile::Strict,
+fn parse_security_profile(s: &str) -> Result<SecurityProfile, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "strict" => Ok(SecurityProfile::Strict),
+        "relaxed" | "unsafe" | "max-perf" => Ok(SecurityProfile::Relaxed),
+        _ => Err(format!(
+            "unknown security profile `{s}`, expected strict or relaxed"
+        )),
     }
 }
 
-fn parse_corpus_profile(s: &str) -> CorpusProfile {
-    match s.to_ascii_lowercase().as_str() {
-        "security" | "sec" => CorpusProfile::Security,
-        "stress" | "dos" => CorpusProfile::Stress,
-        _ => CorpusProfile::Standard,
+fn parse_corpus_profile(s: &str) -> Result<CorpusProfile, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "standard" => Ok(CorpusProfile::Standard),
+        "security" | "sec" => Ok(CorpusProfile::Security),
+        "stress" | "dos" => Ok(CorpusProfile::Stress),
+        _ => Err(format!(
+            "unknown corpus profile `{s}`, expected standard, security or stress"
+        )),
     }
 }
 
-fn parse_lang_csv(csv: &str) -> Vec<Language> {
+fn language_names() -> String {
+    Language::all()
+        .iter()
+        .map(Language::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn parse_language(s: &str) -> Result<Language, String> {
+    Language::from_str_opt(s).ok_or_else(|| {
+        format!(
+            "unknown language `{s}`, expected one of {}",
+            language_names()
+        )
+    })
+}
+
+#[cfg(feature = "ai")]
+fn parse_output_language(s: &str) -> Result<OutputLanguage, String> {
+    OutputLanguage::from_str_opt(s).ok_or_else(|| {
+        format!(
+            "unknown output language `{s}`, expected one of auto, {}",
+            language_names()
+        )
+    })
+}
+
+fn parse_backend(s: &str, lang: Language) -> Result<Backend, String> {
+    Backend::from_str_opt(s)
+        .filter(|b| b.is_compatible_with(lang))
+        .ok_or_else(|| {
+            let valid = Backend::all()
+                .iter()
+                .filter(|b| b.is_compatible_with(lang))
+                .map(Backend::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "invalid backend `{s}` for {}, expected one of {valid}",
+                lang.as_str()
+            )
+        })
+}
+
+#[derive(Clone)]
+struct Languages(Vec<Language>);
+
+fn parse_lang_csv(csv: &str) -> Result<Languages, String> {
     let mut out = Vec::new();
     for part in csv.split(',') {
-        if let Some(lang) = Language::from_str_opt(part)
-            && !out.contains(&lang)
-        {
+        let lang = parse_language(part)?;
+        if !out.contains(&lang) {
             out.push(lang);
         }
     }
-    out
+    Ok(Languages(out))
 }
 
-/// Parses `--entry <path>`, `--entry <lang>:<path>`, or `--entry <lang>:<backend>:<path>`.
-fn parse_arena_entry(spec: &str) -> Result<(Language, Option<Backend>, PathBuf), String> {
-    let parts: Vec<&str> = spec.splitn(3, ':').collect();
-    if parts.len() == 3
-        && let Some(lang) = Language::from_str_opt(parts[0])
-        && let Some(backend) = Backend::from_str_opt(parts[1])
-    {
-        if !backend.is_compatible_with(lang) {
-            return Err(format!(
-                "backend `{}` is not compatible with language `{}` in --entry `{spec}`",
-                backend.as_str(),
-                lang.as_str()
-            ));
+type ArenaSource = (Language, Option<Backend>, PathBuf);
+
+// A drive letter takes precedence over a language or backend prefix on every host.
+fn entry_prefix(spec: &str) -> Option<(&str, &str)> {
+    if matches!(spec.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()) {
+        return None;
+    }
+    spec.split_once(':')
+}
+
+fn parse_arena_entry(spec: &str) -> Result<ArenaSource, String> {
+    let (lang, backend, path) = if let Some((name, rest)) = entry_prefix(spec) {
+        let lang = parse_language(name)?;
+        match entry_prefix(rest) {
+            Some((backend, path)) => (lang, Some(parse_backend(backend, lang)?), path),
+            None => (lang, None, rest),
         }
-        return Ok((lang, Some(backend), PathBuf::from(parts[2])));
+    } else {
+        (Language::from_path(Path::new(spec)), None, spec)
+    };
+    if path.is_empty() {
+        return Err("missing entry path".into());
     }
-    if parts.len() >= 2
-        && let Some(lang) = Language::from_str_opt(parts[0])
-    {
-        let rest = &spec[parts[0].len() + 1..];
-        return Ok((lang, None, PathBuf::from(rest)));
-    }
-    let path = PathBuf::from(spec);
-    let lang = Language::from_path(Path::new(spec));
-    Ok((lang, None, path))
+    Ok((lang, backend, PathBuf::from(path)))
 }
 
 #[cfg(feature = "ai")]
@@ -326,9 +390,10 @@ fn run_arena(
     entries: &[(Language, Option<Backend>, PathBuf)],
     dry_run: bool,
     candidates_file: Option<PathBuf>,
+    allow_unsandboxed: bool,
 ) -> Result<ArenaReport, String> {
     let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
-    redforge_evolve::arena::run_arena(cfg, &ai_cfg, entries)
+    redforge_evolve::arena::run_arena_with_policy(cfg, &ai_cfg, entries, allow_unsandboxed)
 }
 
 #[cfg(not(feature = "ai"))]
@@ -337,6 +402,7 @@ fn run_arena(
     entries: &[(Language, Option<Backend>, PathBuf)],
     dry_run: bool,
     candidates_file: Option<PathBuf>,
+    allow_unsandboxed: bool,
 ) -> Result<ArenaReport, String> {
     if entries.is_empty() && candidates_file.is_none() && !dry_run {
         return Err(
@@ -344,7 +410,17 @@ fn run_arena(
                 .to_string(),
         );
     }
-    redforge_core::arena::run_arena(cfg, entries, candidates_file.as_deref(), None)
+    redforge_core::arena::run_arena_with_policy(
+        cfg,
+        entries,
+        if dry_run {
+            None
+        } else {
+            candidates_file.as_deref()
+        },
+        None,
+        allow_unsandboxed,
+    )
 }
 
 fn list_modules() {
@@ -511,11 +587,35 @@ fn exit_if_unverified(what: &str, failures: &[String]) {
 }
 
 fn main() {
+    if let Err(error) = run() {
+        eprintln!("REDFORGE ERROR: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
     let cli = Cli::parse();
+    #[cfg(feature = "ai")]
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    #[cfg(feature = "ai")]
+    let graceful = matches!(&cli.cmd, Commands::Evolve { .. }).then(|| Arc::clone(&cancel_flag));
+    ctrlc::set_handler(move || {
+        #[cfg(feature = "ai")]
+        if let Some(flag) = &graceful && !flag.swap(true, Ordering::SeqCst) {
+            redforge_core::supervisor::interrupt_jobs();
+            eprintln!("\n[REDFORGE] Stopping active jobs. Only confirmed improvements can be exported. Press Ctrl+C again to exit immediately.");
+            return;
+        }
+        redforge_core::supervisor::interrupt_jobs();
+        std::process::exit(130);
+    }).expect("install Ctrl+C handler");
     match cli.cmd {
         Commands::Doctor => {
             let st = ToolchainStatus::detect();
-            println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?
+            );
         }
         Commands::Modules => list_modules(),
         Commands::Setup { names, yes } => {
@@ -554,6 +654,9 @@ fn main() {
             keep_shared_cache,
         } => {
             let rep = clean_workspace(&workdir, keep_shared_cache);
+            if let Some(warning) = &rep.warning {
+                return Err(format!("[CLEAN] {warning}"));
+            }
             let mb = (rep.reclaimed_bytes as f64) / (1024.0 * 1024.0);
             println!(
                 "[CLEAN] {} -> removed {} dir(s), {} file(s), reclaimed {:.2} MiB ({} B)",
@@ -567,8 +670,8 @@ fn main() {
         Commands::Arena {
             target,
             name,
-            langs,
-            entries,
+            langs: Languages(languages),
+            entries: source_entries,
             security_profile,
             corpus_profile,
             corpus_dir,
@@ -578,28 +681,13 @@ fn main() {
             timeout_ms,
             candidates_file,
             dry_run,
+            allow_unsandboxed,
             require_all,
             workdir,
             report_json,
             report_md,
         } => {
             warn_about_isolation();
-            let parsed_langs = parse_lang_csv(&langs);
-            let languages = if parsed_langs.is_empty() {
-                vec![Language::Rust, Language::Blood, Language::Zig, Language::C]
-            } else {
-                parsed_langs
-            };
-            let mut source_entries = Vec::with_capacity(entries.len());
-            for raw in &entries {
-                match parse_arena_entry(raw) {
-                    Ok(parsed) => source_entries.push(parsed),
-                    Err(e) => {
-                        eprintln!("ARENA ENTRY ERROR: {e}");
-                        std::process::exit(1);
-                    }
-                }
-            }
             let asks_for_languages =
                 source_entries.is_empty() && candidates_file.is_none() && !dry_run;
             let baseline_language = Language::from_path(&target);
@@ -614,7 +702,7 @@ fn main() {
                 baseline_source: target,
                 languages,
                 workspace_dir: workdir,
-                security_profile: parse_security_profile(&security_profile),
+                security_profile,
                 max_repair_attempts: max_repairs,
                 warmup_runs: 1,
                 bench_runs: bench_runs.max(1),
@@ -622,23 +710,29 @@ fn main() {
                 timeout_ms,
                 corpus: CorpusConfig {
                     custom_corpus_dir: corpus_dir,
-                    profile: parse_corpus_profile(&corpus_profile),
+                    profile: corpus_profile,
                     ..Default::default()
                 },
                 weights: ScoreWeights::default(),
             };
-            match run_arena(&arena_cfg, &source_entries, dry_run, candidates_file) {
+            match run_arena(
+                &arena_cfg,
+                &source_entries,
+                dry_run,
+                candidates_file,
+                allow_unsandboxed,
+            ) {
                 Ok(report) => {
                     println!("{}", report.to_markdown());
-                    if let Some(p) = report_json
-                        && let Err(e) = save_arena_json(&report, &p)
-                    {
-                        eprintln!("failed writing arena JSON: {e}");
+                    if let Some(p) = report_json {
+                        save_arena_json(&report, &p).map_err(|e| {
+                            format!("failed writing arena JSON {}: {e}", p.display())
+                        })?;
                     }
-                    if let Some(p) = report_md
-                        && let Err(e) = save_arena_markdown(&report, &p)
-                    {
-                        eprintln!("failed writing arena Markdown: {e}");
+                    if let Some(p) = report_md {
+                        save_arena_markdown(&report, &p).map_err(|e| {
+                            format!("failed writing arena Markdown {}: {e}", p.display())
+                        })?;
                     }
                     if require_all {
                         exit_if_unverified("arena", &report.failures());
@@ -672,25 +766,19 @@ fn main() {
             corpus_dir,
             candidates_file,
             dry_run,
+            allow_unsandboxed,
             report_json,
             export_champion,
         } => {
             warn_about_isolation();
-            let baseline_language = lang
-                .as_deref()
-                .and_then(Language::from_str_opt)
-                .unwrap_or_else(|| Language::from_path(&target));
-            let explore_languages = explore.as_deref().map(parse_lang_csv).unwrap_or_default();
+            let baseline_language = lang.unwrap_or_else(|| Language::from_path(&target));
+            let explore_languages = explore.map(|langs| langs.0).unwrap_or_default();
             warn_about_missing_compilers(
                 std::iter::once(baseline_language).chain(explore_languages.iter().copied()),
             );
-            let sec_profile = parse_security_profile(&security_profile);
-            let out_lang =
-                OutputLanguage::from_str_opt(&output_lang).unwrap_or(OutputLanguage::Auto);
-            let c_profile = parse_corpus_profile(&corpus_profile);
             let corpus_cfg = CorpusConfig {
                 custom_corpus_dir: corpus_dir,
-                profile: c_profile,
+                profile: corpus_profile,
                 ..Default::default()
             };
 
@@ -709,26 +797,15 @@ fn main() {
                 bench_runs,
                 bench_scale: bench_scale.max(1),
                 persistent,
-                security_profile: sec_profile,
-                output_language: out_lang,
+                security_profile,
+                output_language: output_lang,
                 gc_keep_window: keep_gens,
                 timeout_ms,
                 corpus: corpus_cfg,
                 weights: ScoreWeights::default(),
             };
             let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
-            let cancel_flag = Arc::new(AtomicBool::new(false));
-            let handler_flag = Arc::clone(&cancel_flag);
-            let _ = ctrlc::set_handler(move || {
-                if handler_flag.swap(true, Ordering::SeqCst) {
-                    eprintln!("\n[REDFORGE] Second Ctrl+C — exiting immediately.");
-                    std::process::exit(130);
-                }
-                eprintln!(
-                    "\n[REDFORGE] Ctrl+C received — finishing current step to export best champion (press Ctrl+C again to force exit)..."
-                );
-            });
-            let res = run_evolution_loop_cancellable(
+            let res = run_evolution_with_policy(
                 &cfg,
                 &ai_cfg,
                 Arc::clone(&cancel_flag),
@@ -779,7 +856,8 @@ fn main() {
                             .telemetry
                             .as_ref()
                             .map(|t| t.hw.peak_rss_kb)
-                            .unwrap_or(0);
+                            .filter(|&rss| rss > 0)
+                            .map_or_else(|| "unavailable".into(), |rss| format!("{rss}KB"));
                         let warns = c
                             .report
                             .telemetry
@@ -792,7 +870,7 @@ fn main() {
                             String::new()
                         };
                         println!(
-                            "  {} [{}/{} · {}] {:<28} | {:<12} | repairs={} | score={:+.1} | {:.3}ms | {}KB RSS{}",
+                            "  {} [{}/{} · {}] {:<28} | {:<12} | repairs={} | score={:+.1} | {:.3}ms | {} RSS{}",
                             c.proposal.id,
                             c.proposal.language.as_str(),
                             c.compiler_used,
@@ -811,7 +889,7 @@ fn main() {
                             .as_ref()
                             .and_then(|t| t.rss_regression_warning.as_deref())
                         {
-                            println!("    └─ [ANTI-DOS] {rss_warn}");
+                            println!("    └─ [RSS] {rss_warn}");
                         }
                         if let Some(hex) = &c.report.gate1.shrunk_counterexample_hex {
                             println!("    └─ shrunk counterexample hex: {hex}");
@@ -819,15 +897,24 @@ fn main() {
                     }
                     _ => {}
                 },
+                allow_unsandboxed,
             );
 
             match res {
                 Ok(outcome) => {
-                    if cancel_flag.load(Ordering::Relaxed) {
-                        println!(
-                            "[REDFORGE] Stopped cleanly after {} completed generation(s).",
-                            outcome.generations.len()
-                        );
+                    match outcome.status {
+                        LoopStatus::Completed => println!("[REDFORGE] Completed."),
+                        LoopStatus::NoImprovement => {
+                            println!("[REDFORGE] No confirmed improvement.")
+                        }
+                        LoopStatus::OutputLanguageNotMet => println!(
+                            "[REDFORGE] No verified result in requested language {}.",
+                            output_lang.as_str()
+                        ),
+                        LoopStatus::Cancelled => println!("[REDFORGE] Cancelled."),
+                    }
+                    if outcome.best_source_code.is_none() {
+                        println!("[REDFORGE] No champion to export.");
                     }
                     if outcome.disk_reclaimed_bytes > 0 {
                         println!(
@@ -880,16 +967,15 @@ fn main() {
                     if let (Some(out_file), Some(code)) =
                         (export_champion, outcome.best_source_code.as_deref())
                     {
-                        if let Err(e) = std::fs::write(&out_file, code) {
-                            eprintln!("failed exporting champion: {e}");
-                        } else {
-                            println!("EXPORTED CHAMPION -> {}", out_file.display());
-                        }
+                        std::fs::write(&out_file, code).map_err(|e| {
+                            format!("failed exporting champion {}: {e}", out_file.display())
+                        })?;
+                        println!("EXPORTED CHAMPION -> {}", out_file.display());
                     }
-                    if let Some(path) = report_json
-                        && let Err(e) = save_outcome_json(&outcome, &path)
-                    {
-                        eprintln!("failed writing report JSON: {e}");
+                    if let Some(path) = report_json {
+                        save_outcome_json(&outcome, &path).map_err(|e| {
+                            format!("failed writing report JSON {}: {e}", path.display())
+                        })?;
                     }
                 }
                 Err(err) => {
@@ -907,18 +993,29 @@ fn main() {
             bench_scale,
             security_profile,
             corpus_profile,
+            corpus_dir,
         } => {
+            let cand_lang = Language::from_path(&candidate);
+            let backend = backend
+                .as_deref()
+                .map(|s| parse_backend(s, cand_lang))
+                .transpose()?;
             warn_about_isolation();
+            let corpus_cfg = CorpusConfig {
+                custom_corpus_dir: corpus_dir,
+                profile: corpus_profile,
+                ..Default::default()
+            };
+            let corpus = Corpus::generate(&corpus_cfg).unwrap_or_else(|e| {
+                eprintln!("corpus error: {e}");
+                std::process::exit(1);
+            });
             let tc = ToolchainStatus::detect();
             let base_lang = Language::from_path(&baseline);
-            let cand_lang = Language::from_path(&candidate);
             let base_backend = adapter_for(base_lang).default_backend(&tc);
-            let cand_backend = backend
-                .as_deref()
-                .and_then(Backend::from_str_opt)
-                .filter(|b| b.is_compatible_with(cand_lang))
-                .unwrap_or_else(|| adapter_for(cand_lang).default_backend(&tc));
-            let allow_unsafe = parse_security_profile(&security_profile).allow_unsafe_rust();
+            let cand_backend =
+                backend.unwrap_or_else(|| adapter_for(cand_lang).default_backend(&tc));
+            let allow_unsafe = security_profile.allow_unsafe_rust();
 
             let base_code = std::fs::read_to_string(&baseline).unwrap_or_else(|e| {
                 eprintln!("failed reading baseline: {e}");
@@ -933,6 +1030,7 @@ fn main() {
                 std::process::exit(1);
             }
 
+            let _lock = lock_workspace(&workdir)?;
             let base_art = compile_candidate_with_toolchain(
                 &workdir.join("baseline"),
                 "eval_baseline",
@@ -947,10 +1045,6 @@ fn main() {
                 std::process::exit(1);
             });
 
-            let corpus = Corpus::generate(&CorpusConfig {
-                profile: parse_corpus_profile(&corpus_profile),
-                ..Default::default()
-            });
             let oracle = BaselineOracle::establish_with_scale(
                 &base_art.binary_path,
                 Some(&base_art.work_dir),
@@ -959,7 +1053,7 @@ fn main() {
                 &corpus,
                 1,
                 bench_runs,
-                15_000,
+                defaults::TIMEOUT_MS,
                 bench_scale.max(1),
             )
             .unwrap_or_else(|e| {
@@ -987,7 +1081,7 @@ fn main() {
                 cand_lang,
                 !allow_unsafe,
             );
-            let report = oracle.benchmark_gate2_with_quality(
+            let mut report = oracle.benchmark_gate2_with_quality(
                 &cand_art.binary_path,
                 Some(&cand_art.work_dir),
                 cand_lang,
@@ -1000,16 +1094,56 @@ fn main() {
                 cand_art.budget_warnings.clone(),
                 cand_art.warning_count,
             );
+            // Only the duel uses new inputs and takes turns, so its score replaces the first one.
+            let duel = if report.gate1.passed {
+                DuelGround::prepare_scaled(
+                    &base_art.binary_path,
+                    base_lang,
+                    &corpus_cfg,
+                    bench_runs,
+                    defaults::TIMEOUT_MS,
+                    bench_scale,
+                )?
+                .settle_with_details(
+                    &mut report,
+                    cand_art.gate1_binary(),
+                    &cand_art.binary_path,
+                    cand_lang,
+                    !allow_unsafe,
+                    &oracle.baseline_telemetry,
+                    &ScoreWeights::default(),
+                )
+            } else {
+                None
+            };
+            let (duel, duel_details) = duel.unzip();
             let out = serde_json::json!({
+                "duel": duel,
+                "duel_details": duel_details,
+                "baseline_source_sha256": sha256_hex(base_code.as_bytes()),
                 "language": cand_lang.as_str(),
                 "backend": cand_backend.as_str(),
                 "compiler_used": cand_art.compiler_used,
                 "safety_guarantee": cand_art.safety_guarantee,
                 "compile_ms": cand_art.compile_ms,
                 "baseline_sha256": oracle.expected_sha256,
+                "custom_examples": corpus.custom_count,
                 "report": report,
             });
-            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+            if !report.gate1.passed {
+                return Err(format!(
+                    "candidate failed verification: {}",
+                    report
+                        .gate1
+                        .failure_reason
+                        .as_deref()
+                        .unwrap_or("unknown failure")
+                ));
+            }
         }
         #[cfg(feature = "ai")]
         Commands::IngestReviews {
@@ -1035,7 +1169,10 @@ fn main() {
             };
             match res {
                 Ok(rep) => {
-                    println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+                    );
                 }
                 Err(e) => {
                     eprintln!("INGEST REVIEWS ERROR: {e}");
@@ -1094,10 +1231,10 @@ fn main() {
                 target_name: name,
                 source_path: target,
                 workspace_dir: workdir,
-                security_profile: parse_security_profile(&security_profile),
+                security_profile,
                 corpus: CorpusConfig {
                     custom_corpus_dir: corpus_dir,
-                    profile: parse_corpus_profile(&corpus_profile),
+                    profile: corpus_profile,
                     ..Default::default()
                 },
                 warmup_runs: 1,
@@ -1111,16 +1248,17 @@ fn main() {
                 Ok(report) => {
                     let md = report.to_markdown();
                     println!("{md}");
-                    if let Some(p) = report_md
-                        && let Err(e) = std::fs::write(&p, &md)
-                    {
-                        eprintln!("failed writing sweep Markdown: {e}");
+                    if let Some(p) = report_md {
+                        std::fs::write(&p, &md).map_err(|e| {
+                            format!("failed writing sweep Markdown {}: {e}", p.display())
+                        })?;
                     }
-                    if let Some(p) = report_json
-                        && let Ok(js) = serde_json::to_string_pretty(&report)
-                        && let Err(e) = std::fs::write(&p, js)
-                    {
-                        eprintln!("failed writing sweep JSON: {e}");
+                    if let Some(p) = report_json {
+                        let js =
+                            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+                        std::fs::write(&p, js).map_err(|e| {
+                            format!("failed writing sweep JSON {}: {e}", p.display())
+                        })?;
                     }
                     if require_all {
                         exit_if_unverified("sweep", &report.failures());
@@ -1139,5 +1277,66 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entry_preserves_drive_letters_with_and_without_prefixes() {
+        for path in [r"C:\ruta\a.rs", "c:/ruta/a.rs", r"D:\ruta\a.rs"] {
+            assert_eq!(
+                parse_arena_entry(path).unwrap(),
+                (Language::Rust, None, path.into())
+            );
+            assert_eq!(
+                parse_arena_entry(&format!("rs:{path}")).unwrap(),
+                (Language::Rust, None, path.into())
+            );
+            assert_eq!(
+                parse_arena_entry(&format!("rs:cargo:{path}")).unwrap(),
+                (Language::Rust, Some(Backend::Llvm), path.into())
+            );
+        }
+        assert_eq!(
+            parse_arena_entry("c:main.c").unwrap(),
+            (Language::C, None, "main.c".into())
+        );
+    }
+
+    #[test]
+    fn aliases_still_work_and_bad_prefixes_fail() {
+        assert_eq!(
+            parse_lang_csv("rs,c++,cc,rt,golang").unwrap().0,
+            [
+                Language::Rust,
+                Language::Cpp,
+                Language::Rattle,
+                Language::Go
+            ]
+        );
+        assert_eq!(
+            parse_security_profile("max-perf").unwrap(),
+            SecurityProfile::Relaxed
+        );
+        assert_eq!(
+            parse_corpus_profile("sec").unwrap(),
+            CorpusProfile::Security
+        );
+        assert_eq!(parse_corpus_profile("dos").unwrap(), CorpusProfile::Stress);
+        assert!(
+            parse_arena_entry("rust:llmv:f.rs")
+                .unwrap_err()
+                .contains("llvm")
+        );
+        assert!(
+            parse_arena_entry("rs:clang:f.rs")
+                .unwrap_err()
+                .contains("llvm")
+        );
+        assert!(parse_arena_entry("ruts:f.rs").unwrap_err().contains("rust"));
     }
 }

@@ -23,8 +23,8 @@ y mide latencia, Peak RSS, tamaño binario y economía de tokens de IA entre len
 
 Un LLM solo genera buenas hipótesis, pero no puede medir hardware real ni atrapar divergencias silenciosas o fugas de memoria/credenciales. **CrustyRedForge** cierra el ciclo con verificación determinista, aislamiento por capacidades y aprendizaje de revisiones:
 
-- **Oráculo inmutable bit-a-bit (Puerta 1) + aislamiento `env_clear()`:** compila tu kernel base bajo el ABI binario ([`contracts/abi_spec.md`](../../contracts/abi_spec.md)) y fija un SHA-256 sobre frames deterministas, *fuzzing* y perfiles adversariales (`--corpus-profile standard|security|stress`). Cada candidato corre aislado con `env_clear()` + `bwrap --clearenv` / `prlimit` y cada compilador limpia llaves/tokens del entorno.
-- **Adaptadores conectables + Blood `v0.0.23` con `caps: [.Stdio]`:** soporta **Rust** (`Forge` + `LLVM` con `-F unsafe-code`), **Blood `v0.0.23`** (`package.blood` bloqueado con `caps: [.Stdio]` + `test_caps: []`, `blood profile --alloc --heap-live` real y GC de cachés `v1/ws`), **Zig `0.14.0`** (`ReleaseSafe → ReleaseFast`), **C17 / C++20** (`ASan+UBSan → -O3`) y **Rattle** (`rattle-proved` en `strict`).
+- **Oráculo inmutable bit-a-bit (Puerta 1) + aislamiento `env_clear()`:** compila tu kernel base bajo el ABI binario ([`contracts/abi_spec.md`](../../contracts/abi_spec.md)) y fija un SHA-256 sobre frames deterministas, *fuzzing* y perfiles adversariales (`--corpus-profile standard|security|stress`). Los candidatos arrancan con el entorno limpio y los compiladores retiran las variables sensibles.
+- **Adaptadores conectables + Blood `v0.0.24` con `caps: [.Stdio]`:** soporta **Rust** (`Forge` + `LLVM` con `-F unsafe-code`), **Blood `v0.0.24`** (`package.blood` bloqueado con `caps: [.Stdio]` + `test_caps: []`, `blood profile --alloc --heap-live` real y GC de cachés `v1/ws`), **Zig `0.14.0`** (`ReleaseSafe → ReleaseFast`), **C17 / C++20** (`ASan+UBSan → -O3`) **Go** (solo biblioteca estándar) y **Rattle** (`rattle-proved` en `strict`). Un módulo experimental compara funciones de **JavaScript** (`redforge js`).
 - **Arena multi-lenguaje (`redforge arena`):** enfrenta múltiples lenguajes contra el mismo oráculo SHA-256 generando tablas Markdown/JSON con Latencia, Speedup, Peak RSS, Binario, Garantía de Seguridad, perfilado de Blood y **Tokenomics** (`speedup / 1k tokens`).
 - **Puerta 1.5 (12 categorías) + ingesta automática de CodeRabbit (`redforge ingest-reviews`):** penaliza warnings (`-2 pts`) y picos anti-DoS (`>2.5×`, `-25 pts`), ingiere comentarios reales de PRs/CodeRabbit en SQLite anonimizados automáticamente, y limpia builds + almacenes `v1/ws` huérfanos (`--keep-gens 2` y `redforge clean`).
 - **Auto-optimizado (*dogfooding* encadenado 5×):** optimizó [`corpus.rs`](../../crates/redforge-core/src/corpus.rs) (**-26.2%**), [`contract.rs`](../../crates/redforge-core/src/contract.rs) en 2 pasadas (**3.80×** y **3.11×**), [`compiler.rs`](../../crates/redforge-core/src/compiler.rs) (**7.16×**) y [`review_ingest.rs`](../../crates/redforge-evolve/src/review_ingest.rs) en 3 generaciones encadenadas (**7.93×**, DFA Aho-Corasick `u16` en Rust seguro superando a C17 `-O3`).
@@ -37,24 +37,48 @@ Un LLM solo genera buenas hipótesis, pero no puede medir hardware real ni atrap
   <img src="../assets/architecture.png" alt="Diagrama del pipeline multi-lenguaje de CrustyRedForge v1.5.0" width="960" />
 </div>
 
-## Arena Verificado — `kv_hash_kernel` (`strict` · `security` · SHA-256 `8947bd4462660cb5`)
+## Aislamiento y límites
 
-| Lenguaje | Backend | Seguridad | Gate 1 | Mediana | Speedup | Peak RSS | Binario | Score |
-| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `rust` *(base)* | `forge-native` | `forbid(unsafe)` | `BIT-EXACT ✓` | `65.090 ms` | `1.03×` | `1,136 KB` | `349,792 B` | `+1.8` |
-| `blood` | `blood-0.0.23` | `blood-caps[.Stdio]+check` | `BIT-EXACT ✓` | `23.649 ms` | **2.85×** | `8,336 KB` | `116,792 B` | `-52.7` |
-| `zig` | `zig-0.14.0-safe->fast` | `zig-ReleaseSafe->Fast` | `BIT-EXACT ✓` | `21.289 ms` | **3.16×** | **`128 KB`** | `21,168 B` | **`+78.1`** |
-| `c` | `clang-c17-asan->O3` | `C-ASan+UBSan->O3` | `BIT-EXACT ✓` | **`19.624 ms`** | **3.43×** | `512 KB` | **`14,576 B`** | **`+67.8`** |
-| `cpp` | `clang++-c++20-asan->O3` | `C++-ASan+UBSan->O3` | `BIT-EXACT ✓` | `23.957 ms` | **2.81×** | `1,664 KB` | `14,688 B` | `+28.7` |
+Los filtros detectan patrones conocidos. **La barrera durante la ejecución es bubblewrap** en Linux. En Debian o Ubuntu, instala el paquete con `sudo apt install bubblewrap` y comprueba que `redforge doctor` indique `bwrap` o `bwrap+prlimit`. Los compiladores se ejecutan en el equipo anfitrión. Usa una máquina dedicada o virtual si el código no es de confianza.
+
+En modo estricto se exige bubblewrap para propuestas del modelo, lotes JSON y `candidate_code` de MCP. Solo para código de confianza, puedes usar `--allow-unsandboxed` en `arena` o `evolve`, o `allow_unsandboxed: true` en MCP. Sin encierro, el programa puede acceder a tus archivos y a la red. Los archivos indicados con `--entry` o `--candidate` y los ejemplos de `--dry-run` siguen funcionando con un aviso. Si se pide `--dry-run` junto con un lote, se usan los ejemplos internos. Las reparaciones del modelo requieren encierro o autorización. Cada medición de MCP devuelve `sandbox` y `sandbox_warning`.
+
+C y C++ admiten una lista de cabeceras estándar entre ángulos y permiten `fread` y `fwrite`. En Zig usa `std.io` para los flujos estándar. En Rust se rechazan macros que formen rutas, invocaciones o atributos con variables. Estos filtros también detectan consultas a la configuración de compilación.
+
+Cada compilación o mezcla de perfiles dispone de 120 segundos y 1 MiB por flujo de salida. En Linux, si está disponible, `prlimit` limita los datos y cada archivo a 4 GiB. En Unix se detiene el grupo de procesos. La reparación recibe la clase de fallo, el código de salida o la primera diferencia y las longitudes. Los errores del compilador se depuran y recortan a 4 KiB. El texto del candidato se marca como no fiable en el informe local.
+
+Usa una carpeta de trabajo dedicada. Tanto `clean` como MCP comprueban la marca `.redforge-workspace` antes de borrar compilaciones, incluidas las de `g25_*`. Se exceptúan `.redforge_tmp` y `.redforge_*_tmp`.
+
+## Arena verificada — `kv_hash_kernel` (`strict` · `security` · 496 cuadros × 6)
+
+Medido con `redforge arena` el 27 de diciembre de 2026 en un contenedor de Kaggle (Linux x86\_64), a partir de [`arena.json`](arena.json). Ese contenedor no permite `bwrap`, así que solo se aplicó `prlimit`. Cada mejora es un duelo por turnos con entradas que la búsqueda no vio, con su intervalo del 95 %:
+
+<!-- arena table: generated, see readme_figures.rs -->
+| ID | Lenguaje | Compilador | Mediana | Mejora [95 %] | Sin arranque | Pico de RAM | Binario |
+| :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| — | `rust` | *el original* | `28.020 ms` | — | — | `2,340 KB` | `349,736 B` |
+| `P1` | `rust` | `forge-native` | `28.198 ms` | `1.00x [0.98, 1.01]` empate | — | `2,256 KB` | `349,736 B` |
+| `P2` | `rust` | `forge-llvm` | `30.310 ms` | `0.93x [0.92, 0.94]` | `0.92x` | `2,424 KB` | `331,696 B` |
+| `P3` | `blood` | `blood-0.0.24` | `8.479 ms` | `3.32x [3.27, 3.36]` | `3.90x` | `1,872 KB` | `117,744 B` |
+| `P4` | `zig` | `zig-0.14.0-safe->fast` | `9.281 ms` | **`3.04x [2.96, 3.10]` gana** | `3.24x` | `360 KB` | `21,168 B` |
+| `P5` | `c` | `clang-c17-asan->O3` | `8.658 ms` | `3.24x [3.21, 3.31]` | `3.75x` | `1,508 KB` | `14,576 B` |
+| `P6` | `cpp` | `clang++-c++20-asan->O3` | `9.819 ms` | `2.84x [2.81, 2.87]` | `3.57x` | `4,044 KB` | `14,688 B` |
+| `P7` | `go` | `go-1.27.5` | `11.840 ms` | `2.58x [2.34, 2.71]` | `3.09x` | `1,908 KB` | `1,335,456 B` |
+
+`strict` · `security` · `496` × 6 · SHA-256 `d1f04b5dff0f87b7…` · `prlimit`
+<!-- end of arena table -->
+
+Decide el tiempo del proceso completo. Gana la mejor puntuación, que también cuenta memoria y tamaño, así que no siempre es el más rápido. El resultado depende de la máquina: el 26 de diciembre, en una de GitHub y dentro de `bwrap`, Zig, C y Blood iban cerca del doble de rápido que el original.
 
 ## Inicio Rápido
 
 ```bash
-# Tests unitarios + E2E multi-lenguaje y seguridad (38/38)
+# Tests unitarios + E2E multi-lenguaje y seguridad
 cargo test --workspace
 
-# Verificar toolchains (Rust, Forge, Blood v0.0.23, Zig, Clang/GCC, Rattle)
-cargo run --release -p redforge-cli -- doctor
+# Ver qué lenguajes están listos e instalar los que falten tras un sí
+cargo run --release -p redforge-cli -- modules
+cargo run --release -p redforge-cli -- setup blood zig go
 
 # Correr el Arena multi-lenguaje de 6 entradas (bit-exacto)
 cargo run --release -p redforge-cli -- arena \
@@ -69,7 +93,7 @@ cargo run --release -p redforge-cli -- arena \
 # Ingestar comentarios de CodeRabbit / PRs a memoria SQLite (anonimizados)
 cargo run --release -p redforge-cli -- ingest-reviews --file pr_reviews.json --target my_kernel
 
-# Limpiador interno (incluye Blood v1/ws), servidor MCP (8 herramientas) e interfaz GPU (egui)
+# Limpiador interno (incluye Blood v1/ws), servidor MCP (12 herramientas) e interfaz GPU (egui)
 cargo run --release -p redforge-cli -- clean --workdir .redforge_tmp --keep-shared-cache
 cargo run --release -p redforge-cli -- mcp --db redforge_memory.db
 cargo run --release -p redforge-ui

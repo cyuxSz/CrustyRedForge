@@ -97,6 +97,21 @@ pub enum Backend {
 }
 
 impl Backend {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Forge,
+            Self::Llvm,
+            Self::Blood,
+            Self::ZigSafe,
+            Self::ZigFast,
+            Self::Clang,
+            Self::Gcc,
+            Self::RattleProved,
+            Self::RattleUnproved,
+            Self::Go,
+        ]
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Backend::Forge => "forge",
@@ -205,6 +220,15 @@ pub fn parse_and_validate_batch(
         ));
     }
 
+    let mut ids = std::collections::HashSet::new();
+    for c in &batch.candidates {
+        if !ids.insert(c.id.to_ascii_lowercase()) {
+            return Err(ContractError::Violation(
+                c.id.clone(),
+                "duplicate candidate id in batch".into(),
+            ));
+        }
+    }
     for c in &batch.candidates {
         validate_candidate(c, allow_unsafe_rust)?;
     }
@@ -679,123 +703,6 @@ fn detect_banned_rust_grouped_use(stmt: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// Lexer-aware security scanner for Zig, C, and C++ (skips `//`, `/* */`, `"..."`, `'...'`).
-fn scan_systems_lang_violations(
-    src: &str,
-    lang: Language,
-    allow_unsafe: bool,
-) -> Result<(), String> {
-    const ZIG_BANNED: &[&[u8]] = &[
-        b"std.fs",
-        b"std.process",
-        b"std.net",
-        b"std.posix.getenv",
-        b"std.posix.socket",
-        b"std.posix.open",
-        b"@cImport",
-    ];
-    const C_CPP_BANNED: &[&[u8]] = &[
-        b"system",
-        b"popen",
-        b"execve",
-        b"execvp",
-        b"execl",
-        b"fork",
-        b"socket",
-        b"connect",
-        b"fopen",
-        b"getenv",
-        b"dlopen",
-        b"std::filesystem",
-        b"std::ifstream",
-        b"std::ofstream",
-    ];
-    let banned = match lang {
-        Language::Zig => ZIG_BANNED,
-        Language::C | Language::Cpp => C_CPP_BANNED,
-        _ => return Ok(()),
-    };
-    let bytes = src.as_bytes();
-    let n = bytes.len();
-    let mut i = 0usize;
-    while i < n {
-        let b = bytes[i];
-        if b == b'/' && i + 1 < n {
-            if bytes[i + 1] == b'/' {
-                i = find_byte_swar(bytes, i + 2, b'\n');
-                if i < n {
-                    i += 1;
-                }
-                continue;
-            }
-            if bytes[i + 1] == b'*' && lang != Language::Zig {
-                i += 2;
-                while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(n);
-                continue;
-            }
-        }
-        if b == b'"' {
-            i += 1;
-            while i < n {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(n);
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'\'' {
-            i += 1;
-            while i < n && bytes[i] != b'\'' && bytes[i] != b'\n' {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(n);
-                } else {
-                    i += 1;
-                }
-            }
-            if i < n && bytes[i] == b'\'' {
-                i += 1;
-            }
-            continue;
-        }
-
-        let prev_is_ident = i > 0 && is_ident_byte(bytes[i - 1]);
-        if !prev_is_ident {
-            if lang == Language::Zig
-                && !allow_unsafe
-                && b == b'e'
-                && bytes[i..].starts_with(b"extern")
-                && bytes.get(i + 6).is_none_or(|&next| !is_ident_byte(next))
-            {
-                return Err("extern FFI forbidden in strict Zig contract".into());
-            }
-            for &tok in banned {
-                if bytes[i..].starts_with(tok)
-                    && bytes
-                        .get(i + tok.len())
-                        .is_none_or(|&next| !is_ident_byte(next))
-                {
-                    let tok_str = std::str::from_utf8(tok).unwrap_or("banned_token");
-                    return Err(format!(
-                        "non-deterministic or ambient I/O token forbidden ({}): {tok_str}",
-                        lang.as_str()
-                    ));
-                }
-            }
-        }
-        i += 1;
-    }
-    Ok(())
-}
-
 pub fn validate_candidate(
     c: &CandidateProposal,
     allow_unsafe_rust: bool,
@@ -846,8 +753,7 @@ pub fn validate_candidate(
         .map_err(|reason| ContractError::Violation(c.id.clone(), reason))
 }
 
-/// Gate 0 on source alone: rejects ambient I/O, clocks, processes, network and FFI before
-/// anything reaches a compiler. Every path that compiles a candidate goes through it.
+/// Reject known risky constructs before compilation. Runtime isolation remains necessary.
 pub fn validate_source(
     language: Language,
     source_code: &str,
@@ -857,11 +763,7 @@ pub fn validate_source(
         Language::Rust | Language::Blood | Language::Rattle => {
             scan_source_for_violations(source_code, language, allow_unsafe)?;
         }
-        Language::Zig | Language::C | Language::Cpp => {
-            scan_systems_lang_violations(source_code, language, allow_unsafe)?;
-        }
-        // Everything a Go program can reach comes from its imports, which are checked by token.
-        Language::Go => {}
+        Language::Zig | Language::C | Language::Cpp | Language::Go => {}
     }
     crate::source_guard::check_source(source_code, language, allow_unsafe)
 }
@@ -987,6 +889,22 @@ mod tests {
         }"#;
         assert!(parse_and_validate_batch(raw, false).is_err());
         assert!(parse_and_validate_batch(raw, true).is_ok());
+    }
+
+    #[test]
+    fn rejects_duplicate_candidate_ids() {
+        let first = serde_json::json!({
+            "id":"P1","language":"rust","backend":"llvm","strategy":"baseline",
+            "hypothesis":"avoid unnecessary copies","invariants":["exact"],
+            "source_code":"fn main() { let _ = 1; }"
+        });
+        for id in ["P1", "p1"] {
+            let mut second = first.clone();
+            second["id"] = id.into();
+            let batch = serde_json::json!({"generation":1,"candidates":[first,second]});
+            let error = parse_and_validate_batch(&batch.to_string(), false).unwrap_err();
+            assert!(error.to_string().contains("duplicate candidate id"));
+        }
     }
 
     #[test]

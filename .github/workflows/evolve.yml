@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install system tools (Clang, GCC, LLD, GNU time, Bubblewrap)
         run: |
@@ -31,7 +31,7 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Cache Forge BLAKE3 store, Blood store, Zig & Cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.forge/store
@@ -43,8 +43,9 @@ jobs:
           restore-keys: redforge-setup1-${{ runner.os }}-
 
       - name: Install Rust toolchain (with llvm-tools for Gate 2.5 PGO)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: 1.101.0
           components: llvm-tools
 
       - name: Install Blood, Forge and Zig (pinned versions, SHA-256 checked)
@@ -54,7 +55,7 @@ jobs:
           echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
 
@@ -76,7 +77,7 @@ jobs:
           # The benchmarks below only mean something if candidates really run isolated.
           jq -e '.sandbox == "bwrap+prlimit"' doctor.json
 
-      - name: Run 6-Way Strict Multi-Language Arena (Rust Forge/LLVM · Blood v0.0.23 · Zig · C · C++)
+      - name: Run 6-Way Strict Multi-Language Arena (Rust Forge/LLVM · Blood v0.0.24 · Zig · C · C++)
         run: |
           ./target/release/redforge arena \
             --target examples/kernels/rust_baseline/src/main.rs \
@@ -87,9 +88,10 @@ jobs:
             --entry zig:zig-fast:examples/kernels/zig_candidate/src/main.zig \
             --entry c:clang:examples/kernels/c_candidate/src/main.c \
             --entry cpp:clang:examples/kernels/cpp_candidate/src/main.cpp \
+            --entry go:go:examples/kernels/go_candidate/src/main.go \
             --security-profile strict \
             --corpus-profile security \
-            --bench-runs 5 \
+            --bench-runs 15 \
             --bench-scale 6 \
             --require-all \
             --report-json arena_report.json \
@@ -120,7 +122,7 @@ jobs:
           FORCE_DRY_RUN: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run == true }}
         run: |
           dry_run=()
-          if [ "$FORCE_DRY_RUN" = "true" ] || [ -z "$REDFORGE_API_KEY" ]; then
+          if [ "$FORCE_DRY_RUN" = "true" ]; then
             dry_run=(--dry-run)
           fi
           ./target/release/redforge evolve \
@@ -139,13 +141,16 @@ jobs:
 
       - name: Verify Internal Build Cleaner, Blood Store GC & SQLite Memory
         run: |
+          for workspace in .redforge_tmp .redforge_arena_tmp .redforge_sweep_tmp; do
+            test -f "$workspace/.redforge-workspace"
+          done
           ./target/release/redforge clean --workdir .redforge_tmp --keep-shared-cache
           ./target/release/redforge clean --workdir .redforge_arena_tmp --keep-shared-cache
           ./target/release/redforge clean --workdir .redforge_sweep_tmp --keep-shared-cache
           ./target/release/redforge memory --db redforge_memory.db
 
       - name: Upload Arena, Gate 2.5 PGO Sweep, Evolution Report, Champion & SQLite DB
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: redforge-setup1-artifacts
           path: |

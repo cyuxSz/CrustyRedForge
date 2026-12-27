@@ -16,10 +16,10 @@ use crate::compiler::{
     CompileArtifact, CompileError, ToolchainStatus, compile_blood_internal, compile_rust_internal,
     count_compiler_warnings, truncate_stderr,
 };
+use crate::compiler::{compiler_command, run_compiler};
 use crate::contract::{Backend, Language};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Instant;
 
 /// Per-language compilation, safety, and prompt-guidance adapter.
@@ -129,7 +129,7 @@ impl LanguageAdapter for RustAdapter {
     }
 
     fn prompt_rules(&self) -> &'static str {
-        "Rust (edition 2024): stdlib only, 64KB BufReader/BufWriter over stdin/stdout, reusable scratch buffers, zero heap allocs per frame; strict mode enforces #![forbid(unsafe_code)]."
+        "Rust (edition 2024): stdlib only, 64KB BufReader/BufWriter over stdin/stdout, reusable scratch buffers, zero heap allocs per frame, no `.clone()` or `Arc<Mutex<_>>` to quiet the borrow checker; use `wrapping_*`/`checked_*` math and `.get()`. No `std::fs`/`net`/`process`/`env`/`os`/`time`/`thread`, no `include*!`/`env!`/`asm!`, no `#[path]`/`#[link]`, and no macro that builds a path, an import or an attribute. Strict mode enforces #![forbid(unsafe_code)]."
     }
 
     fn compile(
@@ -185,7 +185,7 @@ impl LanguageAdapter for BloodAdapter {
     }
 
     fn prompt_rules(&self) -> &'static str {
-        "Blood (v0.0.23): package.blood locks `caps: [.Stdio]` + `test_caps: []`; write `namespace`, `pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError }`, `Vec` is in prelude (NO `std.collections`), indices are `u64` (NO `.to_usize()` / NO `as` casts — use `.to_u8()`/`.to_u32()`/`.to_u64()`), `@overflow(wrap)`, `[u8]` views (`v.view_of()`, `v.get_view(i)`), `std.SecureMap` for untrusted keys, NO `std.perf`, `dbg(...)`, `std.os`, `std.ffi`, or `extern`."
+        "Blood (v0.0.24): package.blood has `entry: \"<ns>.main\"` and locks `caps: [.Stdio]` + `test_caps: []`; write `namespace <ns>` with no `import` (use full `std.*` paths), `pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError }`, `Vec` is in prelude (NO `std.collections`), indices are `u64` (NO `.to_usize()` / NO `as` casts — use `.to_u8()`/`.to_u32()`/`.to_u64()`), `@overflow(wrap)`, `[u8]` views (`v.view_of()`, `v.get_view(i)`), raw I/O with `std.sys.Stdio.read_all_bytes`/`std.bytes.Reader`/`std.bytes.Bytes`, `///` comments attached with no blank line, no `@budget` on hot leaf functions, `std.SecureMap` for untrusted keys, NO `std.perf`, `std.time`, `std.rand`, `std.fs_ops`, `dbg(...)`, `std.os`, `std.ffi`, or `extern`."
     }
 
     fn compile(
@@ -244,7 +244,7 @@ impl LanguageAdapter for ZigAdapter {
     }
 
     fn prompt_rules(&self) -> &'static str {
-        "Zig (0.14): single-file `src/main.zig` with `pub fn main() !void`, `std.io.bufferedReader`/`bufferedWriter` over stdin/stdout, stack/comptime LUTs and `@Vector` SIMD; strict compiles Gate 1 with `-OReleaseSafe` (overflow/bounds checks) and Gate 2 with `-OReleaseFast`; no std.fs/std.net/std.process/@cImport."
+        "Zig (0.14): single-file `src/main.zig` with `pub fn main() !void`, `std.io.bufferedReaderSize(65536, std.io.getStdIn().reader())` and `std.io.BufferedWriter(65536, @TypeOf(out)){ .unbuffered_writer = out }` (there is no `bufferedWriterSize`), `+%`/`*%` where wrapping is intended so ReleaseSafe does not trap, stack/comptime LUTs and `@Vector` SIMD; strict compiles Gate 1 with `-OReleaseSafe` (overflow/bounds checks) and Gate 2 with `-OReleaseFast`; use std.io for streams, bind `const std = @import(\"std\");` once and never rename it, no @field/std.Thread/std.posix/std.os/std.fs/std.net/std.process/std.c/std.DynLib/@embedFile/@cImport."
     }
 
     fn compile(
@@ -274,20 +274,15 @@ impl LanguageAdapter for ZigAdapter {
 
         let build_zig_mode =
             |mode: &str, out_bin: &Path, strip: bool| -> Result<String, CompileError> {
-                let mut cmd = Command::new("zig");
+                let mut cmd = compiler_command("zig");
                 cmd.current_dir(work_dir)
                     .args(["build-exe", "src/main.zig", mode])
                     .arg(format!("-femit-bin={}", out_bin.display()));
                 if strip {
                     cmd.arg("-fstrip");
                 }
-                crate::compiler::strip_secret_env_vars(&mut cmd);
-                let out = cmd.output()?;
-                let diag = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
+                let out = run_compiler(cmd)?;
+                let diag = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), out.stderr);
                 if !out.status.success() {
                     return Err(CompileError::BuildFailed {
                         compiler: format!("zig-{zig_ver}({mode})"),
@@ -302,8 +297,12 @@ impl LanguageAdapter for ZigAdapter {
             (safe_bin, None, format!("zig-{zig_ver}-safe"))
         } else if !allow_unsafe {
             // Strict 2-stage: Gate 1 executes under ReleaseSafe; Gate 2 benchmarks ReleaseFast.
-            combined_diag.push_str(&build_zig_mode("-OReleaseSafe", &safe_bin, false)?);
-            combined_diag.push_str(&build_zig_mode("-OReleaseFast", &fast_bin, true)?);
+            let (safe, fast) = both(
+                || build_zig_mode("-OReleaseSafe", &safe_bin, false),
+                || build_zig_mode("-OReleaseFast", &fast_bin, true),
+            );
+            combined_diag.push_str(&safe?);
+            combined_diag.push_str(&fast?);
             (
                 fast_bin,
                 Some(safe_bin),
@@ -342,6 +341,18 @@ impl LanguageAdapter for ZigAdapter {
 pub struct CAdapter;
 pub struct CppAdapter;
 
+/// Runs both builds of a candidate at once.
+fn both<A: Send, B>(first: impl FnOnce() -> A + Send, second: impl FnOnce() -> B) -> (A, B) {
+    std::thread::scope(|s| {
+        let first = s.spawn(first);
+        let second = second();
+        match first.join() {
+            Ok(first) => (first, second),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_c_family(
     work_dir: &Path,
@@ -371,14 +382,12 @@ fn compile_c_family(
     let asan_bin = work_dir.join(format!("{crate_name}_asan{exe_suffix}"));
     let opt_bin = work_dir.join(format!("{crate_name}_opt{exe_suffix}"));
     let t0 = Instant::now();
-    let mut combined_diag = String::new();
-    let mut gate1_binary_path = None;
 
-    if !allow_unsafe {
+    let checked_build = || -> Result<String, CompileError> {
         // Gate 1 mandatory sanitizer build (catches OOB, UAF, signed overflow, misaligned loads).
         // If `clang`/`clang++` is missing `libclang_rt.asan` on the host, transparently fall back to `gcc`/`g++`.
         let run_asan = |compiler_bin: &str| -> Result<(bool, String), CompileError> {
-            let mut asan_cmd = Command::new(compiler_bin);
+            let mut asan_cmd = compiler_command(compiler_bin);
             asan_cmd
                 .current_dir(work_dir)
                 .args([
@@ -393,12 +402,11 @@ fn compile_c_family(
                     "-o",
                 ])
                 .arg(&asan_bin);
-            crate::compiler::strip_secret_env_vars(&mut asan_cmd);
-            let asan_out = asan_cmd.output()?;
+            let asan_out = run_compiler(asan_cmd)?;
             let diag = format!(
                 "{}\n{}",
                 String::from_utf8_lossy(&asan_out.stdout),
-                String::from_utf8_lossy(&asan_out.stderr)
+                asan_out.stderr
             );
             Ok((asan_out.status.success(), diag))
         };
@@ -414,18 +422,17 @@ fn compile_c_family(
             ok = fb_ok;
             diag = fb_diag;
         }
-        combined_diag.push_str(&diag);
         if !ok {
             return Err(CompileError::BuildFailed {
                 compiler: format!("{cc_label}-asan"),
                 stderr: truncate_stderr(&diag, 2500),
             });
         }
-        gate1_binary_path = Some(asan_bin);
-    }
+        Ok(diag)
+    };
 
     // Gate 2 optimized release build
-    let mut opt_cmd = Command::new(cc);
+    let mut opt_cmd = compiler_command(cc);
     opt_cmd
         .current_dir(work_dir)
         .args([
@@ -435,16 +442,18 @@ fn compile_c_family(
     if !cfg!(windows) {
         opt_cmd.arg("-s");
     }
-    crate::compiler::strip_secret_env_vars(&mut opt_cmd);
-    let opt_out = opt_cmd.output()?;
+    let (opt_out, combined_diag, gate1_binary_path) = if allow_unsafe {
+        (run_compiler(opt_cmd)?, None, None)
+    } else {
+        let (checked, opt) = both(checked_build, || run_compiler(opt_cmd));
+        let checked = checked?;
+        (opt?, Some(checked), Some(asan_bin.clone()))
+    };
     let opt_diag = format!(
         "{}\n{}",
         String::from_utf8_lossy(&opt_out.stdout),
-        String::from_utf8_lossy(&opt_out.stderr)
+        opt_out.stderr
     );
-    if allow_unsafe {
-        combined_diag.push_str(&opt_diag);
-    }
     if !opt_out.status.success() {
         return Err(CompileError::BuildFailed {
             compiler: format!("{cc_label}-O3"),
@@ -452,6 +461,8 @@ fn compile_c_family(
         });
     }
 
+    // The checked build already reports the same warnings.
+    let combined_diag = combined_diag.unwrap_or(opt_diag);
     let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
     if !opt_bin.exists() {
         return Err(CompileError::MissingBinary(opt_bin));
@@ -517,7 +528,7 @@ impl LanguageAdapter for CAdapter {
     }
 
     fn prompt_rules(&self) -> &'static str {
-        "C17: single-file `src/main.c` using `<stdio.h>`/`<stdint.h>`/`<stdlib.h>`/`<string.h>`, 64KB `setvbuf` on stdin/stdout, reusable heap/stack buffers, zero UB (strict runs Gate 1 under `-fsanitize=address,undefined`), no system/popen/fopen/socket/getenv."
+        "C17: single-file `src/main.c` using `<stdio.h>`/`<stdint.h>`/`<stdlib.h>`/`<string.h>`, 64KB `setvbuf` on stdin/stdout, reusable heap/stack buffers (never `malloc(0)` or a NULL `fread`), unsigned wrapping math, checked decimal overflow (`acc > (UINT64_MAX - d) / 10`), only standard angle-bracket headers, zero UB (strict runs Gate 1 under `-fsanitize=address,undefined`), no threads and no system/popen/fopen/socket/getenv."
     }
 
     fn compile(
@@ -577,7 +588,7 @@ impl LanguageAdapter for CppAdapter {
     }
 
     fn prompt_rules(&self) -> &'static str {
-        "C++20: single-file `src/main.cpp` using `<cstdio>`/`<cstdint>`/`<vector>`/`<string_view>`, buffered `fread`/`fwrite`, zero UB (strict runs Gate 1 under `-fsanitize=address,undefined`), no system/popen/std::filesystem/std::ifstream."
+        "C++20: single-file `src/main.cpp` using `<cstdio>`/`<cstdint>`/`<vector>`/`<string_view>`, buffered `fread`/`fwrite`, unsigned wrapping math, only standard angle-bracket headers, zero UB (strict runs Gate 1 under `-fsanitize=address,undefined`), no system/popen/std::filesystem/std::ifstream."
     }
 
     fn compile(
@@ -662,21 +673,16 @@ impl LanguageAdapter for RattleAdapter {
         let out_bin = work_dir.join(crate_name);
         let rattle_bin = resolve_rattle_bin();
         let t0 = Instant::now();
-        let mut cmd = Command::new(&rattle_bin);
+        let mut cmd = compiler_command(&rattle_bin);
         cmd.current_dir(work_dir).arg("build");
         if backend == Backend::RattleUnproved {
             cmd.arg("--unproved");
         }
         cmd.arg("src/main.rt").arg("-o").arg(&out_bin);
-        crate::compiler::strip_secret_env_vars(&mut cmd);
 
-        let out = cmd.output()?;
+        let out = run_compiler(cmd)?;
         let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let diag = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let diag = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), out.stderr);
         let ver = tc
             .rattle_version
             .as_deref()

@@ -9,7 +9,7 @@ use crate::compiler::{ToolchainStatus, strip_secret_env_vars};
 use crate::oracle::sha256_hex;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// How a toolchain gets onto the machine.
 #[derive(Debug, Clone, Copy)]
@@ -62,12 +62,12 @@ const TOOLCHAINS: &[Toolchain] = &[
     },
     Toolchain {
         id: "blood",
-        name: "Blood 0.0.23",
+        name: "Blood 0.0.24",
         needed_for: "blood",
         method: Method::Script {
-            url: "https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh",
-            sha256: "efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3",
-            version: "0.0.23",
+            url: "https://raw.githubusercontent.com/anomalyco/blood/v0.0.24/tools/install/install.sh",
+            sha256: "274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3",
+            version: "0.0.24",
             bin_dir: ".blood/bin",
         },
     },
@@ -138,12 +138,26 @@ impl Toolchain {
             "rust" => tc.cargo_version.clone(),
             "forge" => tc.forge_version.clone(),
             "blood" => tc.blood_version.clone(),
-            "zig" => tc.zig_version.clone(),
+            "zig" => self.pinned_version(tc.zig_version.as_deref()),
             "c" => tc.clang_version.clone().or_else(|| tc.gcc_version.clone()),
-            "go" => tc.go_version.clone(),
+            "go" => self.pinned_version(tc.go_version.as_deref()),
             "rattle" => tc.rattle_version.clone(),
             _ => None,
         }
+    }
+
+    fn pinned_version(&self, detected: Option<&str>) -> Option<String> {
+        let detected = detected?;
+        let (_, expected) = self.name.split_once(' ')?;
+        let version = if self.id == "go" {
+            detected
+                .strip_prefix("go version go")?
+                .split_whitespace()
+                .next()?
+        } else {
+            detected
+        };
+        (version == expected).then(|| detected.to_owned())
     }
 
     /// What installing would do here, without doing any of it.
@@ -239,7 +253,12 @@ fn download_size(url: &str) -> Option<u64> {
 }
 
 fn run(cmd: &mut Command, what: &str) -> Result<(), String> {
-    let status = cmd.status().map_err(|e| format!("{what}: {e}"))?;
+    // Whoever calls this may be talking a protocol over its own stdin and stdout.
+    let status = cmd
+        .stdin(Stdio::null())
+        .stdout(std::io::stderr())
+        .status()
+        .map_err(|e| format!("{what}: {e}"))?;
     if status.success() {
         Ok(())
     } else {
@@ -278,7 +297,10 @@ pub fn install(plan: &Plan) -> Result<(), String> {
     ));
     fs::create_dir(&work).map_err(|e| format!("creating {}: {e}", work.display()))?;
     let result = install_from(plan, &work);
-    let _ = fs::remove_dir_all(&work);
+    // A failed rollback can leave the only copy of the old installation here.
+    if result.is_ok() || matches!(work.join("previous").try_exists(), Ok(false)) {
+        let _ = fs::remove_dir_all(&work);
+    }
     result
 }
 
@@ -312,33 +334,120 @@ fn install_from(plan: &Plan, work: &Path) -> Result<(), String> {
             )?;
             let local = plan.home.join(".local");
             let target = local.join(dir);
-            if !target.exists() {
-                fs::rename(work.join(unpacks_to), &target)
-                    .map_err(|e| format!("moving into {}: {e}", target.display()))?;
-            }
-            link(&target.join(bin), &plan.bin_dir())
+            install_archive(work, &work.join(unpacks_to), &target, bin, &plan.bin_dir())
         }
         Method::Manual(how) => Err(format!("install it from {how}")),
     }
 }
 
+// Compare with the verified release without executing the existing compiler.
+fn matches_release(staged: &Path, installed: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let expected = fs::symlink_metadata(staged)?;
+    let actual = match fs::symlink_metadata(installed) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if expected.file_type() != actual.file_type() {
+        return Ok(false);
+    }
+    if expected.is_dir() {
+        for entry in fs::read_dir(staged)? {
+            let entry = entry?;
+            if !matches_release(&entry.path(), &installed.join(entry.file_name()))? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    if !expected.is_file() || expected.len() != actual.len() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if expected.permissions().mode() & 0o111 != actual.permissions().mode() & 0o111 {
+            return Ok(false);
+        }
+    }
+    let (mut a, mut b) = (fs::File::open(staged)?, fs::File::open(installed)?);
+    let (mut left, mut right) = ([0; 8192], [0; 8192]);
+    loop {
+        let n = a.read(&mut left)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        b.read_exact(&mut right[..n])?;
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+fn install_archive(
+    work: &Path,
+    staged: &Path,
+    target: &Path,
+    bin: &str,
+    bin_dir: &Path,
+) -> Result<(), String> {
+    if !fs::symlink_metadata(staged.join(bin)).is_ok_and(|m| m.is_file()) {
+        return Err(format!("missing program in verified archive: {bin}"));
+    }
+    let previous = work.join("previous");
+    let replace = match fs::symlink_metadata(target) {
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!("{} is not a directory", target.display()));
+        }
+        Ok(_) => {
+            if matches_release(staged, target).map_err(|e| e.to_string())? {
+                return link(&target.join(bin), bin_dir, work);
+            }
+            fs::rename(target, &previous).map_err(|e| e.to_string())?;
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.to_string()),
+    };
+    let result = fs::rename(staged, target)
+        .map_err(|e| format!("moving into {}: {e}", target.display()))
+        .and_then(|()| {
+            link(&target.join(bin), bin_dir, work).inspect_err(|_| {
+                let _ = fs::rename(target, staged);
+            })
+        });
+    if let Err(error) = &result
+        && replace
+        && let Err(e) = fs::rename(&previous, target)
+    {
+        return Err(format!(
+            "{error}. Rollback failed: {e}. Backup: {}",
+            previous.display()
+        ));
+    }
+    result
+}
+
 /// Links `program` from `bin_dir`, replacing an older link but never a real file.
 #[cfg(unix)]
-fn link(program: &Path, bin_dir: &Path) -> Result<(), String> {
+fn link(program: &Path, bin_dir: &Path, work: &Path) -> Result<(), String> {
     let name = program.file_name().ok_or("program without a name")?;
     let at = bin_dir.join(name);
     fs::create_dir_all(bin_dir).map_err(|e| e.to_string())?;
-    if let Ok(meta) = fs::symlink_metadata(&at) {
-        if !meta.file_type().is_symlink() {
-            return Err(format!("{} exists and is not a link", at.display()));
-        }
-        fs::remove_file(&at).map_err(|e| e.to_string())?;
+    if let Ok(meta) = fs::symlink_metadata(&at)
+        && !meta.file_type().is_symlink()
+    {
+        return Err(format!("{} exists and is not a link", at.display()));
     }
-    std::os::unix::fs::symlink(program, &at).map_err(|e| format!("linking {}: {e}", at.display()))
+    let pending = work.join("pending-link");
+    std::os::unix::fs::symlink(program, &pending)
+        .and_then(|()| fs::rename(&pending, &at))
+        .map_err(|e| format!("linking {}: {e}", at.display()))
 }
 
 #[cfg(not(unix))]
-fn link(_: &Path, _: &Path) -> Result<(), String> {
+fn link(_: &Path, _: &Path, _: &Path) -> Result<(), String> {
     Err("only supported on Linux".into())
 }
 

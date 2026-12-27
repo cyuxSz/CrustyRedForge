@@ -2,29 +2,22 @@
 
 //! Gate 2.5 — Automated Compiler Flag & Profile-Guided Optimization (PGO) Sweep (no raw assembly).
 //!
-//! Once a logical champion passes Gate 1 & Gate 2, Gate 2.5 evaluates safe recompilation
-//! permutations on the exact same source code and re-verifies the immutable SHA-256 oracle after
-//! every permutation:
-//! 1. `default_release`   — `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`
-//! 2. `target_cpu_native` — unlocks host AVX2 / AVX-512 / NEON safely (`-C target-cpu=native`)
-//! 3. `lto_fat_native`    — cross-module inlining (`lto = "fat"`, `panic = "abort"`, `target-cpu=native`)
-//! 4. `pgo_native`        — 2-stage Profile-Guided Optimization trained strictly on the deterministic +
-//!    adversarial corpus (`-C profile-generate` → `llvm-profdata merge` → `-C profile-use`), skipped
-//!    gracefully when `llvm-profdata` is not installed on the host.
+//! Once a champion passes Gates 1 and 2, the same source is rebuilt with one option changed at a
+//! time, so the report says what each one is worth against the default release build:
+//! `target_cpu_native`, `lto_fat`, `panic_abort` and `pgo`, which trains on the search inputs and
+//! is skipped without `llvm-profdata`. The options that win on their own are then built together
+//! as `combined`. Every build must give the exact answers of the default one.
 
-use crate::compiler::{
-    ToolchainStatus, count_compiler_warnings, probe_forge, strip_secret_env_vars,
-};
+use crate::compiler::{compiler_command, count_compiler_warnings, run_compiler};
 use crate::contract::{Backend, CandidateProposal, Language, SecurityProfile, validate_candidate};
 use crate::corpus::{Corpus, CorpusConfig};
-use crate::duel::{Duel, DuelGround};
-use crate::oracle::{BaselineOracle, EvalReport, ScoreWeights};
+use crate::duel::{Duel, DuelDetails, DuelGround, MIN_RUNS_FOR_P95, Verdict};
+use crate::oracle::{BaselineOracle, ScoreWeights};
 use crate::sandbox::{RunPolicy, SandboxedRun, sandbox_status};
 use crate::supervisor::{Limits, StdinSource, run_supervised};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +55,8 @@ pub struct Gate25VariantResult {
     /// Comparison in turns against the default build, on fresh inputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duel: Option<Duel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<DuelDetails>,
     pub output_sha256: Option<String>,
     pub notes: Option<String>,
 }
@@ -144,7 +139,7 @@ impl Gate25SweepReport {
             let rss = v
                 .peak_rss_kb
                 .map(|r| format!("{r} KB"))
-                .unwrap_or_else(|| "—".into());
+                .unwrap_or_else(|| "unavailable".into());
             let bin = v
                 .binary_bytes
                 .map(|b| format!("{b} B"))
@@ -160,7 +155,9 @@ impl Gate25SweepReport {
 }
 
 fn command_stdout(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program).args(args).output().ok()?;
+    let mut cmd = compiler_command(program);
+    cmd.args(args);
+    let out = run_compiler(cmd).ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
@@ -216,6 +213,104 @@ pub fn find_llvm_profdata() -> Option<PathBuf> {
     fallback
 }
 
+/// Build options, all off in the default release build.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BuildOptions {
+    native: bool,
+    fat_lto: bool,
+    abort: bool,
+    pgo: bool,
+}
+
+impl BuildOptions {
+    fn lto(self) -> &'static str {
+        if self.fat_lto { "fat" } else { "thin" }
+    }
+
+    fn panic_mode(self) -> &'static str {
+        if self.abort { "abort" } else { "unwind" }
+    }
+
+    fn rustflags(self, allow_unsafe: bool) -> String {
+        let mut flags = Vec::new();
+        if !allow_unsafe {
+            flags.push("-F unsafe-code");
+        }
+        if self.native {
+            flags.push("-C target-cpu=native");
+        }
+        if self.pgo {
+            flags.push("-C profile-use=merged.profdata");
+        }
+        flags.join(" ")
+    }
+
+    fn with(self, other: Self) -> Self {
+        Self {
+            native: self.native || other.native,
+            fat_lto: self.fat_lto || other.fat_lto,
+            abort: self.abort || other.abort,
+            pgo: self.pgo || other.pgo,
+        }
+    }
+}
+
+const SINGLE_OPTIONS: [(&str, BuildOptions, &str); 4] = {
+    let none = BuildOptions {
+        native: false,
+        fat_lto: false,
+        abort: false,
+        pgo: false,
+    };
+    [
+        (
+            "target_cpu_native",
+            BuildOptions {
+                native: true,
+                ..none
+            },
+            "instructions of this processor only",
+        ),
+        (
+            "lto_fat",
+            BuildOptions {
+                fat_lto: true,
+                ..none
+            },
+            "whole-program link-time optimization",
+        ),
+        (
+            "panic_abort",
+            BuildOptions {
+                abort: true,
+                ..none
+            },
+            "no unwinding code",
+        ),
+        (
+            "pgo",
+            BuildOptions { pgo: true, ..none },
+            "profile trained on the search inputs",
+        ),
+    ]
+};
+
+/// The options that won alone, together. One winner needs no second build.
+fn combination(singles: &[(BuildOptions, f64)]) -> Option<BuildOptions> {
+    let mut winners = singles.iter().filter(|(_, score)| *score > 0.0);
+    let first = winners.next()?.0;
+    let all = winners.fold(first, |all, (options, _)| all.with(*options));
+    (all != first).then_some(all)
+}
+
+struct Built {
+    binary: PathBuf,
+    work_dir: PathBuf,
+    bytes: u64,
+    compile_ms: f64,
+    warnings: u32,
+}
+
 struct FlagBuildSpec<'a> {
     crate_name: &'a str,
     lto: &'a str,
@@ -254,21 +349,14 @@ fn compile_rust_with_flags(
     let t0 = Instant::now();
     // Always use `cargo` (LLVM backend) for target-cpu=native / fat-LTO / PGO sweeps
     // so LLVM vectorization and PGO intrinsics are guaranteed active.
-    let mut cmd = Command::new("cargo");
+    let mut cmd = compiler_command("cargo");
     cmd.current_dir(work_dir)
         .args(["build", "--release"])
         .env("CARGO_TARGET_DIR", shared_target)
         .env("RUSTFLAGS", &rustflags);
-    strip_secret_env_vars(&mut cmd);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("cargo spawn failed: {e}"))?;
+    let out = run_compiler(cmd).map_err(|e| format!("cargo spawn failed: {e}"))?;
     let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let diag = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let diag = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), out.stderr);
     if !out.status.success() {
         return Err(format!("cargo build failed:\n{}", diag.trim()));
     }
@@ -289,6 +377,7 @@ fn compile_rust_with_flags(
 /// Executes the full Gate 2.5 recompilation & PGO sweep on a Rust champion source file,
 /// re-verifying the immutable SHA-256 oracle after every compiler flag permutation.
 pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String> {
+    let corpus = Corpus::for_search(&cfg.corpus)?;
     let source_code = fs::read_to_string(&cfg.source_path).map_err(|e| {
         format!(
             "failed reading Gate 2.5 target {}: {e}",
@@ -309,14 +398,11 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
     };
     validate_candidate(&prop, allow_unsafe).map_err(|e| e.to_string())?;
 
-    let _tc = ToolchainStatus::detect();
-    let _forge = probe_forge();
-    fs::create_dir_all(&cfg.workspace_dir).map_err(|e| e.to_string())?;
+    let _lock = crate::compiler::lock_workspace(&cfg.workspace_dir)?;
     let shared_target = cfg.workspace_dir.join(".shared_target");
     fs::create_dir_all(&shared_target).map_err(|e| e.to_string())?;
     let shared_target = fs::canonicalize(&shared_target).unwrap_or(shared_target);
 
-    let corpus = Corpus::generate(&cfg.corpus);
     let profdata_bin = if cfg.enable_pgo {
         find_llvm_profdata()
     } else {
@@ -350,307 +436,97 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
         cfg.bench_scale.max(1),
     )?;
 
-    let duel_ground = DuelGround::prepare(
-        &ref_bin,
+    let sweep = Sweep {
+        cfg,
+        corpus: &corpus,
+        oracle: &oracle,
+        ground: prepare_ground(cfg, &ref_bin)?,
+        source_code: &source_code,
+        shared_target: &shared_target,
+        profdata: profdata_bin.as_deref(),
+        allow_unsafe,
+    };
+
+    let default_options = BuildOptions::default();
+    let mut variants = vec![Gate25VariantResult {
+        gate1_passed: true,
+        compile_ms: ref_compile_ms,
+        median_ms: Some(oracle.baseline_telemetry.median_ms),
+        p95_ms: (cfg.bench_runs >= MIN_RUNS_FOR_P95).then_some(oracle.baseline_telemetry.p95_ms),
+        speedup_vs_default: Some(1.0),
+        peak_rss_kb: Some(oracle.baseline_telemetry.hw.peak_rss_kb).filter(|&rss| rss > 0),
+        binary_bytes: Some(ref_bytes),
+        warning_count: ref_warns,
+        output_sha256: Some(oracle.expected_sha256.clone()),
+        notes: Some("baseline release reference".into()),
+        ..sweep.blank("default_release", default_options)
+    }];
+    let mut binaries = vec![ref_bin.clone()];
+    let mut singles = Vec::new();
+    for (id, options, note) in SINGLE_OPTIONS {
+        if options.pgo && !cfg.enable_pgo {
+            continue;
+        }
+        let (variant, binary) = sweep.try_options(id, options, note);
+        singles.push((options, variant.score_delta));
+        variants.push(variant);
+        binaries.push(binary);
+    }
+    if let Some(options) = combination(&singles) {
+        let (variant, binary) =
+            sweep.try_options("combined", options, "every option that won alone");
+        variants.push(variant);
+        binaries.push(binary);
+    }
+
+    let winner = sweep.confirm_winner(&ref_bin, &mut variants, &binaries)?;
+    let winner = &variants[winner];
+    Ok(Gate25SweepReport {
+        target_name: cfg.target_name.clone(),
+        security_profile: cfg.security_profile,
+        corpus_profile: cfg.corpus.profile.as_str().into(),
+        corpus_frames: corpus.frames.len(),
+        bench_scale: cfg.bench_scale.max(1),
+        oracle_sha256: oracle.expected_sha256.clone(),
+        sandbox: sandbox_status().label.into(),
+        llvm_profdata_path: profdata_bin.as_ref().map(|p| p.display().to_string()),
+        winner_profile: Some(winner.profile_id.clone()),
+        recommended_rustflags: Some(winner.rustflags.clone()),
+        variants,
+    })
+}
+
+fn prepare_ground(cfg: &Gate25Config, reference: &Path) -> Result<DuelGround, String> {
+    DuelGround::prepare_scaled(
+        reference,
         Language::Rust,
         &cfg.corpus,
         cfg.bench_runs,
         cfg.timeout_ms,
-    )?;
-    let settle = |report: &mut EvalReport, bin: &Path| {
-        duel_ground.settle(
-            report,
-            bin,
-            bin,
-            Language::Rust,
-            !allow_unsafe,
-            &oracle.baseline_telemetry,
-            &cfg.weights,
-        )
-    };
+        cfg.bench_scale,
+    )
+}
 
-    let mut variants = Vec::with_capacity(4);
-    variants.push(Gate25VariantResult {
-        profile_id: "default_release".into(),
-        rustflags: if allow_unsafe {
-            String::new()
-        } else {
-            "-F unsafe-code".into()
-        },
-        cargo_lto: "thin".into(),
-        panic_mode: "unwind".into(),
-        gate1_passed: true,
-        skipped: false,
-        compile_ms: ref_compile_ms,
-        median_ms: Some(oracle.baseline_telemetry.median_ms),
-        p95_ms: Some(oracle.baseline_telemetry.p95_ms),
-        speedup_vs_default: Some(1.0),
-        peak_rss_kb: Some(oracle.baseline_telemetry.hw.peak_rss_kb),
-        binary_bytes: Some(ref_bytes),
-        warning_count: ref_warns,
-        score_delta: 0.0,
-        duel: None,
-        output_sha256: Some(oracle.expected_sha256.clone()),
-        notes: Some("baseline release reference".into()),
-    });
+struct Sweep<'a> {
+    cfg: &'a Gate25Config,
+    corpus: &'a Corpus,
+    oracle: &'a BaselineOracle,
+    ground: DuelGround,
+    source_code: &'a str,
+    shared_target: &'a Path,
+    profdata: Option<&'a Path>,
+    allow_unsafe: bool,
+}
 
-    // 2. & 3. Safe CPU-native & Fat-LTO permutations
-    let permutations = [
-        (
-            "target_cpu_native",
-            "rf_g25_native",
-            "thin",
-            "unwind",
-            "-C target-cpu=native",
-            "host SIMD/ISA auto-vectorization",
-        ),
-        (
-            "lto_fat_native",
-            "rf_g25_fat_native",
-            "fat",
-            "abort",
-            "-C target-cpu=native",
-            "fat LTO + panic=abort + native ISA",
-        ),
-    ];
-
-    for (pid, cname, lto, panic_m, extra_flags, note) in permutations {
-        let dir = cfg.workspace_dir.join(format!("g25_{pid}"));
-        let full_flags = if allow_unsafe {
-            extra_flags.to_string()
-        } else {
-            format!("-F unsafe-code {extra_flags}")
-        };
-        match compile_rust_with_flags(
-            &dir,
-            &shared_target,
-            &source_code,
-            &FlagBuildSpec {
-                crate_name: cname,
-                lto,
-                panic_mode: panic_m,
-                extra_rustflags: extra_flags,
-                allow_unsafe,
-            },
-        ) {
-            Ok((bin, bytes, cms, warns)) => {
-                let g1 =
-                    oracle.verify_gate1_with_policy(&bin, &corpus, Language::Rust, !allow_unsafe);
-                let mut rep = oracle.benchmark_gate2_with_quality(
-                    &bin,
-                    Some(&dir),
-                    Language::Rust,
-                    bytes,
-                    &corpus,
-                    cfg.warmup_runs,
-                    cfg.bench_runs.max(1),
-                    &cfg.weights,
-                    g1,
-                    Vec::new(),
-                    warns,
-                );
-                let duel = settle(&mut rep, &bin);
-                let spd = duel.as_ref().map(|d| d.speedup.median);
-                variants.push(Gate25VariantResult {
-                    profile_id: pid.into(),
-                    rustflags: full_flags,
-                    cargo_lto: lto.into(),
-                    panic_mode: panic_m.into(),
-                    gate1_passed: rep.gate1.passed,
-                    skipped: false,
-                    compile_ms: cms,
-                    median_ms: rep.telemetry.as_ref().map(|t| t.median_ms),
-                    p95_ms: rep.telemetry.as_ref().map(|t| t.p95_ms),
-                    speedup_vs_default: spd,
-                    peak_rss_kb: rep.telemetry.as_ref().map(|t| t.hw.peak_rss_kb),
-                    binary_bytes: Some(bytes),
-                    warning_count: warns,
-                    score_delta: rep.score_delta,
-                    duel,
-                    output_sha256: Some(rep.gate1.output_sha256),
-                    notes: rep.gate1.failure_reason.or_else(|| Some(note.into())),
-                });
-            }
-            Err(err) => {
-                variants.push(Gate25VariantResult {
-                    profile_id: pid.into(),
-                    rustflags: full_flags,
-                    cargo_lto: lto.into(),
-                    panic_mode: panic_m.into(),
-                    gate1_passed: false,
-                    skipped: false,
-                    compile_ms: 0.0,
-                    median_ms: None,
-                    p95_ms: None,
-                    speedup_vs_default: None,
-                    peak_rss_kb: None,
-                    binary_bytes: None,
-                    warning_count: 0,
-                    score_delta: -100.0,
-                    duel: None,
-                    output_sha256: None,
-                    notes: Some(err.lines().next().unwrap_or("compile failed").into()),
-                });
-            }
-        }
-    }
-
-    // 4. Optional 2-stage Profile-Guided Optimization (`pgo_native`) trained strictly on deterministic corpus
-    if let Some(profdata) = &profdata_bin {
-        let pgo_dir = cfg.workspace_dir.join("g25_pgo_native");
-        let prof_raw_dir = pgo_dir.join("pgo_raw");
-        let _ = fs::remove_dir_all(&prof_raw_dir);
-        fs::create_dir_all(&prof_raw_dir).map_err(|e| e.to_string())?;
-        let prof_raw_abs = fs::canonicalize(&prof_raw_dir).unwrap_or(prof_raw_dir);
-        let merged_path = pgo_dir.join("merged.profdata");
-
-        let gen_flags = format!(
-            "-C target-cpu=native -C profile-generate={}",
-            prof_raw_abs.display()
-        );
-        let pgo_res: Result<Gate25VariantResult, String> = (|| {
-            let (inst_bin, _, gen_ms, _) = compile_rust_with_flags(
-                &pgo_dir.join("stage1_gen"),
-                &shared_target,
-                &source_code,
-                &FlagBuildSpec {
-                    crate_name: "rf_g25_pgo_gen",
-                    lto: "thin",
-                    panic_mode: "abort",
-                    extra_rustflags: &gen_flags,
-                    allow_unsafe,
-                },
-            )?;
-            // Train strictly on the deterministic corpus, isolated like any other candidate run.
-            // The only thing opened for writing is the directory the profiles land in.
-            let train_cmd = SandboxedRun::new(&inst_bin, cfg.timeout_ms, RunPolicy::default())
-                .writable_dir(&prof_raw_abs)
-                .env("LLVM_PROFILE_FILE", prof_raw_abs.join("pgo_%p_%m.profraw"))
-                .into_command();
-            let trained = run_supervised(
-                train_cmd,
-                StdinSource::Bytes(corpus.encode_wire()),
-                false,
-                &Limits::with_timeout(cfg.timeout_ms),
-            )
-            .map_err(|e| format!("PGO training run failed: {e}"))?;
-            if !trained.status.success() {
-                return Err(format!(
-                    "PGO training binary exited with {}",
-                    trained.status
-                ));
-            }
-            // Merge `.profraw` -> `merged.profdata`
-            let mut merge_cmd = Command::new(profdata);
-            merge_cmd
-                .args(["merge", "-o"])
-                .arg(&merged_path)
-                .arg(&prof_raw_abs);
-            strip_secret_env_vars(&mut merge_cmd);
-            let merge_out = merge_cmd
-                .output()
-                .map_err(|e| format!("llvm-profdata merge failed: {e}"))?;
-            if !merge_out.status.success() || !merged_path.exists() {
-                return Err(format!(
-                    "llvm-profdata merge error: {}",
-                    String::from_utf8_lossy(&merge_out.stderr).trim()
-                ));
-            }
-            let merged_abs = fs::canonicalize(&merged_path).unwrap_or(merged_path);
-            let use_flags = format!(
-                "-C target-cpu=native -C profile-use={} -C llvm-args=-pgo-warn-missing-function",
-                merged_abs.display()
-            );
-            let (pgo_bin, bytes, use_ms, warns) = compile_rust_with_flags(
-                &pgo_dir.join("stage2_use"),
-                &shared_target,
-                &source_code,
-                &FlagBuildSpec {
-                    crate_name: "rf_g25_pgo_use",
-                    lto: "fat",
-                    panic_mode: "abort",
-                    extra_rustflags: &use_flags,
-                    allow_unsafe,
-                },
-            )?;
-            let g1 =
-                oracle.verify_gate1_with_policy(&pgo_bin, &corpus, Language::Rust, !allow_unsafe);
-            let mut rep = oracle.benchmark_gate2_with_quality(
-                &pgo_bin,
-                Some(&pgo_dir.join("stage2_use")),
-                Language::Rust,
-                bytes,
-                &corpus,
-                cfg.warmup_runs,
-                cfg.bench_runs.max(1),
-                &cfg.weights,
-                g1,
-                Vec::new(),
-                warns,
-            );
-            let duel = settle(&mut rep, &pgo_bin);
-            let spd = duel.as_ref().map(|d| d.speedup.median);
-            Ok(Gate25VariantResult {
-                profile_id: "pgo_native".into(),
-                rustflags: if allow_unsafe {
-                    "-C target-cpu=native -C profile-use=merged.profdata".into()
-                } else {
-                    "-F unsafe-code -C target-cpu=native -C profile-use=merged.profdata".into()
-                },
-                cargo_lto: "fat".into(),
-                panic_mode: "abort".into(),
-                gate1_passed: rep.gate1.passed,
-                skipped: false,
-                compile_ms: gen_ms + use_ms,
-                median_ms: rep.telemetry.as_ref().map(|t| t.median_ms),
-                p95_ms: rep.telemetry.as_ref().map(|t| t.p95_ms),
-                speedup_vs_default: spd,
-                peak_rss_kb: rep.telemetry.as_ref().map(|t| t.hw.peak_rss_kb),
-                binary_bytes: Some(bytes),
-                warning_count: warns,
-                score_delta: rep.score_delta,
-                duel,
-                output_sha256: Some(rep.gate1.output_sha256),
-                notes: rep
-                    .gate1
-                    .failure_reason
-                    .or_else(|| Some("2-stage corpus-trained PGO + fat LTO".into())),
-            })
-        })();
-
-        match pgo_res {
-            Ok(v) => variants.push(v),
-            Err(err) => variants.push(Gate25VariantResult {
-                profile_id: "pgo_native".into(),
-                rustflags: "-C target-cpu=native -C profile-use=...".into(),
-                cargo_lto: "fat".into(),
-                panic_mode: "abort".into(),
-                gate1_passed: false,
-                skipped: true,
-                compile_ms: 0.0,
-                median_ms: None,
-                p95_ms: None,
-                speedup_vs_default: None,
-                peak_rss_kb: None,
-                binary_bytes: None,
-                warning_count: 0,
-                score_delta: 0.0,
-                duel: None,
-                output_sha256: None,
-                notes: Some(format!(
-                    "PGO skipped: {}",
-                    err.split_whitespace().collect::<Vec<_>>().join(" ")
-                )),
-            }),
-        }
-    } else if cfg.enable_pgo {
-        variants.push(Gate25VariantResult {
-            profile_id: "pgo_native".into(),
-            rustflags: "-C target-cpu=native -C profile-use=...".into(),
-            cargo_lto: "fat".into(),
-            panic_mode: "abort".into(),
+impl Sweep<'_> {
+    fn blank(&self, id: &str, options: BuildOptions) -> Gate25VariantResult {
+        Gate25VariantResult {
+            profile_id: id.into(),
+            rustflags: options.rustflags(self.allow_unsafe),
+            cargo_lto: options.lto().into(),
+            panic_mode: options.panic_mode().into(),
             gate1_passed: false,
-            skipped: true,
+            skipped: false,
             compile_ms: 0.0,
             median_ms: None,
             p95_ms: None,
@@ -660,35 +536,261 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
             warning_count: 0,
             score_delta: 0.0,
             duel: None,
+            details: None,
             output_sha256: None,
-            notes: Some("llvm-profdata not installed (rustup component add llvm-tools)".into()),
-        });
+            notes: None,
+        }
     }
 
-    let winner = variants
-        .iter()
-        .filter(|v| v.gate1_passed && !v.skipped && v.score_delta > 0.0)
-        .max_by(|a, b| a.score_delta.total_cmp(&b.score_delta))
-        .or(variants.first());
+    /// The result and the binary it came from, empty when there is none.
+    fn try_options(
+        &self,
+        id: &str,
+        options: BuildOptions,
+        note: &str,
+    ) -> (Gate25VariantResult, PathBuf) {
+        let blank = self.blank(id, options);
+        match self.build(id, options) {
+            Ok(built) => {
+                let result = self.measure(blank, &built, note);
+                (result, built.binary)
+            }
+            Err(err) => {
+                let reason = err.split_whitespace().collect::<Vec<_>>().join(" ");
+                let failed = Gate25VariantResult {
+                    skipped: options.pgo,
+                    score_delta: if options.pgo { 0.0 } else { -100.0 },
+                    notes: Some(if options.pgo {
+                        format!("PGO skipped: {reason}")
+                    } else {
+                        reason
+                    }),
+                    ..blank
+                };
+                (failed, PathBuf::new())
+            }
+        }
+    }
 
-    Ok(Gate25SweepReport {
-        target_name: cfg.target_name.clone(),
-        security_profile: cfg.security_profile,
-        corpus_profile: cfg.corpus.profile.as_str().into(),
-        corpus_frames: corpus.frames.len(),
-        bench_scale: cfg.bench_scale.max(1),
-        oracle_sha256: oracle.expected_sha256,
-        sandbox: sandbox_status().label.into(),
-        llvm_profdata_path: profdata_bin.map(|p| p.display().to_string()),
-        winner_profile: winner.map(|w| w.profile_id.clone()),
-        recommended_rustflags: winner.map(|w| w.rustflags.clone()),
-        variants,
-    })
+    fn compile(
+        &self,
+        id: &str,
+        options: BuildOptions,
+        dir: PathBuf,
+        profile_flags: &str,
+    ) -> Result<Built, String> {
+        let native = if options.native {
+            "-C target-cpu=native "
+        } else {
+            ""
+        };
+        let (binary, bytes, compile_ms, warnings) = compile_rust_with_flags(
+            &dir,
+            self.shared_target,
+            self.source_code,
+            &FlagBuildSpec {
+                crate_name: &format!("rf_g25_{id}"),
+                lto: options.lto(),
+                panic_mode: options.panic_mode(),
+                extra_rustflags: &format!("{native}{profile_flags}"),
+                allow_unsafe: self.allow_unsafe,
+            },
+        )?;
+        Ok(Built {
+            binary,
+            work_dir: dir,
+            bytes,
+            compile_ms,
+            warnings,
+        })
+    }
+
+    fn build(&self, id: &str, options: BuildOptions) -> Result<Built, String> {
+        let dir = self.cfg.workspace_dir.join(format!("g25_{id}"));
+        if !options.pgo {
+            return self.compile(id, options, dir, "");
+        }
+        let profdata = self
+            .profdata
+            .ok_or("llvm-profdata not installed (rustup component add llvm-tools)")?;
+        let raw = dir.join("pgo_raw");
+        let _ = fs::remove_dir_all(&raw);
+        fs::create_dir_all(&raw).map_err(|e| e.to_string())?;
+        let raw = fs::canonicalize(&raw).unwrap_or(raw);
+        let merged = dir.join("merged.profdata");
+
+        let trainer = self.compile(
+            &format!("{id}_gen"),
+            options,
+            dir.join("stage1_gen"),
+            &format!("-C profile-generate={}", raw.display()),
+        )?;
+        // Isolated like any other candidate run. The only thing opened for writing is the
+        // directory the profiles land in.
+        let train_cmd =
+            SandboxedRun::new(&trainer.binary, self.cfg.timeout_ms, RunPolicy::default())
+                .writable_dir(&raw)
+                .env("LLVM_PROFILE_FILE", raw.join("pgo_%p_%m.profraw"))
+                .into_command();
+        let trained = run_supervised(
+            train_cmd,
+            StdinSource::Bytes(self.oracle.gate1_wire.clone()),
+            false,
+            &Limits::with_timeout(self.cfg.timeout_ms),
+        )
+        .map_err(|e| format!("PGO training run failed: {e}"))?;
+        if !trained.status.success() {
+            return Err(format!(
+                "PGO training binary exited with {}",
+                trained.status
+            ));
+        }
+        let mut merge_cmd = compiler_command(profdata);
+        merge_cmd.args(["merge", "-o"]).arg(&merged).arg(&raw);
+        let merge =
+            run_compiler(merge_cmd).map_err(|e| format!("llvm-profdata merge failed: {e}"))?;
+        if !merge.status.success() || !merged.exists() {
+            return Err(format!(
+                "llvm-profdata merge error: {}",
+                merge.stderr.trim()
+            ));
+        }
+        let merged = fs::canonicalize(&merged).unwrap_or(merged);
+        let built = self.compile(
+            id,
+            options,
+            dir.join("stage2_use"),
+            &format!(
+                "-C profile-use={} -C llvm-args=-pgo-warn-missing-function",
+                merged.display()
+            ),
+        )?;
+        Ok(Built {
+            compile_ms: trainer.compile_ms + built.compile_ms,
+            ..built
+        })
+    }
+
+    fn measure(
+        &self,
+        blank: Gate25VariantResult,
+        built: &Built,
+        note: &str,
+    ) -> Gate25VariantResult {
+        let strict = !self.allow_unsafe;
+        let gate1 = self.oracle.verify_gate1_with_policy(
+            &built.binary,
+            self.corpus,
+            Language::Rust,
+            strict,
+        );
+        let mut report = self.oracle.benchmark_gate2_with_quality(
+            &built.binary,
+            Some(&built.work_dir),
+            Language::Rust,
+            built.bytes,
+            self.corpus,
+            self.cfg.warmup_runs,
+            self.cfg.bench_runs.max(1),
+            &self.cfg.weights,
+            gate1,
+            Vec::new(),
+            built.warnings,
+        );
+        let settled = self.ground.settle_with_details(
+            &mut report,
+            &built.binary,
+            &built.binary,
+            Language::Rust,
+            strict,
+            &self.oracle.baseline_telemetry,
+            &self.cfg.weights,
+        );
+        let (duel, details) = settled.unzip();
+        let telemetry = report.telemetry.as_ref();
+        Gate25VariantResult {
+            gate1_passed: report.gate1.passed,
+            compile_ms: built.compile_ms,
+            median_ms: telemetry.map(|t| t.median_ms),
+            p95_ms: telemetry
+                .map(|t| t.p95_ms)
+                .filter(|_| self.cfg.bench_runs >= MIN_RUNS_FOR_P95),
+            speedup_vs_default: duel.as_ref().map(|d: &Duel| d.speedup.median),
+            peak_rss_kb: telemetry.map(|t| t.hw.peak_rss_kb).filter(|&rss| rss > 0),
+            binary_bytes: Some(built.bytes),
+            warning_count: built.warnings,
+            score_delta: report.score_delta,
+            duel,
+            details,
+            output_sha256: Some(report.gate1.output_sha256),
+            notes: report.gate1.failure_reason.or_else(|| Some(note.into())),
+            ..blank
+        }
+    }
+
+    /// Index of the winner. The best of several may have been lucky, so it repeats its duel on
+    /// other inputs; if the gain does not hold the next one gets the chance, and the default build
+    /// wins when none does.
+    fn confirm_winner(
+        &self,
+        reference: &Path,
+        variants: &mut [Gate25VariantResult],
+        binaries: &[PathBuf],
+    ) -> Result<usize, String> {
+        let mut order: Vec<usize> = (1..variants.len())
+            .filter(|&i| variants[i].gate1_passed && variants[i].score_delta > 0.0)
+            .collect();
+        order.sort_by(|&a, &b| variants[b].score_delta.total_cmp(&variants[a].score_delta));
+        if order.is_empty() {
+            return Ok(0);
+        }
+        let ground = prepare_ground(self.cfg, reference)?;
+        for i in order {
+            let failure = match ground.duel(
+                &binaries[i],
+                &binaries[i],
+                Language::Rust,
+                !self.allow_unsafe,
+            ) {
+                Ok(duel) if confirms(&variants[i], &duel) => return Ok(i),
+                Ok(duel) => format!("the gain did not repeat in a second duel ({duel})"),
+                Err(reason) => {
+                    variants[i].gate1_passed = false;
+                    reason
+                }
+            };
+            variants[i].score_delta = variants[i].score_delta.min(0.0);
+            variants[i].notes = Some(failure);
+        }
+        Ok(0)
+    }
+}
+
+/// Whether a second duel supports a win: as fast again if speed was the reason, and not slower if
+/// it won by memory or size.
+fn confirms(variant: &Gate25VariantResult, again: &Duel) -> bool {
+    match &variant.duel {
+        Some(first) if first.verdict == Verdict::Faster => again.verdict == Verdict::Faster,
+        _ => again.verdict != Verdict::Slower,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_options_that_win_alone_are_combined() {
+        let [native, lto, abort, pgo] = SINGLE_OPTIONS.map(|(_, options, _)| options);
+        let both = combination(&[(native, 5.0), (lto, -1.0), (abort, 0.0), (pgo, 2.0)]).unwrap();
+        assert!(both.native && both.pgo && !both.fat_lto && !both.abort);
+        assert_eq!(combination(&[(native, 5.0), (lto, 0.0)]), None);
+        assert_eq!(combination(&[(native, 0.0)]), None);
+        assert_eq!(
+            both.rustflags(false),
+            "-F unsafe-code -C target-cpu=native -C profile-use=merged.profdata"
+        );
+    }
 
     #[test]
     fn llvm_major_is_read_from_rustc_and_from_profdata() {
@@ -734,36 +836,35 @@ mod tests {
         .expect("Gate 2.5 sweep must succeed");
 
         assert!(report.variants.len() >= 3);
-        let default_v = report
-            .variants
-            .iter()
-            .find(|v| v.profile_id == "default_release")
-            .unwrap();
-        let native_v = report
-            .variants
-            .iter()
-            .find(|v| v.profile_id == "target_cpu_native")
-            .unwrap();
-        let fat_v = report
-            .variants
-            .iter()
-            .find(|v| v.profile_id == "lto_fat_native")
-            .unwrap();
-        assert!(default_v.gate1_passed);
-        assert!(native_v.gate1_passed);
-        assert!(fat_v.gate1_passed);
+        for id in [
+            "default_release",
+            "target_cpu_native",
+            "lto_fat",
+            "panic_abort",
+        ] {
+            let variant = report.variants.iter().find(|v| v.profile_id == id).unwrap();
+            assert!(variant.gate1_passed, "{id}: {:?}", variant.notes);
+            assert_eq!(
+                variant.output_sha256.as_deref(),
+                Some(report.oracle_sha256.as_str())
+            );
+        }
+        let lto = &report.variants[2];
         assert_eq!(
-            native_v.output_sha256.as_deref(),
-            Some(report.oracle_sha256.as_str())
+            (lto.cargo_lto.as_str(), lto.panic_mode.as_str()),
+            ("fat", "unwind")
         );
-        assert_eq!(
-            fat_v.output_sha256.as_deref(),
-            Some(report.oracle_sha256.as_str())
-        );
+        assert!(!lto.rustflags.contains("native"), "one option at a time");
+        let details = lto.details.as_ref().unwrap();
+        assert!(details.baseline_ms > 0.0 && details.candidate_ms > 0.0);
+        if cfg!(target_os = "linux") && Path::new("/usr/bin/time").is_file() {
+            let memory = details.peak_memory_kb.as_ref().unwrap();
+            assert!(memory.candidate.low > 0 && memory.candidate.low <= memory.candidate.high);
+        }
         // With the toolchain's own `llvm-tools` there is no excuse for skipping PGO.
         if find_llvm_profdata().is_some_and(|p| p.is_absolute()) {
             assert_eq!(report.failures(), Vec::<String>::new());
-            assert_eq!(report.variants.len(), 4);
+            assert!(report.variants.iter().any(|v| v.profile_id == "pgo"));
         }
         assert!(
             report

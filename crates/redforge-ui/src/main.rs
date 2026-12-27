@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod arena_tab;
+
 use eframe::egui::{
     self, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, RichText, Stroke,
 };
@@ -7,6 +9,7 @@ use redforge_core::compiler::{ToolchainStatus, clean_workspace};
 use redforge_core::contract::Language;
 use redforge_core::corpus::{CorpusConfig, CorpusProfile};
 use redforge_core::oracle::ScoreWeights;
+use redforge_core::sandbox::sandbox_status;
 use redforge_evolve::ai_client::AiConfig;
 use redforge_evolve::loop_engine::{
     EvaluatedCandidate, GenerationSummary, LoopConfig, LoopOutcome, OutputLanguage, ProgressEvent,
@@ -44,8 +47,10 @@ const DEFAULT_CHAMPION_PLACEHOLDER: &str =
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum ActiveTab {
     Cycle,
+    Arena,
     Memory,
     ChampionCode,
+    Compilers,
 }
 
 struct RedforgeApp {
@@ -64,6 +69,7 @@ struct RedforgeApp {
     running: bool,
     cancel_flag: Arc<AtomicBool>,
     tab: ActiveTab,
+    arena: arena_tab::ArenaState,
     rx: Option<Receiver<ProgressEvent>>,
     status_line: String,
     live_oracle_line: Option<String>,
@@ -100,6 +106,7 @@ impl RedforgeApp {
             running: false,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             tab: ActiveTab::Cycle,
+            arena: arena_tab::ArenaState::default(),
             rx: None,
             status_line: "IDLE — ready to establish bit-exact SHA-256 oracle.".into(),
             live_oracle_line: None,
@@ -116,7 +123,7 @@ impl RedforgeApp {
     }
 
     fn trigger_run(&mut self, ctx: &egui::Context) {
-        if self.running {
+        if self.running || self.arena.running() {
             return;
         }
         self.running = true;
@@ -321,6 +328,7 @@ fn apply_blood_theme(ctx: &egui::Context) {
 impl eframe::App for RedforgeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
+        self.arena.drain();
         if self.running {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
@@ -348,12 +356,13 @@ impl eframe::App for RedforgeApp {
                             RichText::new(concat!(
                                 "v",
                                 env!("CARGO_PKG_VERSION"),
-                                " · RUST ⇄ BLOOD ⇄ ZIG ⇄ C · P1..Pn"
+                                " · ANY LANGUAGE · P1..Pn"
                             ))
                             .font(FontId::new(11.5, FontFamily::Monospace))
                             .color(TEXT_MUTED),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            badge(ui, "GO", self.toolchain.go_available);
                             badge(ui, "RATTLE", self.toolchain.rattle_available);
                             badge(
                                 ui,
@@ -482,7 +491,7 @@ impl eframe::App for RedforgeApp {
                             .fill(SURFACE_CARD)
                             .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
                             .corner_radius(CornerRadius::same(2));
-                            if ui.add_enabled(!self.running, clean_btn).clicked() {
+                            if ui.add_enabled(!self.running && !self.arena.running(), clean_btn).clicked() {
                                 let rep = clean_workspace(std::path::Path::new(".redforge_tmp"), true);
                                 let mb = (rep.reclaimed_bytes as f64) / (1024.0 * 1024.0);
                                 self.status_line = format!(
@@ -501,7 +510,7 @@ impl eframe::App for RedforgeApp {
                             )
                             .fill(BLOOD_CRIMSON)
                             .corner_radius(CornerRadius::same(2));
-                            if ui.add_enabled(!self.running, btn).clicked() {
+                            if ui.add_enabled(!self.running && !self.arena.running(), btn).clicked() {
                                 self.trigger_run(ctx);
                             }
                             if self.running {
@@ -543,6 +552,9 @@ impl eframe::App for RedforgeApp {
                         tab_btn(ui, "CYCLE STAGE", self.tab == ActiveTab::Cycle, || {
                             self.tab = ActiveTab::Cycle
                         });
+                        tab_btn(ui, "ARENA", self.tab == ActiveTab::Arena, || {
+                            self.tab = ActiveTab::Arena
+                        });
                         tab_btn(
                             ui,
                             &format!("MEMORY ({})", self.rules.len()),
@@ -555,14 +567,19 @@ impl eframe::App for RedforgeApp {
                             self.tab == ActiveTab::ChampionCode,
                             || self.tab = ActiveTab::ChampionCode,
                         );
+                        tab_btn(ui, "COMPILERS", self.tab == ActiveTab::Compilers, || {
+                            self.tab = ActiveTab::Compilers
+                        });
                     });
 
                     ui.add_space(12.0);
 
                     egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
                         ActiveTab::Cycle => self.render_cycle_tab(ui),
+                        ActiveTab::Arena => self.render_arena_tab(ui),
                         ActiveTab::Memory => self.render_memory_tab(ui),
                         ActiveTab::ChampionCode => self.render_code_tab(ui),
+                        ActiveTab::Compilers => self.render_compilers_tab(ui),
                     });
                 });
             });
@@ -578,6 +595,19 @@ impl RedforgeApp {
                         .font(FontId::monospace(11.0))
                         .color(TEXT_MUTED),
                 );
+                if let Some(out) = &self.outcome {
+                    let confirmed = match &out.confirmation {
+                        Some(duel) => format!("CHAMPION CONFIRMED ON UNSEEN INPUTS: {duel} (95%)"),
+                        None => "NO GAIN BEYOND THE NOISE: the original stays".to_string(),
+                    };
+                    for text in std::iter::once(&confirmed).chain(&out.discarded_finalists) {
+                        ui.label(
+                            RichText::new(text)
+                                .font(FontId::monospace(11.0))
+                                .color(TEXT_PRIMARY),
+                        );
+                    }
+                }
                 if let Some(out) = &self.outcome
                     && out.token_usage.total_tokens() > 0
                 {
@@ -1147,11 +1177,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 700.0])
             .with_min_inner_size([720.0, 500.0])
-            .with_title(concat!(
-                "CRUSTYREDFORGE v",
-                env!("CARGO_PKG_VERSION"),
-                " — Rust ⇄ Blood"
-            )),
+            .with_title(concat!("CRUSTYREDFORGE v", env!("CARGO_PKG_VERSION"))),
         ..Default::default()
     };
     eframe::run_native(

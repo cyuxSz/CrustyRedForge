@@ -26,7 +26,7 @@
 </div>
 
 - **不可变逐位验证器（Gate 1）与环境密钥隔离：** 基于二进制帧 ABI（[`contracts/abi_spec.md`](../../contracts/abi_spec.md)）与对抗测试集锁定 SHA-256，所有候选进程强制 `env_clear()` + `bwrap --clearenv`，编译器调用自动剥离 API 密钥环境变量。
-- **可插拔 `LanguageAdapter` 与两阶段安全验证：** 支持 **Rust**（`Forge`/`LLVM`、`-F unsafe-code`）、**Blood `v0.0.23`**（`caps: [.Stdio]` 编译器沙箱、`blood profile --alloc --heap-live` 与 `v1/ws` 缓存 GC）、**Zig `0.14.0`**（`ReleaseSafe → ReleaseFast`）、**C17 / C++20**（`ASan+UBSan → -O3`）和 **Rattle**（`strict` 强制 `rattle-proved`）。链式自举优化使 `review_ingest.rs` 提速 **7.93×**、`compiler.rs` 提速 **7.16×**（均在安全 Rust 中超越 C17 `-O3`）。
+- **可插拔 `LanguageAdapter` 与两阶段安全验证：** 支持 **Rust**（`Forge`/`LLVM`、`-F unsafe-code`）、**Blood `v0.0.24`**（`caps: [.Stdio]` 编译器沙箱、`blood profile --alloc --heap-live` 与 `v1/ws` 缓存 GC）、**Zig `0.14.0`**（`ReleaseSafe → ReleaseFast`）、**C17 / C++20**（`ASan+UBSan → -O3`）和 **Rattle**（`strict` 强制 `rattle-proved`）。链式自举优化使 `review_ingest.rs` 提速 **7.93×**、`compiler.rs` 提速 **7.16×**（均在安全 Rust 中超越 C17 `-O3`）。
 - **多语言差分竞技场与 CodeRabbit 评审学习（`redforge arena` / `ingest-reviews`）：** 对比延迟、加速比、Peak RSS、`blood profile` 与 `speedup / 1k tokens`，并自动将 PR/CodeRabbit 评审规则脱敏写入 SQLite。
 - **MCP 服务器（8 个工具）与原生 GPU 界面：** `redforge mcp`（新增 `redforge_ingest_reviews`）与 `redforge-ui`（`egui`）。
 

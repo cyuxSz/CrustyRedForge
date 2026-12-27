@@ -1,5 +1,69 @@
 # Changelog
 
+## Unreleased
+- Search corpora cover byte, length, integer, line ending and UTF-8 boundaries within the existing frame budget. Duels exclude search inputs and incompatible generated boundaries have a deterministic fallback.
+- Gate 1 reduces and replays stateful counterexamples under time, execution and output limits, preserving single-frame hex and storing sequences separately in JSON and SQLite.
+- Divergence feedback reports zero-based frame and payload or header offsets plus validated hexadecimal bytes or end-of-stream markers.
+- MCP advertises tool annotations and marks execution errors with `isError` while returning candidate rejections as ordinary results.
+- An explicit dry run selects built-in examples even when a batch file is supplied.
+- C and C++ reject restricted identifiers even as pointers and limit includes to listed standard headers.
+- Rust rejects macro substitutions that hide paths, invocations or attributes, sensitive macro arguments and external crate declarations.
+- Zig rejects all of `std.posix` and escaped identifiers that could hide module names.
+- C, C++, Rust and Zig reject checks for review or benchmark build settings.
+- Repair prompts use failure metadata or up to 4 KiB of redacted compiler diagnostics. Candidate text is labelled and bounded locally.
+- Compilers and profile merges have a 120-second deadline and output caps. Linux applies 4 GiB data and file limits with `prlimit` when available.
+- Unix supervision terminates process groups on interruption, timeout, excess output or lingering pipes.
+- Inside bubblewrap, a fork probe controls whether a 512-task limit applies.
+- Inside bubblewrap a run has no capabilities even under root, no access to the terminal of the caller and no room to leave files in `/dev`. Files kept in memory are limited to 1 MiB each.
+- `clean` and MCP check workspace ownership before removing builds, including `g25_*` directories. A folder that already held files is never marked as ours.
+- `setup blood` installs Blood 0.0.24.
+- The arena repeats the duel of its leader on other inputs before naming a winner, like `evolve` and `sweep`.
+- No language may use threads, so elapsed times compare the same thing. Rust already refused them; now C, C++, Zig and Go do too.
+- C, C++ and Zig make their checked and optimized builds at the same time.
+- Timed inputs stay in one file instead of also in memory, and JavaScript writes each job once.
+- `evaluate` and its MCP tool settle the result with a duel on new inputs, and report the digest of the original's code next to the digest of its answers.
+- The command line and MCP share their defaults: 3 generations, 7 timed runs and the standard corpus. MCP accepts `timeout_ms`, `beam_width`, `bench_runs`, `max_repairs` and `corpus_profile` where they apply.
+- MCP measures the original again when the mode, compiler or options change, and after a clean.
+- Missing instruction counters count as unchanged instead of repeating the time gain, so scores drop on machines without `perf`.
+- Reports leave the 95th percentile out with fewer than 20 runs.
+- The Blood cache of a workspace inside a repository moves from the shared temporary folder to the cache of the account.
+- CI pins its actions and Rust version, and fails if a compiler or the isolation its tests need is missing.
+- Memory and counters come from lines with a random tag, so a candidate cannot print its own, and both kinds of cores are added on hybrid processors.
+- Duels time the requested scale when it fits, measure memory three times on each side and report both absolute times.
+- With eight or more user examples, one of every four is kept for the duel.
+- When several candidates compete, the best repeats its duel on other inputs before it wins.
+- `sweep` tries one build option at a time and then combines the ones that win alone. The profiles are now `target_cpu_native`, `lto_fat`, `panic_abort`, `pgo` and `combined`.
+- Misspelled options are refused with the valid values, and `--entry` accepts Windows drive letters.
+- `evaluate` exits with an error when the candidate fails, and so does any report that cannot be written.
+- An evolution says how it ended: improved, no improvement, output language not met or cancelled. The original is never exported as a champion.
+- Two runs cannot share a work directory at the same time, `sweep` included, and `clean` keeps the folders of runs that are still going.
+- The model only receives the rules of the languages it may answer in.
+- JavaScript runs name no winner when timed inputs repeat, drop invented inputs that only make the original fail, and compare exceptions during warm-up.
+- Known failures are ordered by when they last happened and include those learned from reviews.
+- `setup` compares an existing Zig or Go folder with the verified release and replaces it if it differs.
+- Windows peak memory measurement clears the environment of both PowerShell and the measured process.
+- Strict model and batch runs require working bubblewrap unless explicitly allowed with `--allow-unsandboxed` or MCP `allow_unsandboxed: true`.
+- MCP measurements report `sandbox` and `sandbox_warning`, including on errors.
+- Scaled benchmarks and duels generate distinct frames and preserve the size and share of custom examples.
+- JSON batches reject duplicate candidate IDs, and each build has its own directory and binary name.
+- Only duel winners can verify optimization rules. Earlier records, imported advice and manual MCP entries remain available as hints.
+- Custom corpora report the number of examples and stop before compilation on missing, empty or unreadable input. Evaluation and MCP accept a corpus directory.
+- Arena reports include failed requests and their reasons so `--require-all` catches missing results.
+- `run_arena_cancellable` tells its progress entry by entry and can be stopped: it keeps what it measured and names no winner.
+- Missing peak RSS contributes zero gain and is marked unavailable. Failed runs supply no memory measurement.
+- Evolution compares all distinct finalists by confirmed score, using the lower confidence bound for time-only searches.
+- Model generation requires a nonblank `REDFORGE_API_KEY`. Use `--dry-run` for offline examples. MCP keeps them as its default and now says so in every result.
+- **Results you can trust:** a finalist has to beat the original in a duel, in turns and on fresh inputs, and every speedup comes with its 95% interval. The compiler flag sweep is settled the same way. A program does not win against itself.
+- **Isolation by need:** inside `bwrap` a candidate starts from an empty root and sees only the system libraries, its program and its input. `blood profile` runs under the same rules on a private copy of the package. A run can no longer read home folders, the project or `/etc`.
+- **Modules:** the core has no network, database or model. `ai` and `js` are optional features of the CLI.
+- **`redforge modules` and `redforge setup`:** say which compilers are missing and install them from their official source, checked by SHA-256, only after a yes.
+- **Go** as a language, and **JavaScript** as an experimental module (`redforge js`).
+- **MCP:** `redforge_modules`, `redforge_setup` and `redforge_compare_javascript`; the arena declares `bench_runs`. An installer can no longer write into the protocol's output.
+- **App:** an arena tab with the margin of error of every duel, a tab with the state of the compilers, and the champion's confirmation after each cycle.
+- **Fixes:** a process left holding a pipe is reported as such instead of as a missed deadline, and the output of a candidate has a limit.
+- **Documentation:** the arena tables are written from a measured report, and a test fails if they differ. Go is now in the table and in the CI arena.
+- **CI:** every test, the app included, runs on each pull request.
+
 ## v1.6.0
 - **Gate 2.5 — Automated Compiler Flag & 2-Stage PGO Recompilation Sweep (`gate25.rs`, `redforge sweep`, MCP tool #9 `redforge_gate25_sweep`):**
   - Evaluates safe recompilation permutations on any winning Rust champion without raw `asm!`: `default_release`, `target_cpu_native` (`-C target-cpu=native`), `lto_fat_native` (`lto="fat"`, `panic="abort"`, `-C target-cpu=native`), and 2-stage corpus-trained `pgo_native` (`-C profile-generate` → `llvm-profdata merge` → `-C profile-use` with `env_clear()` training), re-verifying **100% Bit-Exact SHA-256** after every permutation.

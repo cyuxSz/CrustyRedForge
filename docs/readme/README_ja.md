@@ -26,7 +26,7 @@
 </div>
 
 - **不変ビット完全一致オラクル（Gate 1）+ 環境変数・シークレット隔離：** バイナリフレーム ABI（[`contracts/abi_spec.md`](../../contracts/abi_spec.md)）で SHA-256 を固定し、すべての候補実行に `env_clear()` + `bwrap --clearenv`、コンパイラ実行に秘密変数除去を適用します。
-- **プラグイン式 `LanguageAdapter` + 2段階安全検証：** **Rust**（`Forge`/`LLVM`、`-F unsafe-code`）、**Blood `v0.0.23`**（`caps: [.Stdio]` コンパイラ隔離、`blood profile --alloc --heap-live`、`v1/ws` キャッシュ GC）、**Zig `0.14.0`**（`ReleaseSafe → ReleaseFast`）、**C17 / C++20**（`ASan+UBSan → -O3`）、**Rattle**（`rattle-proved` 必須）に対応。連鎖ドッグフーディングにより安全な Rust で `review_ingest.rs` **7.93×**、`compiler.rs` **7.16×**（いずれも C17 `-O3` 超え）を達成しました。
+- **プラグイン式 `LanguageAdapter` + 2段階安全検証：** **Rust**（`Forge`/`LLVM`、`-F unsafe-code`）、**Blood `v0.0.24`**（`caps: [.Stdio]` コンパイラ隔離、`blood profile --alloc --heap-live`、`v1/ws` キャッシュ GC）、**Zig `0.14.0`**（`ReleaseSafe → ReleaseFast`）、**C17 / C++20**（`ASan+UBSan → -O3`）、**Rattle**（`rattle-proved` 必須）に対応。連鎖ドッグフーディングにより安全な Rust で `review_ingest.rs` **7.93×**、`compiler.rs` **7.16×**（いずれも C17 `-O3` 超え）を達成しました。
 - **多言語差分アリーナ & CodeRabbit レビュー学習（`redforge arena` / `ingest-reviews`）：** 同一 SHA-256 オラクルで性能と `speedup / 1k tokens` を比較し、PR/CodeRabbit レビューを匿名化して SQLite に蓄積します。
 - **MCP サーバー（8 ツール）& ネイティブ GPU UI：** `redforge mcp`（`redforge_ingest_reviews` 対応）および `redforge-ui`（`egui`）。
 

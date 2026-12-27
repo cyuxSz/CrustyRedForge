@@ -14,12 +14,13 @@ use crate::contract::{
     validate_candidate, validate_repair_identity,
 };
 use crate::corpus::{Corpus, CorpusConfig};
-use crate::duel::{Duel, DuelGround, Verdict, rss_differs};
-use crate::oracle::{BaselineOracle, ScoreWeights, Telemetry};
+use crate::duel::{Duel, DuelGround, MIN_RUNS_FOR_P95, Verdict, rss_differs};
+use crate::oracle::{BaselineOracle, EvalReport, ScoreWeights, Telemetry};
 use crate::proposer::{Challenge, Proposer, Repair, RunTokenTracker, TokenUsage};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArenaConfig {
@@ -77,6 +78,7 @@ pub struct ArenaReport {
     pub corpus_frames: usize,
     pub bench_scale: usize,
     pub baseline_language: Language,
+    /// Of the answers of the original, not of its code.
     pub baseline_sha256: String,
     pub baseline_ms: f64,
     pub baseline_rss_kb: u64,
@@ -150,6 +152,11 @@ impl ArenaReport {
             .collect()
     }
 
+    /// Whether somebody was left without a final result because the arena was stopped.
+    pub fn was_stopped(&self) -> bool {
+        any_cancelled(&self.entries)
+    }
+
     /// Renders a reproducible Markdown comparison table (latency, RSS, binary, tokens, safety).
     pub fn to_markdown(&self) -> String {
         let mut md = String::new();
@@ -162,11 +169,11 @@ impl ArenaReport {
             self.bench_scale
         ));
         md.push_str(&format!(
-            "- **Oracle SHA-256:** `{}`\n- **Baseline ({}):** `{:.3} ms` · `{} KB` RSS · `{} B`\n- **Sandbox:** `{}`\n\n",
+            "- **Oracle SHA-256:** `{}`\n- **Baseline ({}):** `{:.3} ms` · `{}` RSS · `{} B`\n- **Sandbox:** `{}`\n\n",
             &self.baseline_sha256[..16.min(self.baseline_sha256.len())],
             self.baseline_language.as_str(),
             self.baseline_ms,
-            self.baseline_rss_kb,
+            if self.baseline_rss_kb == 0 { "unavailable".into() } else { format!("{} KB", self.baseline_rss_kb) },
             self.baseline_bytes,
             self.toolchain.sandbox
         ));
@@ -196,7 +203,7 @@ impl ArenaReport {
             let rss = e
                 .peak_rss_kb
                 .map(|r| format!("{r} KB"))
-                .unwrap_or_else(|| "—".into());
+                .unwrap_or_else(|| "unavailable".into());
             let bin = e
                 .binary_bytes
                 .map(|b| format!("{b} B"))
@@ -223,9 +230,14 @@ impl ArenaReport {
                 e.score_delta
             ));
         }
-        let name = |id: &Option<String>| id.as_deref().unwrap_or("the original").to_string();
+        let nobody = if self.was_stopped() {
+            "none, the arena was stopped"
+        } else {
+            "the original"
+        };
+        let name = |id: &Option<String>| id.as_deref().unwrap_or(nobody).to_string();
         md.push_str(&format!(
-            "\n- **Winner:** `{}`\n- **Best by goal:** time `{}` · memory `{}` · size `{}`\n",
+            "\n- **Winner:** `{}`\n- **Best by goal:** time `{}` · memory `{}` · size `{}`\n- Duels are decided by the time of the whole process, startup included.\n",
             name(&self.winner_id),
             name(&self.best_by_goal.time),
             name(&self.best_by_goal.memory),
@@ -249,6 +261,63 @@ impl ArenaReport {
     }
 }
 
+/// What the arena is doing, for whoever shows it live.
+#[derive(Debug, Clone)]
+pub enum ArenaProgress {
+    /// The original is measured; `total` entries will follow.
+    Started { total: usize },
+    /// An entry is being compiled, verified and measured.
+    EntryStarted {
+        id: String,
+        language: Language,
+        backend: Backend,
+    },
+    /// An entry has its final result; `done` of them do by now.
+    EntryFinished {
+        done: usize,
+        total: usize,
+        entry: Box<ArenaEntry>,
+    },
+}
+
+fn any_cancelled(entries: &[ArenaEntry]) -> bool {
+    entries
+        .iter()
+        .any(|e| e.error.as_deref() == Some(CANCELLED))
+}
+
+/// Why an entry has no result after the arena was stopped.
+pub const CANCELLED: &str = "cancelled before its result was final";
+
+fn failed_entry(id: String, language: Language, backend: Backend, reason: String) -> ArenaEntry {
+    ArenaEntry {
+        id,
+        language,
+        backend,
+        compiler_used: "unavailable".into(),
+        safety_guarantee: "unverified".into(),
+        strategy: String::new(),
+        gate1_passed: false,
+        repair_attempts: 0,
+        compile_ms: 0.0,
+        median_ms: None,
+        p95_ms: None,
+        jitter_pct: None,
+        speedup: None,
+        peak_rss_kb: None,
+        binary_bytes: None,
+        warning_count: 0,
+        score_delta: -100.0,
+        duel: None,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        repair_tokens: 0,
+        speedup_per_1k_tokens: None,
+        blood_profile_summary: None,
+        error: Some(reason),
+    }
+}
+
 /// Runs a multi-language empirical benchmark & tokenomics arena against a single immutable baseline oracle.
 ///
 /// Candidates come from `source_files`, else from `candidates_file` (a JSON batch), else from
@@ -260,8 +329,78 @@ pub fn run_arena(
     candidates_file: Option<&Path>,
     proposer: Option<&dyn Proposer>,
 ) -> Result<ArenaReport, String> {
+    run_arena_with_policy(cfg, source_files, candidates_file, proposer, false)
+}
+
+/// [`run_arena`] that, when `allow_unsandboxed`, runs generated code in strict mode even if the
+/// host cannot isolate it.
+pub fn run_arena_with_policy(
+    cfg: &ArenaConfig,
+    source_files: &[(Language, Option<Backend>, PathBuf)],
+    candidates_file: Option<&Path>,
+    proposer: Option<&dyn Proposer>,
+    allow_unsandboxed: bool,
+) -> Result<ArenaReport, String> {
+    let never = AtomicBool::new(false);
+    run_arena_live(
+        cfg,
+        source_files,
+        candidates_file,
+        proposer,
+        allow_unsandboxed,
+        &never,
+        |_| {},
+    )
+}
+
+/// [`run_arena`] that tells `on_progress` what it is doing and stops soon after `cancel` is set.
+///
+/// The step in progress is finished first. A stopped arena keeps what it measured, marks the rest
+/// as [`CANCELLED`] and names no winner, because not everybody took part.
+pub fn run_arena_cancellable(
+    cfg: &ArenaConfig,
+    source_files: &[(Language, Option<Backend>, PathBuf)],
+    candidates_file: Option<&Path>,
+    proposer: Option<&dyn Proposer>,
+    cancel: &AtomicBool,
+    on_progress: impl Fn(ArenaProgress),
+) -> Result<ArenaReport, String> {
+    run_arena_live(
+        cfg,
+        source_files,
+        candidates_file,
+        proposer,
+        false,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Everything [`run_arena_with_policy`] and [`run_arena_cancellable`] offer, together.
+pub fn run_arena_live(
+    cfg: &ArenaConfig,
+    source_files: &[(Language, Option<Backend>, PathBuf)],
+    candidates_file: Option<&Path>,
+    proposer: Option<&dyn Proposer>,
+    allow_unsandboxed: bool,
+    cancel: &AtomicBool,
+    on_progress: impl Fn(ArenaProgress),
+) -> Result<ArenaReport, String> {
+    let isolation = crate::sandbox::sandbox_status()
+        .require_for_candidate(cfg.security_profile, allow_unsandboxed);
+    // Explicit entries are trusted, but a replacement from a repair turn is model code.
+    let proposer = if source_files.is_empty() {
+        if candidates_file.is_some() || proposer.is_some() {
+            isolation?;
+        }
+        proposer
+    } else {
+        proposer.filter(|_| isolation.is_ok())
+    };
+    let cancelled = || cancel.load(Ordering::Relaxed);
+    let _lock = crate::compiler::lock_workspace(&cfg.workspace_dir)?;
+    let corpus = Corpus::for_search(&cfg.corpus)?;
     let tc = ToolchainStatus::detect();
-    fs::create_dir_all(&cfg.workspace_dir).map_err(|e| e.to_string())?;
     let baseline_code = fs::read_to_string(&cfg.baseline_source).map_err(|e| {
         format!(
             "failed reading baseline {}: {e}",
@@ -269,7 +408,6 @@ pub fn run_arena(
         )
     })?;
 
-    let corpus = Corpus::generate(&cfg.corpus);
     let allow_unsafe = cfg.security_profile.allow_unsafe_rust();
     let base_adapter = adapter_for(cfg.baseline_language);
     if !base_adapter.is_available(&tc) {
@@ -279,6 +417,9 @@ pub fn run_arena(
         ));
     }
 
+    if cancelled() {
+        return Err(CANCELLED.into());
+    }
     let base_dir = cfg.workspace_dir.join("baseline");
     let base_backend = base_adapter.default_backend(&tc);
     let base_art = compile_candidate_with_toolchain(
@@ -304,25 +445,44 @@ pub fn run_arena(
         cfg.bench_scale,
     )?;
 
-    let duel_ground = DuelGround::prepare(
-        &base_art.binary_path,
-        cfg.baseline_language,
-        &cfg.corpus,
-        cfg.bench_runs,
-        cfg.timeout_ms,
-    )?;
+    let prepare_ground = || {
+        DuelGround::prepare_scaled(
+            &base_art.binary_path,
+            cfg.baseline_language,
+            &cfg.corpus,
+            cfg.bench_runs,
+            cfg.timeout_ms,
+            cfg.bench_scale,
+        )
+    };
+    let duel_ground = prepare_ground()?;
+    // Ready before anything is spent on candidates, so a failure here cannot lose their results.
+    let second_ground = prepare_ground()?;
 
     let tracker = RunTokenTracker::new();
+    let mut entries = Vec::new();
+    let mut finalists = Vec::new();
     // (proposal, initial_gen_prompt_tokens, initial_gen_completion_tokens)
     let mut proposals: Vec<(CandidateProposal, u64, u64)> = Vec::new();
 
     // 1. Explicit candidate source files (e.g. `--entry blood:path/main.blood --entry c:path/main.c`)
     for (idx, (lang, backend_opt, path)) in source_files.iter().enumerate() {
-        let code = fs::read_to_string(path)
-            .map_err(|e| format!("failed reading arena entry {}: {e}", path.display()))?;
         let backend = backend_opt.unwrap_or_else(|| adapter_for(*lang).default_backend(&tc));
+        let id = format!("P{}", idx + 1);
+        let code = match fs::read_to_string(path) {
+            Ok(code) => code,
+            Err(e) => {
+                entries.push(failed_entry(
+                    id,
+                    *lang,
+                    backend,
+                    format!("failed reading arena entry {}: {e}", path.display()),
+                ));
+                continue;
+            }
+        };
         let prop = CandidateProposal {
-            id: format!("P{}", idx + 1),
+            id,
             language: *lang,
             backend,
             strategy: path
@@ -338,7 +498,7 @@ pub fn run_arena(
     }
 
     // 2. Optional candidates JSON file
-    if proposals.is_empty()
+    if source_files.is_empty()
         && let Some(cfile) = candidates_file
     {
         let raw = fs::read_to_string(cfile)
@@ -347,68 +507,25 @@ pub fn run_arena(
         proposals = batch.candidates.into_iter().map(|p| (p, 0, 0)).collect();
     }
 
-    // 3. Live LLM generation: one isolated call per requested `(Language, Backend)` for clean token attribution
-    if proposals.is_empty()
-        && let Some(proposer) = proposer
-    {
-        let mut idx = 1usize;
-        for &lang in &cfg.languages {
+    if source_files.is_empty() && candidates_file.is_none() {
+        for (idx, &lang) in cfg.languages.iter().enumerate() {
             let ad = adapter_for(lang);
+            let backend = ad.default_backend(&tc);
+            let id = format!("P{}", idx + 1);
             if !ad.is_available(&tc) {
+                entries.push(failed_entry(
+                    id,
+                    lang,
+                    backend,
+                    format!("{} compiler not installed on host", lang.as_str()),
+                ));
                 continue;
             }
-            let backend = ad.default_backend(&tc);
-            let id = format!("P{idx}");
-            idx += 1;
-            let lang_key = lang.as_str().to_string();
-            let before_gen = tracker
-                .snapshot()
-                .per_language
-                .get(&lang_key)
-                .cloned()
-                .unwrap_or_default();
-            if let Ok(prop) = proposer.rewrite(
-                &Challenge {
-                    id: &id,
-                    language: lang,
-                    backend,
-                    baseline_language: cfg.baseline_language,
-                    baseline_code: &baseline_code,
-                    allow_unsafe,
-                },
-                &tracker,
-            ) {
-                let after_gen = tracker
-                    .snapshot()
-                    .per_language
-                    .get(&lang_key)
-                    .cloned()
-                    .unwrap_or_default();
-                let gen_p = after_gen
-                    .prompt_tokens
-                    .saturating_sub(before_gen.prompt_tokens);
-                let gen_c = after_gen
-                    .completion_tokens
-                    .saturating_sub(before_gen.completion_tokens);
-                proposals.push((prop, gen_p, gen_c));
-            }
-        }
-    }
-
-    // 4. Offline fallback: evaluate baseline itself across Rust Forge/LLVM if no entries & no LLM
-    if proposals.is_empty() {
-        let mut idx = 1usize;
-        for &lang in &cfg.languages {
-            if lang == cfg.baseline_language && adapter_for(lang).is_available(&tc) {
-                let backends: Vec<Backend> = if lang == Language::Rust && tc.forge_available {
-                    vec![Backend::Forge, Backend::Llvm]
-                } else {
-                    vec![adapter_for(lang).default_backend(&tc)]
-                };
-                for backend in backends {
+            let Some(proposer) = proposer else {
+                if lang == cfg.baseline_language {
                     proposals.push((
                         CandidateProposal {
-                            id: format!("P{idx}"),
+                            id,
                             language: lang,
                             backend,
                             strategy: format!("baseline_{}", backend.as_str()),
@@ -419,15 +536,79 @@ pub fn run_arena(
                         0,
                         0,
                     ));
-                    idx += 1;
+                } else {
+                    entries.push(failed_entry(id, lang, backend, "no offline candidate for this language; supply --entry or --candidates-file".into()));
+                }
+                continue;
+            };
+            if cancelled() {
+                entries.push(failed_entry(id, lang, backend, CANCELLED.into()));
+                continue;
+            }
+            let lang_key = lang.as_str().to_string();
+            let before_gen = tracker
+                .snapshot()
+                .per_language
+                .get(&lang_key)
+                .cloned()
+                .unwrap_or_default();
+            let generated = proposer.rewrite(
+                &Challenge {
+                    id: &id,
+                    language: lang,
+                    backend,
+                    baseline_language: cfg.baseline_language,
+                    baseline_code: &baseline_code,
+                    allow_unsafe,
+                },
+                &tracker,
+            );
+            let after_gen = tracker
+                .snapshot()
+                .per_language
+                .get(&lang_key)
+                .cloned()
+                .unwrap_or_default();
+            let gen_p = after_gen
+                .prompt_tokens
+                .saturating_sub(before_gen.prompt_tokens);
+            let gen_c = after_gen
+                .completion_tokens
+                .saturating_sub(before_gen.completion_tokens);
+            match generated {
+                Ok(prop) if prop.id == id && prop.language == lang && prop.backend == backend => {
+                    proposals.push((prop, gen_p, gen_c))
+                }
+                other => {
+                    let reason = other.err().unwrap_or_else(|| {
+                        "generator changed the requested id, language or backend".into()
+                    });
+                    entries.push(ArenaEntry {
+                        prompt_tokens: gen_p,
+                        completion_tokens: gen_c,
+                        ..failed_entry(id, lang, backend, reason)
+                    });
                 }
             }
         }
     }
 
-    let mut entries = Vec::with_capacity(proposals.len());
+    let total = entries.len() + proposals.len();
+    on_progress(ArenaProgress::Started { total });
+    let mut told = 0;
+    let mut tell_finished = |entries: &[ArenaEntry]| {
+        for entry in &entries[told..] {
+            told += 1;
+            on_progress(ArenaProgress::EntryFinished {
+                done: told,
+                total,
+                entry: Box::new(entry.clone()),
+            });
+        }
+    };
 
-    for (mut proposal, gen_prompt_tok, gen_comp_tok) in proposals {
+    for (slot, (mut proposal, gen_prompt_tok, gen_comp_tok)) in proposals.into_iter().enumerate() {
+        tell_finished(&entries);
         let ad = adapter_for(proposal.language);
         let lang_key = proposal.language.as_str().to_string();
         let before_tok = tracker
@@ -437,79 +618,46 @@ pub fn run_arena(
             .cloned()
             .unwrap_or_default();
 
-        if !ad.is_available(&tc) {
+        let rejection = if cancelled() {
+            Some(CANCELLED.into())
+        } else if !ad.is_available(&tc) {
+            Some(format!(
+                "{} compiler not installed on host",
+                proposal.language.as_str()
+            ))
+        } else {
+            validate_candidate(&proposal, allow_unsafe)
+                .err()
+                .map(|e| e.to_string())
+        };
+        if let Some(reason) = rejection {
             entries.push(ArenaEntry {
-                id: proposal.id,
-                language: proposal.language,
-                backend: proposal.backend,
-                compiler_used: "missing".into(),
-                safety_guarantee: ad.safety_label(proposal.backend, !allow_unsafe).into(),
                 strategy: proposal.strategy,
-                gate1_passed: false,
-                repair_attempts: 0,
-                compile_ms: 0.0,
-                median_ms: None,
-                p95_ms: None,
-                jitter_pct: None,
-                speedup: None,
-                peak_rss_kb: None,
-                binary_bytes: None,
-                warning_count: 0,
-                score_delta: -100.0,
-                duel: None,
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                repair_tokens: 0,
-                speedup_per_1k_tokens: None,
-                blood_profile_summary: None,
-                error: Some(format!(
-                    "{} compiler not installed on host",
-                    proposal.language.as_str()
-                )),
+                prompt_tokens: gen_prompt_tok,
+                completion_tokens: gen_comp_tok,
+                ..failed_entry(proposal.id, proposal.language, proposal.backend, reason)
             });
             continue;
         }
 
-        if let Err(v_err) = validate_candidate(&proposal, allow_unsafe) {
-            entries.push(ArenaEntry {
-                id: proposal.id,
-                language: proposal.language,
-                backend: proposal.backend,
-                compiler_used: "contract-rejected".into(),
-                safety_guarantee: ad.safety_label(proposal.backend, !allow_unsafe).into(),
-                strategy: proposal.strategy,
-                gate1_passed: false,
-                repair_attempts: 0,
-                compile_ms: 0.0,
-                median_ms: None,
-                p95_ms: None,
-                jitter_pct: None,
-                speedup: None,
-                peak_rss_kb: None,
-                binary_bytes: None,
-                warning_count: 0,
-                score_delta: -100.0,
-                duel: None,
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                repair_tokens: 0,
-                speedup_per_1k_tokens: None,
-                blood_profile_summary: None,
-                error: Some(v_err.to_string()),
-            });
-            continue;
-        }
-
+        on_progress(ArenaProgress::EntryStarted {
+            id: proposal.id.clone(),
+            language: proposal.language,
+            backend: proposal.backend,
+        });
         let repairer = |attempt: u32| proposer.filter(|_| attempt < cfg.max_repair_attempts);
         let mut attempt = 0u32;
         let eval_res = loop {
+            if cancelled() {
+                break Err((CANCELLED.to_string(), attempt));
+            }
             let work_dir = cfg.workspace_dir.join(format!(
-                "arena_{}_{}_r{attempt}",
+                "arena_{slot}_{}_{}_r{attempt}",
                 proposal.id,
                 proposal.language.as_str()
             ));
             let crate_name = format!(
-                "rf_arena_{}_{}_r{attempt}",
+                "rf_arena_{slot}_{}_{}_r{attempt}",
                 proposal.id.to_ascii_lowercase(),
                 proposal.language.as_str()
             );
@@ -532,18 +680,20 @@ pub fn run_arena(
                     let Some(proposer) = repairer(attempt).filter(|_| !gate1.passed) else {
                         break Ok((art, gate1, attempt));
                     };
-                    let reason = gate1
-                        .failure_reason
-                        .clone()
-                        .unwrap_or_else(|| "bit-for-bit divergence".into());
+                    if cancelled() {
+                        break Err((CANCELLED.to_string(), attempt));
+                    }
+                    let reason = crate::oracle::runtime_feedback(
+                        gate1.failure_reason.as_deref().unwrap_or_default(),
+                    );
                     attempt += 1;
                     match proposer.repair(
                         &Repair {
                             failing: &proposal,
                             attempt,
-                            error_kind: "GATE_1_BIT_MISMATCH",
+                            error_kind: "GATE_1_FAILURE",
                             diagnostic: &reason,
-                            counterexample_hex: gate1.shrunk_counterexample_hex.as_deref(),
+                            counterexample_hex: None,
                             baseline_code: &baseline_code,
                             allow_unsafe,
                         },
@@ -560,13 +710,16 @@ pub fn run_arena(
                     let Some(proposer) = repairer(attempt) else {
                         break Err((err_str, attempt));
                     };
+                    if cancelled() {
+                        break Err((CANCELLED.to_string(), attempt));
+                    }
                     attempt += 1;
                     match proposer.repair(
                         &Repair {
                             failing: &proposal,
                             attempt,
                             error_kind: "COMPILE_ERROR",
-                            diagnostic: &err_str,
+                            diagnostic: &crate::compiler::compiler_feedback(&err_str),
                             counterexample_hex: None,
                             baseline_code: &baseline_code,
                             allow_unsafe,
@@ -603,6 +756,14 @@ pub fn run_arena(
             .saturating_sub(before_tok.repair_tokens);
         let entry_tok_total = d_prompt.saturating_add(d_comp);
 
+        // Measuring is the longest step, so a stop that arrives while compiling skips it. An entry
+        // that already failed had nothing left to measure and keeps its reason.
+        let eval_res = match eval_res {
+            Ok((_, gate1, repairs)) if cancelled() && gate1.passed => {
+                Err((CANCELLED.to_string(), repairs))
+            }
+            other => other,
+        };
         match eval_res {
             Ok((art, gate1, repairs)) => {
                 let gate1_binary = art.gate1_binary().to_path_buf();
@@ -629,13 +790,15 @@ pub fn run_arena(
                     &cfg.weights,
                 );
                 let speedup = duel.as_ref().map(|d| d.speedup.median);
-                let speedup_per_1k = speedup.and_then(|s| {
-                    if entry_tok_total > 0 {
-                        Some(s / (entry_tok_total as f64 / 1000.0))
-                    } else {
-                        None
-                    }
-                });
+                let speedup_per_1k = speedup_per_1k(speedup, entry_tok_total);
+                if report.score_delta > 0.0 {
+                    finalists.push(Finalist {
+                        id: proposal.id.clone(),
+                        report: report.clone(),
+                        checked_bin: gate1_binary,
+                        release_bin: art.binary_path,
+                    });
+                }
                 entries.push(ArenaEntry {
                     id: proposal.id,
                     language: proposal.language,
@@ -647,10 +810,18 @@ pub fn run_arena(
                     repair_attempts: repairs,
                     compile_ms: art.compile_ms,
                     median_ms: report.telemetry.as_ref().map(|t| t.median_ms),
-                    p95_ms: report.telemetry.as_ref().map(|t| t.p95_ms),
+                    p95_ms: report
+                        .telemetry
+                        .as_ref()
+                        .map(|t| t.p95_ms)
+                        .filter(|_| cfg.bench_runs >= MIN_RUNS_FOR_P95),
                     jitter_pct: report.telemetry.as_ref().map(|t| t.jitter_pct),
                     speedup,
-                    peak_rss_kb: report.telemetry.as_ref().map(|t| t.hw.peak_rss_kb),
+                    peak_rss_kb: report
+                        .telemetry
+                        .as_ref()
+                        .map(|t| t.hw.peak_rss_kb)
+                        .filter(|&rss| rss > 0),
                     binary_bytes: Some(art.binary_bytes),
                     warning_count: art.warning_count,
                     score_delta: report.score_delta,
@@ -668,42 +839,45 @@ pub fn run_arena(
             }
             Err((err_str, repairs)) => {
                 entries.push(ArenaEntry {
-                    id: proposal.id,
-                    language: proposal.language,
-                    backend: proposal.backend,
-                    compiler_used: "compile-failed".into(),
+                    compiler_used: if err_str == CANCELLED {
+                        "unavailable".into()
+                    } else {
+                        "compile-failed".into()
+                    },
                     safety_guarantee: ad.safety_label(proposal.backend, !allow_unsafe).into(),
                     strategy: proposal.strategy,
-                    gate1_passed: false,
                     repair_attempts: repairs,
-                    compile_ms: 0.0,
-                    median_ms: None,
-                    p95_ms: None,
-                    jitter_pct: None,
-                    speedup: None,
-                    peak_rss_kb: None,
-                    binary_bytes: None,
-                    warning_count: 0,
-                    score_delta: -100.0,
-                    duel: None,
                     prompt_tokens: d_prompt,
                     completion_tokens: d_comp,
                     repair_tokens: d_rep,
-                    speedup_per_1k_tokens: None,
-                    blood_profile_summary: None,
-                    error: Some(err_str),
+                    ..failed_entry(proposal.id, proposal.language, proposal.backend, err_str)
                 });
             }
         }
     }
 
-    let winner_id = entries
-        .iter()
-        .filter(|e| e.gate1_passed && e.score_delta > 0.0)
-        .max_by(|a, b| a.score_delta.total_cmp(&b.score_delta))
-        .map(|e| e.id.clone());
+    tell_finished(&entries);
+    if !source_files.is_empty() || candidates_file.is_none() {
+        entries.sort_by_key(|e| e.id.strip_prefix('P').and_then(|s| s.parse::<usize>().ok()));
+    }
+    let winner_id = if any_cancelled(&entries) {
+        None
+    } else {
+        confirm_winner(
+            cfg,
+            &oracle,
+            &second_ground,
+            &mut entries,
+            finalists,
+            cancelled,
+        )
+    };
 
-    let best_by_goal = BestByGoal::among(&entries, &oracle.baseline_telemetry);
+    let best_by_goal = if any_cancelled(&entries) {
+        BestByGoal::default()
+    } else {
+        BestByGoal::among(&entries, &oracle.baseline_telemetry)
+    };
 
     Ok(ArenaReport {
         target_name: cfg.target_name.clone(),
@@ -722,6 +896,65 @@ pub fn run_arena(
         winner_id,
         best_by_goal,
     })
+}
+
+fn speedup_per_1k(speedup: Option<f64>, tokens: u64) -> Option<f64> {
+    speedup
+        .filter(|_| tokens > 0)
+        .map(|s| s / (tokens as f64 / 1000.0))
+}
+
+/// What a second duel needs from an entry that scored.
+struct Finalist {
+    id: String,
+    report: EvalReport,
+    checked_bin: PathBuf,
+    release_bin: PathBuf,
+}
+
+/// The best score may be luck, so its entry duels again on other inputs and keeps that result.
+/// Whoever leads after it does the same, until the leader is one that repeated its gain. A leader
+/// that could not repeat it because the arena was stopped is marked as cancelled.
+fn confirm_winner(
+    cfg: &ArenaConfig,
+    oracle: &BaselineOracle,
+    ground: &DuelGround,
+    entries: &mut [ArenaEntry],
+    mut finalists: Vec<Finalist>,
+    cancelled: impl Fn() -> bool,
+) -> Option<String> {
+    loop {
+        let best = entries
+            .iter_mut()
+            .filter(|e| e.gate1_passed && e.score_delta > 0.0)
+            .max_by(|a, b| a.score_delta.total_cmp(&b.score_delta))?;
+        let Some(index) = finalists.iter().position(|f| f.id == best.id) else {
+            return Some(best.id.clone());
+        };
+        if cancelled() {
+            best.error = Some(CANCELLED.into());
+            return None;
+        }
+        let mut finalist = finalists.swap_remove(index);
+        let report = &mut finalist.report;
+        best.duel = ground.settle(
+            report,
+            &finalist.checked_bin,
+            &finalist.release_bin,
+            best.language,
+            !cfg.security_profile.allow_unsafe_rust(),
+            &oracle.baseline_telemetry,
+            &cfg.weights,
+        );
+        best.gate1_passed = report.gate1.passed;
+        best.error.clone_from(&report.gate1.failure_reason);
+        best.score_delta = report.score_delta;
+        best.speedup = best.duel.as_ref().map(|d| d.speedup.median);
+        best.speedup_per_1k_tokens = speedup_per_1k(
+            best.speedup,
+            best.prompt_tokens.saturating_add(best.completion_tokens),
+        );
+    }
 }
 
 pub fn save_arena_json(report: &ArenaReport, path: &Path) -> Result<(), String> {

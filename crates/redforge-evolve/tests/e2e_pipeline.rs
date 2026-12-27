@@ -23,6 +23,130 @@ fn repo_root() -> PathBuf {
 }
 
 #[test]
+fn mcp_clean_skips_an_unmarked_directory() {
+    let tmp = redforge_core::sandbox::PrivateDir::new("mcp_clean").unwrap();
+    let user_dir = tmp.path().join("candidate");
+    std::fs::create_dir(&user_dir).unwrap();
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "redforge_clean_workspace", "arguments": {"workdir": tmp.path()}}});
+    let response = handle_jsonrpc_line(
+        &request.to_string(),
+        Path::new("unused"),
+        &mut McpServerState::default(),
+    )
+    .unwrap();
+    assert!(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Nothing removed")
+    );
+    assert!(user_dir.exists());
+}
+
+#[test]
+fn mcp_distinguishes_rpc_errors_from_failed_tools() {
+    let tmp = redforge_core::sandbox::PrivateDir::new("mcp_errors").unwrap();
+    let db = tmp.path().join("broken.db");
+    std::fs::write(&db, b"invalid database").unwrap();
+    let mut state = McpServerState::default();
+    let absent = tmp.path().join("absent.db");
+    let query = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "redforge_query_memory"}});
+    let reply = handle_jsonrpc_line(&query.to_string(), &absent, &mut state).unwrap();
+    assert_eq!(reply["result"]["isError"], false);
+    assert!(!absent.exists(), "reading must not create a memory");
+    let mut call = |params: serde_json::Value| {
+        let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params});
+        handle_jsonrpc_line(&req.to_string(), &db, &mut state).unwrap()
+    };
+    for params in [
+        json!({}),
+        json!({"name": "unknown"}),
+        json!({"name": "redforge_doctor", "arguments": []}),
+    ] {
+        let reply = call(params);
+        assert_eq!(reply["error"]["code"], -32602);
+        assert!(reply.get("result").is_none());
+    }
+    for params in [
+        json!({"name": "redforge_query_memory"}),
+        json!({"name": "redforge_ingest_reviews", "arguments": {"file_path": tmp.path().join("missing")}}),
+        json!({"name": "redforge_run_arena", "arguments": {"target_path": "unused", "dry_run": 1}}),
+    ] {
+        let reply = call(params);
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(
+            reply["result"]["content"][0]["text"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty())
+        );
+        assert!(reply.get("error").is_none());
+    }
+}
+
+#[test]
+fn mcp_tool_annotations_describe_side_effects() {
+    let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    let reply = handle_jsonrpc_line(
+        &req.to_string(),
+        Path::new("unused"),
+        &mut McpServerState::default(),
+    )
+    .unwrap();
+    for tool in reply["result"]["tools"].as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap();
+        let hints = &tool["annotations"];
+        let read = matches!(
+            name,
+            "redforge_modules"
+                | "redforge_doctor"
+                | "redforge_query_memory"
+                | "redforge_compare_javascript"
+        );
+        let clean = name == "redforge_clean_workspace";
+        assert_eq!(hints["readOnlyHint"], read);
+        assert_eq!(hints["destructiveHint"], clean);
+        assert_eq!(hints["idempotentHint"], read || clean);
+        assert_eq!(
+            hints["openWorldHint"],
+            matches!(
+                name,
+                "redforge_run_evolve"
+                    | "redforge_run_arena"
+                    | "redforge_setup"
+                    | "redforge_ingest_reviews"
+            )
+        );
+    }
+}
+
+#[test]
+fn mcp_measurements_report_isolation_even_on_error() {
+    let mut state = McpServerState::default();
+    for name in [
+        "redforge_evaluate_candidate",
+        "redforge_run_evolve",
+        "redforge_run_arena",
+        "redforge_gate25_sweep",
+        "redforge_compare_javascript",
+    ] {
+        let request =
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name}});
+        let response =
+            handle_jsonrpc_line(&request.to_string(), Path::new("unused"), &mut state).unwrap();
+        assert_eq!(response["result"]["isError"], true);
+        let result: serde_json::Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(
+            result["sandbox"],
+            redforge_core::sandbox::sandbox_status().label
+        );
+        assert!(result.get("sandbox_warning").is_some());
+    }
+}
+
+#[test]
 fn e2e_dry_run_evolution_and_shrinker_rejection() {
     let root = repo_root();
     let baseline = root.join("examples/kernels/rust_baseline/src/main.rs");
@@ -93,7 +217,7 @@ fn e2e_dry_run_evolution_and_shrinker_rejection() {
 
     // Now verify Gate 1 rejects a deliberately corrupted candidate and shrinks a counterexample!
     let base_code = std::fs::read_to_string(&baseline).expect("read baseline");
-    let corpus = Corpus::generate(&cfg.corpus);
+    let corpus = Corpus::generate(&cfg.corpus).unwrap();
     let base_art = compile_candidate(
         &tmp.join("shrink_base"),
         "e2e_shrink_base",
@@ -339,10 +463,10 @@ fn main() -> io::Result<()> {
     )
     .expect("compile trunc");
 
-    let corpus = Corpus {
-        seed: 1,
-        frames: vec![b"frame_one".to_vec(), b"frame_two_dropped".to_vec()],
-    };
+    let corpus = Corpus::from_frames(
+        1,
+        vec![b"frame_one".to_vec(), b"frame_two_dropped".to_vec()],
+    );
     let oracle = BaselineOracle::establish(
         &base_art.binary_path,
         Some(&base_art.work_dir),
@@ -357,9 +481,10 @@ fn main() -> io::Result<()> {
 
     let g1 = oracle.verify_gate1(&trunc_art.binary_path, &corpus);
     assert!(!g1.passed, "truncating candidate must fail Gate 1");
-    assert!(
-        g1.shrunk_counterexample_hex.is_some(),
-        "shrinker must not return None when candidate emits fewer frames"
+    assert!(g1.shrunk_counterexample_hex.is_none());
+    assert_eq!(
+        g1.shrunk_counterexample_sequence_hex,
+        Some(vec![String::new(), String::new()])
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -396,6 +521,7 @@ fn mcp_validates_security_ignores_notifications_and_caches_oracle() {
         }
     });
     let resp = handle_jsonrpc_line(&bad_req.to_string(), &db, &mut state).expect("response");
+    assert_eq!(resp["result"]["isError"], false);
     let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
     assert!(
         text.contains("contract_violation"),
@@ -414,6 +540,7 @@ fn mcp_validates_security_ignores_notifications_and_caches_oracle() {
                 "arguments": {
                     "baseline_path": baseline.to_string_lossy(),
                     "candidate_code": good_code,
+                    "allow_unsandboxed": true,
                     "language": "rust",
                     "backend": "llvm",
                     "record_memory": false
@@ -423,7 +550,13 @@ fn mcp_validates_security_ignores_notifications_and_caches_oracle() {
     };
 
     let r1 = handle_jsonrpc_line(&good_req(2).to_string(), &db, &mut state).expect("r1");
+    assert_eq!(r1["result"]["isError"], false);
     let t1 = r1["result"]["content"][0]["text"].as_str().unwrap_or("");
+    let measured: serde_json::Value = serde_json::from_str(t1).unwrap();
+    assert_eq!(
+        measured["sandbox"],
+        redforge_core::sandbox::sandbox_status().label
+    );
     assert!(
         t1.contains("\"oracle_cached\": false"),
         "first call populates cache: {t1}"
@@ -437,6 +570,34 @@ fn mcp_validates_security_ignores_notifications_and_caches_oracle() {
         "second call must hit cache: {t2}"
     );
     assert_eq!(state.cache_hits, 1);
+    let answer: serde_json::Value = serde_json::from_str(t2).unwrap();
+    assert!(
+        answer["duel"]["verdict"].is_string(),
+        "a duel decides it: {t2}"
+    );
+    assert_eq!(answer["duel_details"]["decided_by"], "whole_process_time");
+
+    let mut relaxed = good_req(4);
+    relaxed["params"]["arguments"]["security_profile"] = "relaxed".into();
+    let text = |reply: serde_json::Value| {
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let r3 = text(handle_jsonrpc_line(&relaxed.to_string(), &db, &mut state).unwrap());
+    assert!(
+        r3.contains("\"oracle_cached\": false"),
+        "another mode measures the original again: {r3}"
+    );
+    let clean = json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": {"name": "redforge_clean_workspace"}});
+    handle_jsonrpc_line(&clean.to_string(), &db, &mut state).unwrap();
+    let r4 = text(handle_jsonrpc_line(&good_req(6).to_string(), &db, &mut state).unwrap());
+    assert!(
+        r4.contains("\"oracle_cached\": false") && r4.contains("\"passed\": true"),
+        "cleaning forgets the deleted build: {r4}"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(".redforge_mcp_tmp");
@@ -484,6 +645,77 @@ fn memory_deduplicates_rules_and_contract_extracts_fenced_json() {
     assert!(validate_repair_identity(&orig, &drifted).is_err());
 }
 
+fn call_mcp_tool(state: &mut McpServerState, name: &str, arguments: serde_json::Value) -> String {
+    let req = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": name, "arguments": arguments }
+    });
+    let resp = handle_jsonrpc_line(&req.to_string(), Path::new(":memory:"), state).expect("call");
+    resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("text")
+        .to_string()
+}
+
+#[test]
+fn manual_mcp_rules_never_become_verified() {
+    let db = std::env::temp_dir().join(format!("rf_manual_{}.db", std::process::id()));
+    let mut state = McpServerState::default();
+    let reply = call_mcp_tool(
+        &mut state,
+        "redforge_record_rule",
+        json!({
+            "target_name": "mcp", "from_lang": "rust", "to_lang": "rust",
+            "db_path": db, "strategy": "manual", "hypothesis": "skip copies",
+            "score_delta": 999, "status": "verified"
+        }),
+    );
+    let result: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(result["status"], "hint");
+    let reply = call_mcp_tool(&mut state, "redforge_query_memory", json!({"db_path":db}));
+    let memory: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(memory["verified_rules"], json!([]));
+    std::fs::remove_file(db).unwrap();
+}
+
+#[test]
+fn mcp_offers_what_the_console_offers_and_never_downloads_unseen() {
+    let mut state = McpServerState::default();
+    let modules = call_mcp_tool(&mut state, "redforge_modules", json!({}));
+    for tool in redforge_core::installer::toolchains() {
+        assert!(modules.contains(tool.name), "{} missing", tool.name);
+    }
+
+    let unknown = call_mcp_tool(
+        &mut state,
+        "redforge_setup",
+        json!({"languages": ["cobble"]}),
+    );
+    assert!(unknown.contains("unknown language"), "{unknown}");
+    let empty = call_mcp_tool(&mut state, "redforge_setup", json!({"confirm": true}));
+    assert!(empty.contains("missing languages"), "{empty}");
+    // Confirming before having seen the plan only shows it.
+    let first = call_mcp_tool(
+        &mut state,
+        "redforge_setup",
+        json!({"languages": ["zig"], "confirm": true}),
+    );
+    assert!(
+        first.contains("\"downloaded\": false") || first.contains("only on Linux"),
+        "{first}"
+    );
+
+    let js = call_mcp_tool(
+        &mut state,
+        "redforge_compare_javascript",
+        json!({"original_path": "a.mjs", "cases_path": "c.json"}),
+    );
+    assert!(
+        js.contains("missing candidate_paths") || js.contains("no `js` module"),
+        "{js}"
+    );
+}
+
 #[test]
 fn mcp_initialize_version_and_tools_list_advertise_v110_options() {
     let db = PathBuf::from(":memory:");
@@ -511,6 +743,7 @@ fn mcp_initialize_version_and_tools_list_advertise_v110_options() {
         .expect("evolve properties");
     for key in [
         "persistent",
+        "allow_unsandboxed",
         "security_profile",
         "output_lang",
         "corpus_profile",
@@ -539,6 +772,7 @@ fn mcp_initialize_version_and_tools_list_advertise_v110_options() {
         .as_object()
         .expect("eval properties");
     assert!(eval_props.contains_key("security_profile"));
+    assert!(eval_props.contains_key("allow_unsandboxed"));
     assert!(eval_props.contains_key("bench_scale"));
     assert!(
         eval_props["backend"]["enum"]
@@ -672,8 +906,13 @@ fn main() -> io::Result<()> {
     let ai_file = AiConfig::from_env(false, Some(cand_file));
 
     // Strict profile MUST reject the unsafe candidate
-    let strict_res =
-        run_evolution_loop(&base_cfg(SecurityProfile::Strict, 1, "ws_strict"), &ai_file);
+    let strict_res = redforge_evolve::loop_engine::run_evolution_with_policy(
+        &base_cfg(SecurityProfile::Strict, 1, "ws_strict"),
+        &ai_file,
+        Default::default(),
+        |_| {},
+        true,
+    );
     assert!(
         strict_res.is_err(),
         "strict profile must reject unsafe candidate"
@@ -708,12 +947,16 @@ fn main() -> io::Result<()> {
         1,
         "loop must stop cleanly right after Gen 1 when cancelled"
     );
-    assert!(partial.best_source_code.is_some());
+    assert_eq!(
+        partial.status,
+        redforge_evolve::loop_engine::LoopStatus::Cancelled
+    );
+    assert!(partial.best_source_code.is_none(), "nothing was confirmed");
     assert!(partial.confirmation.is_none());
     assert!(partial.discarded_finalists.is_empty());
-    assert_eq!(partial.best_source_path.as_ref(), Some(&baseline));
+    assert!(partial.best_source_path.is_none());
 
-    // OutputLanguage::Blood preservation across beam_width=1 truncation (when Blood v0.0.23 is installed)
+    // OutputLanguage::Blood preservation across beam_width=1 truncation (when Blood v0.0.24 is installed)
     let tc = redforge_core::compiler::ToolchainStatus::detect();
     if tc.blood_available {
         let blood_src =
@@ -736,7 +979,7 @@ fn main() -> io::Result<()> {
                     "language": "blood",
                     "backend": "blood",
                     "strategy": "target_blood_output",
-                    "hypothesis": "blood v0.0.23 bit-exact implementation",
+                    "hypothesis": "blood v0.0.24 bit-exact implementation",
                     "invariants": ["bit-exact"],
                     "source_code": blood_src
                 }
@@ -748,9 +991,14 @@ fn main() -> io::Result<()> {
         let mut cfg_blood = base_cfg(SecurityProfile::Strict, 1, "ws_out_blood");
         cfg_blood.beam_width = 1;
         cfg_blood.output_language = OutputLanguage::Blood;
-        let out_blood =
-            run_evolution_loop(&cfg_blood, &AiConfig::from_env(false, Some(mixed_file)))
-                .expect("output_lang=blood evolution should succeed");
+        let out_blood = redforge_evolve::loop_engine::run_evolution_with_policy(
+            &cfg_blood,
+            &AiConfig::from_env(false, Some(mixed_file)),
+            Default::default(),
+            |_| {},
+            true,
+        )
+        .expect("output_lang=blood evolution should succeed");
         assert_eq!(
             out_blood.best_language,
             Language::Blood,
@@ -867,7 +1115,8 @@ fn c_asan_catches_buffer_overflow_while_clean_c_and_cpp_pass_bit_exact() {
         max_payload_bytes: 512,
         custom_corpus_dir: None,
         profile: Default::default(),
-    });
+    })
+    .unwrap();
     let oracle = BaselineOracle::establish(
         &base_art.binary_path,
         Some(&base_art.work_dir),
@@ -1012,7 +1261,8 @@ fn zig_releasesafe_catches_overflow_while_clean_zig_passes_bit_exact() {
         max_payload_bytes: 512,
         custom_corpus_dir: None,
         profile: Default::default(),
-    });
+    })
+    .unwrap();
     let oracle = BaselineOracle::establish(
         &base_art.binary_path,
         Some(&base_art.work_dir),
@@ -1281,6 +1531,22 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
 
 #[test]
 fn candidate_runtime_and_compile_env_never_inherit_host_secrets() {
+    // Without secrets in the environment there is nothing to leak, so it runs again with some.
+    if std::env::var_os("REDFORGE_API_KEY").is_none_or(|key| key != "planted") {
+        let again = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "candidate_runtime_and_compile_env_never_inherit_host_secrets",
+            ])
+            .env("REDFORGE_API_KEY", "planted")
+            .env("GH_TOKEN", "planted")
+            .env("USER", "planted")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&again.stdout);
+        assert!(again.status.success() && out.contains("1 passed"), "{out}");
+        return;
+    }
     use redforge_core::compiler::{ToolchainStatus, compile_candidate_with_toolchain};
     use redforge_core::oracle::{RunPolicy, run_binary_once_with_policy};
 
@@ -1360,13 +1626,13 @@ fn blood_profile_returns_real_alloc_telemetry_and_gc_evicts_blood_v1_ws_cache() 
         &tc,
         false,
     )
-    .expect("compile Blood v0.0.23 candidate");
+    .expect("compile Blood v0.0.24 candidate");
 
-    // Verify Blood v0.0.23 cache was scoped inside `tmp/.blood_cache/v1/ws/`
+    // Verify Blood v0.0.24 cache was scoped inside `tmp/.blood_cache/v1/ws/`
     let ws_cache = tmp.join(".blood_cache/v1/ws");
     assert!(
         ws_cache.exists(),
-        "Blood v0.0.23 cache must be scoped to workspace .blood_cache/v1/ws"
+        "Blood v0.0.24 cache must be scoped to workspace .blood_cache/v1/ws"
     );
 
     let wire = encode_frames(&[b"alpha=10;beta=20\n".to_vec()]);
