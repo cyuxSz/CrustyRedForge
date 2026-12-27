@@ -331,12 +331,13 @@ pub(crate) fn untrusted_output(text: &str) -> String {
 
 /// Runs `program` with `args` under the same isolation and limits as every candidate. For modules
 /// whose language needs an interpreter; a program that exits with an error is an `Err`.
-/// `readable` lists the files the program needs besides itself and the system libraries.
+/// `readable` lists the files the program needs besides itself and the system libraries. `input`
+/// arrives as its standard input.
 pub fn run_isolated(
     program: &Path,
     args: &[OsString],
     readable: &[&Path],
-    stdin: Vec<u8>,
+    input: &Path,
     timeout_ms: u64,
     policy: RunPolicy,
 ) -> Result<Vec<u8>, String> {
@@ -347,7 +348,9 @@ pub fn run_isolated(
         max_stdout_bytes: policy.max_stdout_bytes,
         ..Limits::with_timeout(timeout_ms)
     };
-    let out = run_supervised(run.into_command(), StdinSource::Bytes(stdin), true, &limits)?;
+    let stdin = std::fs::File::open(input).map_err(|e| format!("opening the input: {e}"))?;
+    let stdin = StdinSource::Handle(stdin.into());
+    let out = run_supervised(run.into_command(), stdin, true, &limits)?;
     if out.status.success() {
         Ok(out.stdout)
     } else {

@@ -15,7 +15,7 @@ use crate::contract::{
 };
 use crate::corpus::{Corpus, CorpusConfig};
 use crate::duel::{Duel, DuelGround, MIN_RUNS_FOR_P95, Verdict, rss_differs};
-use crate::oracle::{BaselineOracle, ScoreWeights, Telemetry};
+use crate::oracle::{BaselineOracle, EvalReport, ScoreWeights, Telemetry};
 use crate::proposer::{Challenge, Proposer, Repair, RunTokenTracker, TokenUsage};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -456,6 +456,7 @@ pub fn run_arena_live(
 
     let tracker = RunTokenTracker::new();
     let mut entries = Vec::new();
+    let mut finalists = Vec::new();
     // (proposal, initial_gen_prompt_tokens, initial_gen_completion_tokens)
     let mut proposals: Vec<(CandidateProposal, u64, u64)> = Vec::new();
 
@@ -784,13 +785,15 @@ pub fn run_arena_live(
                     &cfg.weights,
                 );
                 let speedup = duel.as_ref().map(|d| d.speedup.median);
-                let speedup_per_1k = speedup.and_then(|s| {
-                    if entry_tok_total > 0 {
-                        Some(s / (entry_tok_total as f64 / 1000.0))
-                    } else {
-                        None
-                    }
-                });
+                let speedup_per_1k = speedup_per_1k(speedup, entry_tok_total);
+                if report.score_delta > 0.0 {
+                    finalists.push(Finalist {
+                        id: proposal.id.clone(),
+                        report: report.clone(),
+                        checked_bin: gate1_binary,
+                        release_bin: art.binary_path,
+                    });
+                }
                 entries.push(ArenaEntry {
                     id: proposal.id,
                     language: proposal.language,
@@ -853,11 +856,11 @@ pub fn run_arena_live(
         entries.sort_by_key(|e| e.id.strip_prefix('P').and_then(|s| s.parse::<usize>().ok()));
     }
     let stopped = any_cancelled(&entries);
-    let winner_id = entries
-        .iter()
-        .filter(|e| !stopped && e.gate1_passed && e.score_delta > 0.0)
-        .max_by(|a, b| a.score_delta.total_cmp(&b.score_delta))
-        .map(|e| e.id.clone());
+    let winner_id = if stopped {
+        None
+    } else {
+        confirm_winner(cfg, &oracle, &mut entries, finalists)?
+    };
 
     let best_by_goal = if stopped {
         BestByGoal::default()
@@ -882,6 +885,74 @@ pub fn run_arena_live(
         winner_id,
         best_by_goal,
     })
+}
+
+fn speedup_per_1k(speedup: Option<f64>, tokens: u64) -> Option<f64> {
+    speedup
+        .filter(|_| tokens > 0)
+        .map(|s| s / (tokens as f64 / 1000.0))
+}
+
+/// What a second duel needs from an entry that scored.
+struct Finalist {
+    id: String,
+    report: EvalReport,
+    checked_bin: PathBuf,
+    release_bin: PathBuf,
+}
+
+/// The best score may be luck, so its entry duels again on other inputs and keeps that result.
+/// Whoever leads after it does the same, until the leader is one that repeated its gain.
+fn confirm_winner(
+    cfg: &ArenaConfig,
+    oracle: &BaselineOracle,
+    entries: &mut [ArenaEntry],
+    mut finalists: Vec<Finalist>,
+) -> Result<Option<String>, String> {
+    let mut ground = None;
+    loop {
+        let Some(best) = entries
+            .iter_mut()
+            .filter(|e| e.gate1_passed && e.score_delta > 0.0)
+            .max_by(|a, b| a.score_delta.total_cmp(&b.score_delta))
+        else {
+            return Ok(None);
+        };
+        let Some(index) = finalists.iter().position(|f| f.id == best.id) else {
+            return Ok(Some(best.id.clone()));
+        };
+        let mut finalist = finalists.swap_remove(index);
+        if ground.is_none() {
+            ground = Some(DuelGround::prepare_scaled(
+                &oracle.binary_path,
+                cfg.baseline_language,
+                &cfg.corpus,
+                cfg.bench_runs,
+                cfg.timeout_ms,
+                cfg.bench_scale,
+            )?);
+        }
+        let report = &mut finalist.report;
+        best.duel = ground.as_ref().and_then(|ground| {
+            ground.settle(
+                report,
+                &finalist.checked_bin,
+                &finalist.release_bin,
+                best.language,
+                !cfg.security_profile.allow_unsafe_rust(),
+                &oracle.baseline_telemetry,
+                &cfg.weights,
+            )
+        });
+        best.gate1_passed = report.gate1.passed;
+        best.error.clone_from(&report.gate1.failure_reason);
+        best.score_delta = report.score_delta;
+        best.speedup = best.duel.as_ref().map(|d| d.speedup.median);
+        best.speedup_per_1k_tokens = speedup_per_1k(
+            best.speedup,
+            best.prompt_tokens.saturating_add(best.completion_tokens),
+        );
+    }
 }
 
 pub fn save_arena_json(report: &ArenaReport, path: &Path) -> Result<(), String> {

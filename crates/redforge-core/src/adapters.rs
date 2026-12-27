@@ -244,7 +244,7 @@ impl LanguageAdapter for ZigAdapter {
     }
 
     fn prompt_rules(&self) -> &'static str {
-        "Zig (0.14): single-file `src/main.zig` with `pub fn main() !void`, `std.io.bufferedReaderSize(65536, std.io.getStdIn().reader())` and `std.io.BufferedWriter(65536, @TypeOf(out)){ .unbuffered_writer = out }` (there is no `bufferedWriterSize`), `+%`/`*%` where wrapping is intended so ReleaseSafe does not trap, stack/comptime LUTs and `@Vector` SIMD; strict compiles Gate 1 with `-OReleaseSafe` (overflow/bounds checks) and Gate 2 with `-OReleaseFast`; use std.io for streams, bind `const std = @import(\"std\");` once and never rename it, no @field/std.posix/std.os/std.fs/std.net/std.process/std.c/std.DynLib/@embedFile/@cImport."
+        "Zig (0.14): single-file `src/main.zig` with `pub fn main() !void`, `std.io.bufferedReaderSize(65536, std.io.getStdIn().reader())` and `std.io.BufferedWriter(65536, @TypeOf(out)){ .unbuffered_writer = out }` (there is no `bufferedWriterSize`), `+%`/`*%` where wrapping is intended so ReleaseSafe does not trap, stack/comptime LUTs and `@Vector` SIMD; strict compiles Gate 1 with `-OReleaseSafe` (overflow/bounds checks) and Gate 2 with `-OReleaseFast`; use std.io for streams, bind `const std = @import(\"std\");` once and never rename it, no @field/std.Thread/std.posix/std.os/std.fs/std.net/std.process/std.c/std.DynLib/@embedFile/@cImport."
     }
 
     fn compile(
@@ -297,8 +297,12 @@ impl LanguageAdapter for ZigAdapter {
             (safe_bin, None, format!("zig-{zig_ver}-safe"))
         } else if !allow_unsafe {
             // Strict 2-stage: Gate 1 executes under ReleaseSafe; Gate 2 benchmarks ReleaseFast.
-            combined_diag.push_str(&build_zig_mode("-OReleaseSafe", &safe_bin, false)?);
-            combined_diag.push_str(&build_zig_mode("-OReleaseFast", &fast_bin, true)?);
+            let (safe, fast) = both(
+                || build_zig_mode("-OReleaseSafe", &safe_bin, false),
+                || build_zig_mode("-OReleaseFast", &fast_bin, true),
+            );
+            combined_diag.push_str(&safe?);
+            combined_diag.push_str(&fast?);
             (
                 fast_bin,
                 Some(safe_bin),
@@ -337,6 +341,18 @@ impl LanguageAdapter for ZigAdapter {
 pub struct CAdapter;
 pub struct CppAdapter;
 
+/// Runs both builds of a candidate at once.
+fn both<A: Send, B>(first: impl FnOnce() -> A + Send, second: impl FnOnce() -> B) -> (A, B) {
+    std::thread::scope(|s| {
+        let first = s.spawn(first);
+        let second = second();
+        match first.join() {
+            Ok(first) => (first, second),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_c_family(
     work_dir: &Path,
@@ -366,10 +382,8 @@ fn compile_c_family(
     let asan_bin = work_dir.join(format!("{crate_name}_asan{exe_suffix}"));
     let opt_bin = work_dir.join(format!("{crate_name}_opt{exe_suffix}"));
     let t0 = Instant::now();
-    let mut combined_diag = String::new();
-    let mut gate1_binary_path = None;
 
-    if !allow_unsafe {
+    let checked_build = || -> Result<String, CompileError> {
         // Gate 1 mandatory sanitizer build (catches OOB, UAF, signed overflow, misaligned loads).
         // If `clang`/`clang++` is missing `libclang_rt.asan` on the host, transparently fall back to `gcc`/`g++`.
         let run_asan = |compiler_bin: &str| -> Result<(bool, String), CompileError> {
@@ -408,15 +422,14 @@ fn compile_c_family(
             ok = fb_ok;
             diag = fb_diag;
         }
-        combined_diag.push_str(&diag);
         if !ok {
             return Err(CompileError::BuildFailed {
                 compiler: format!("{cc_label}-asan"),
                 stderr: truncate_stderr(&diag, 2500),
             });
         }
-        gate1_binary_path = Some(asan_bin);
-    }
+        Ok(diag)
+    };
 
     // Gate 2 optimized release build
     let mut opt_cmd = compiler_command(cc);
@@ -429,15 +442,18 @@ fn compile_c_family(
     if !cfg!(windows) {
         opt_cmd.arg("-s");
     }
-    let opt_out = run_compiler(opt_cmd)?;
+    let (opt_out, combined_diag, gate1_binary_path) = if allow_unsafe {
+        (run_compiler(opt_cmd)?, None, None)
+    } else {
+        let (checked, opt) = both(checked_build, || run_compiler(opt_cmd));
+        let checked = checked?;
+        (opt?, Some(checked), Some(asan_bin.clone()))
+    };
     let opt_diag = format!(
         "{}\n{}",
         String::from_utf8_lossy(&opt_out.stdout),
         opt_out.stderr
     );
-    if allow_unsafe {
-        combined_diag.push_str(&opt_diag);
-    }
     if !opt_out.status.success() {
         return Err(CompileError::BuildFailed {
             compiler: format!("{cc_label}-O3"),
@@ -445,6 +461,8 @@ fn compile_c_family(
         });
     }
 
+    // The checked build already reports the same warnings.
+    let combined_diag = combined_diag.unwrap_or(opt_diag);
     let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
     if !opt_bin.exists() {
         return Err(CompileError::MissingBinary(opt_bin));
@@ -510,7 +528,7 @@ impl LanguageAdapter for CAdapter {
     }
 
     fn prompt_rules(&self) -> &'static str {
-        "C17: single-file `src/main.c` using `<stdio.h>`/`<stdint.h>`/`<stdlib.h>`/`<string.h>`, 64KB `setvbuf` on stdin/stdout, reusable heap/stack buffers (never `malloc(0)` or a NULL `fread`), unsigned wrapping math, checked decimal overflow (`acc > (UINT64_MAX - d) / 10`), only standard angle-bracket headers, zero UB (strict runs Gate 1 under `-fsanitize=address,undefined`), no system/popen/fopen/socket/getenv."
+        "C17: single-file `src/main.c` using `<stdio.h>`/`<stdint.h>`/`<stdlib.h>`/`<string.h>`, 64KB `setvbuf` on stdin/stdout, reusable heap/stack buffers (never `malloc(0)` or a NULL `fread`), unsigned wrapping math, checked decimal overflow (`acc > (UINT64_MAX - d) / 10`), only standard angle-bracket headers, zero UB (strict runs Gate 1 under `-fsanitize=address,undefined`), no threads and no system/popen/fopen/socket/getenv."
     }
 
     fn compile(

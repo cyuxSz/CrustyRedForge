@@ -512,7 +512,7 @@ fn check_blood(toks: &[Tok<'_>]) -> Result<(), String> {
 fn is_banned_zig_module(name: &str) -> bool {
     matches!(
         name,
-        "fs" | "process" | "net" | "http" | "os" | "c" | "DynLib" | "Build" | "posix"
+        "fs" | "process" | "net" | "http" | "os" | "c" | "DynLib" | "Build" | "posix" | "Thread"
     )
 }
 
@@ -652,6 +652,11 @@ fn is_banned_c_name(name: &str) -> bool {
         "CreateProcess",
         "ShellExecute",
         "__SANITIZE_",
+        // Rust cannot use threads, and duels compare elapsed time.
+        "pthread_",
+        "thrd_",
+        "CreateThread",
+        "_beginthread",
     ]
     .iter()
     .any(|prefix| name.starts_with(prefix))
@@ -889,6 +894,7 @@ fn check_go(src: &str, allow_unsafe: bool) -> Result<(), String> {
                 i = check_go_import(&toks, i + 1, allow_unsafe)?;
                 continue;
             }
+            Tok::Ident("go") => return Err(forbidden("`go`: candidates run on one thread")),
             Tok::Ident("os") if i == 0 || toks[i - 1] != Tok::Punct(b'.') => {
                 let streams = toks.get(i + 1) == Some(&Tok::Punct(b'.'))
                     && matches!(
@@ -990,6 +996,30 @@ mod tests {
                 &["#include <stdio.h>\n/* open */ fread(buf,1,n,stdin); fwrite(buf,1,n,stdout);"],
             );
         }
+    }
+
+    #[test]
+    fn no_language_may_use_threads() {
+        for lang in [Language::C, Language::Cpp] {
+            assert_rejected(
+                lang,
+                &[
+                    "#include <pthread.h>",
+                    "#include <thread>",
+                    "int pthread_create(void*, const void*, void*(*)(void*), void*);",
+                    "int thrd_create(void*, int(*)(void*), void*);",
+                ],
+            );
+        }
+        assert_rejected(Language::Rust, &["fn main() { std::thread::yield_now(); }"]);
+        assert_rejected(
+            Language::Zig,
+            &["const std = @import(\"std\"); const T = std.Thread;"],
+        );
+        assert_rejected(
+            Language::Go,
+            &["package main\nfunc main() { go func() {}() }"],
+        );
     }
 
     #[test]

@@ -78,6 +78,7 @@ pub struct BaselineOracle {
     pub bench_scale: usize,
     pub(crate) gate1_wire: Vec<u8>,
     replaced_boundaries: bool,
+    /// Empty when a file already holds these bytes.
     bench_wire: Vec<u8>,
     expected_bench_sha256: String,
     expected_bench_len: usize,
@@ -519,12 +520,14 @@ impl BaselineOracle {
             Some(raw) => scaled_policy(base_policy, raw.len(), scale)?,
             None => base_policy,
         };
-        let bench_wire = corpus.scaled_wire(scale);
-        let shared_bench_in = if scale == 1 {
-            None
-        } else {
-            TempInputFile::create(&bench_wire)
-        };
+        let (mut bench_wire, mut shared_bench_in) = (Vec::new(), None);
+        if scale > 1 {
+            bench_wire = corpus.scaled_wire(scale);
+            shared_bench_in = TempInputFile::create(&bench_wire);
+            if shared_bench_in.is_some() {
+                bench_wire = Vec::new();
+            }
+        }
         let bench_tf = if scale == 1 {
             shared_gate1_in.as_ref()
         } else {
@@ -535,7 +538,7 @@ impl BaselineOracle {
             binary_path,
             work_dir,
             language,
-            &bench_wire,
+            if scale == 1 { &gate1_wire } else { &bench_wire },
             bench_tf,
             binary_bytes,
             warmup,
@@ -615,7 +618,7 @@ impl BaselineOracle {
         };
         self.expected_bench_sha256 = sha256_hex(&cap.stdout);
         self.expected_bench_len = cap.stdout.len();
-        self.bench_wire = wire;
+        self.bench_wire = if file.is_some() { Vec::new() } else { wire };
         self.shared_bench_in = file;
         self.bench_scale = scale;
         Ok(())
@@ -792,17 +795,17 @@ impl BaselineOracle {
             };
         }
 
-        let bench_tf = if self.bench_scale == 1 {
-            self.shared_gate1_in.as_ref()
+        let (bench_wire, bench_tf) = if self.bench_scale == 1 {
+            (&self.gate1_wire, self.shared_gate1_in.as_ref())
         } else {
-            self.shared_bench_in.as_ref()
+            (&self.bench_wire, self.shared_bench_in.as_ref())
         };
 
         match benchmark_binary_with_file(
             candidate_bin,
             work_dir,
             language,
-            &self.bench_wire,
+            bench_wire,
             bench_tf,
             binary_bytes,
             warmup,

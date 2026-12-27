@@ -16,6 +16,10 @@
 - Inside bubblewrap, a fork probe controls whether a 512-task limit applies.
 - `clean` and MCP check workspace ownership before removing builds, including `g25_*` directories. A folder that already held files is never marked as ours.
 - `setup blood` installs Blood 0.0.24.
+- The arena repeats the duel of its leader on other inputs before naming a winner, like `evolve` and `sweep`.
+- No language may use threads, so elapsed times compare the same thing. Rust already refused them; now C, C++, Zig and Go do too.
+- C, C++ and Zig make their checked and optimized builds at the same time.
+- Timed inputs stay in one file instead of also in memory, and JavaScript writes each job once.
 - `evaluate` and its MCP tool settle the result with a duel on new inputs, and report the digest of the original's code next to the digest of its answers.
 - The command line and MCP share their defaults: 3 generations, 7 timed runs and the standard corpus. MCP accepts `timeout_ms`, `beam_width`, `bench_runs`, `max_repairs` and `corpus_profile` where they apply.
 - MCP measures the original again when the mode, compiler or options change, and after a clean.

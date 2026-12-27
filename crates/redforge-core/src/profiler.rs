@@ -7,11 +7,9 @@ use crate::sandbox::{
 use crate::supervisor::{Captured, Limits, MAX_STDERR_BYTES, StdinSource, run_supervised};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static PROFILER_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HardwareProfile {
@@ -107,14 +105,16 @@ pub(crate) struct TempInputFile {
 
 impl TempInputFile {
     pub(crate) fn create(data: &[u8]) -> Option<Self> {
-        let seq = PROFILER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "redforge_prof_in_{}_{}.bin",
-            std::process::id(),
-            seq
-        ));
-        fs::write(&path, data).ok()?;
-        Some(Self { path })
+        let path = std::env::temp_dir().join(format!("redforge_prof_in_{}.bin", random_tag()));
+        // Fails on a file or a link that is already there instead of writing through it.
+        let mut file = File::options()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .ok()?;
+        let input = Self { path };
+        file.write_all(data).ok()?;
+        Some(input)
     }
 
     pub(crate) fn open_stdio(&self) -> Option<Stdio> {

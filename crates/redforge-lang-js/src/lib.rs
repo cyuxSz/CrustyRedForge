@@ -135,6 +135,8 @@ impl Node {
 /// Copies of the driver and the kernels, removed at the end.
 struct Lab {
     dir: PrivateDir,
+    /// Work for the kernels, which arrives as standard input. They cannot read this folder.
+    inputs: PrivateDir,
     node: Node,
     timeout_ms: u64,
 }
@@ -142,10 +144,13 @@ struct Lab {
 impl Lab {
     fn open(timeout_ms: u64) -> Result<Self, String> {
         let node = Node::find()?;
-        let dir = PrivateDir::new("redforge_js")
-            .map_err(|e| format!("creating a private directory: {e}"))?;
+        let folder =
+            |name| PrivateDir::new(name).map_err(|e| format!("creating a private directory: {e}"));
+        let dir = folder("redforge_js")?;
+        let inputs = folder("redforge_js_in")?;
         let lab = Self {
             dir,
+            inputs,
             node,
             timeout_ms,
         };
@@ -154,18 +159,26 @@ impl Lab {
     }
 
     fn add(&self, name: &str, source: &str) -> Result<PathBuf, String> {
-        let path = self.dir.path().join(name);
+        Self::write_new(self.dir.path().join(name), source.as_bytes())
+    }
+
+    /// Written once, however many times it is run.
+    fn input(&self, name: &str, job: &[u8]) -> Result<PathBuf, String> {
+        Self::write_new(self.inputs.path().join(name), job)
+    }
+
+    fn write_new(path: PathBuf, data: &[u8]) -> Result<PathBuf, String> {
         // Fails on a file or a link that is already there instead of writing through it.
         OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)
-            .and_then(|mut file| file.write_all(source.as_bytes()))
+            .and_then(|mut file| file.write_all(data))
             .map_err(|e| format!("writing {}: {e}", path.display()))?;
         Ok(path)
     }
 
-    fn run(&self, kernel: &Path, input: &[u8]) -> Result<Vec<u8>, String> {
+    fn run(&self, kernel: &Path, input: &Path) -> Result<Vec<u8>, String> {
         let mut allow = OsString::from("--allow-fs-read=");
         allow.push(self.dir.path());
         let driver = self.dir.path().join("driver.mjs");
@@ -185,21 +198,22 @@ impl Lab {
             &self.node.program,
             &args,
             &[&driver, kernel],
-            input.to_vec(),
+            input,
             self.timeout_ms,
             policy,
         )
     }
 
-    fn screen(&self, original: &Path, mut job: Job) -> Result<Job, String> {
-        let out = self.run(original, &job.screening_input()?)?;
+    fn screen(&self, name: &str, original: &Path, mut job: Job) -> Result<Job, String> {
+        let input = self.input(&format!("{name}_screen.json"), &job.screening_input()?)?;
+        let out = self.run(original, &input)?;
         let valid: Vec<bool> =
             serde_json::from_slice(&out).map_err(|e| format!("screening inputs: {e}"))?;
         job.retain_valid(&valid)?;
         Ok(job)
     }
 
-    fn bench(&self, kernel: &Path, input: &[u8]) -> Result<Bench, String> {
+    fn bench(&self, kernel: &Path, input: &Path) -> Result<Bench, String> {
         let out = self.run(kernel, input)?;
         serde_json::from_slice(&out).map_err(|e| format!("unreadable measurement: {e}"))
     }
@@ -241,19 +255,23 @@ pub fn run(cfg: &JsConfig) -> Result<JsReport, String> {
 
     let lab = Lab::open(cfg.timeout_ms)?;
     let original = lab.add("original.mjs", &original_source)?;
-    let verify_job = lab.screen(&original, cases.verify_job(cfg.seed))?;
-    let verify_input = verify_job.encode()?;
+    let verify_job = lab.screen("verify", &original, cases.verify_job(cfg.seed))?;
+    let verify_input = lab.input("verify.json", &verify_job.encode()?)?;
     let expected = lab
         .run(&original, &verify_input)
         .map_err(|e| format!("the original failed: {e}"))?;
 
     // The original decides how many calls make a sample long enough to trust.
-    let trial_job = lab.screen(&original, cases.bench_job(cfg.seed, FIRST_SAMPLE))?;
-    let trial = lab.bench(&original, &trial_job.encode()?)?;
+    let trial_job = lab.screen("trial", &original, cases.bench_job(cfg.seed, FIRST_SAMPLE))?;
+    let trial = lab.bench(&original, &lab.input("trial.json", &trial_job.encode()?)?)?;
     let wanted = trial_job.sample_len() as f64 * SAMPLE_MS / trial.warm_ms.max(0.001);
     let sample = (wanted as usize).clamp(FIRST_SAMPLE, MAX_SAMPLE);
-    let bench_job = lab.screen(&original, cases.bench_job(cfg.seed ^ 0x5EED, sample))?;
-    let bench_input = bench_job.encode()?;
+    let bench_job = lab.screen(
+        "bench",
+        &original,
+        cases.bench_job(cfg.seed ^ 0x5EED, sample),
+    )?;
+    let bench_input = lab.input("bench.json", &bench_job.encode()?)?;
 
     let mut entries = Vec::new();
     for (index, path) in cfg.candidates.iter().enumerate() {
@@ -331,7 +349,7 @@ fn time_in_turns(
     lab: &Lab,
     original: &Path,
     candidate: &Path,
-    job: &[u8],
+    job: &Path,
     sample: usize,
     rounds: usize,
 ) -> Result<Timing, String> {
@@ -462,14 +480,14 @@ mod tests {
             .add("parse.mjs", "export default s => JSON.parse(s);")
             .unwrap();
         let cases = Cases::parse(r#"{"cases":[["{}"]]}"#).unwrap();
-        let job = lab.screen(&parser, cases.bench_job(7, 8)).unwrap();
+        let job = lab.screen("bench", &parser, cases.bench_job(7, 8)).unwrap();
         assert!(!job.has_unseen_sample());
         let data = serde_json::to_value(&job).unwrap();
         assert_eq!(data["sample"], data["cases"]);
-        let verified = lab.screen(&parser, cases.verify_job(7)).unwrap();
+        let verified = lab.screen("verify", &parser, cases.verify_job(7)).unwrap();
         assert!(verified.calls() < cases.verify_job(7).calls());
         let mixed = Cases::parse(r#"{"cases":[["{}"],["invalid"]]}"#).unwrap();
-        let job = lab.screen(&parser, mixed.bench_job(7, 8)).unwrap();
+        let job = lab.screen("mixed", &parser, mixed.bench_job(7, 8)).unwrap();
         assert_eq!(job.sample_len(), 4);
         let data = serde_json::to_value(&job).unwrap();
         assert_eq!(data["cases"][1][0], "invalid");
@@ -488,7 +506,9 @@ mod tests {
         let cases = Cases::parse(r#"{"cases":[["ok"]]}"#).unwrap();
         let mut data = serde_json::to_value(cases.bench_job(7, 2)).unwrap();
         data["warmUp"] = serde_json::json!([["warm"]]);
-        let input = serde_json::to_vec(&data).unwrap();
+        let input = lab
+            .input("job.json", &serde_json::to_vec(&data).unwrap())
+            .unwrap();
         assert_ne!(
             lab.bench(&original, &input).unwrap().sha256,
             lab.bench(&candidate, &input).unwrap().sha256
@@ -505,6 +525,7 @@ mod tests {
         let input = job.encode().unwrap();
         assert_eq!(input, serde_json::to_vec(&job).unwrap());
         drop(job);
+        let input = lab.input("job.json", &input).unwrap();
         let first = lab.bench(&kernel, &input).unwrap();
         let second = lab.bench(&kernel, &input).unwrap();
         assert_eq!(first.sha256, second.sha256);
@@ -518,6 +539,7 @@ mod tests {
             .verify_job(1)
             .encode()
             .unwrap();
+        let job = lab.input("job.json", &job).unwrap();
         let kernel = lab
             .add("literal.mjs", r#"export default s => s === "\uE000";"#)
             .unwrap();
@@ -542,6 +564,7 @@ mod tests {
             .verify_job(1)
             .encode()
             .unwrap();
+        let job = lab.input("job.json", &job).unwrap();
         let read = lab
             .add("read.mjs", "export default a => a.length;")
             .unwrap();
@@ -561,6 +584,7 @@ mod tests {
             .bench_job(1, 8)
             .encode()
             .unwrap();
+        let job = lab.input("job.json", &job).unwrap();
         let throw = lab
             .add("throw.mjs", "export default () => { throw new Error(); };")
             .unwrap();
@@ -593,8 +617,14 @@ mod tests {
                     &format!("{patch}\nexport default () => 1;"),
                 )
                 .unwrap();
-            for job in [cases.verify_job(1), cases.bench_job(1, 8)] {
-                let error = lab.run(&kernel, &job.encode().unwrap()).unwrap_err();
+            for (n, job) in [cases.verify_job(1), cases.bench_job(1, 8)]
+                .iter()
+                .enumerate()
+            {
+                let job = lab
+                    .input(&format!("{i}_{n}.json"), &job.encode().unwrap())
+                    .unwrap();
+                let error = lab.run(&kernel, &job).unwrap_err();
                 assert!(error.contains("built-in"), "{patch}: {error}");
             }
         }

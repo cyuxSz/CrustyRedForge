@@ -45,7 +45,7 @@ impl LanguageAdapter for GoAdapter {
     }
 
     fn prompt_rules(&self) -> &'static str {
-        "Go: one `package main` file with standard library imports only (bufio, bytes, encoding/binary, io, math/bits, os, slices, strconv, strings, unicode). From `os` use only Stdin, Stdout, Stderr and Exit. No renamed imports, cgo, `unsafe` or `//go:` directives. Reuse buffers across frames so the garbage collector has nothing to do."
+        "Go: one `package main` file with standard library imports only (bufio, bytes, encoding/binary, io, math/bits, os, slices, strconv, strings, unicode). From `os` use only Stdin, Stdout, Stderr and Exit. No goroutines, renamed imports, cgo, `unsafe` or `//go:` directives. Reuse buffers across frames so the garbage collector has nothing to do."
     }
 
     fn compile(
