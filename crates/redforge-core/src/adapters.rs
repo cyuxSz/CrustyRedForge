@@ -129,7 +129,7 @@ impl LanguageAdapter for RustAdapter {
     }
 
     fn prompt_rules(&self) -> &'static str {
-        "Rust (edition 2024): stdlib only, 64KB BufReader/BufWriter over stdin/stdout, reusable scratch buffers, zero heap allocs per frame; strict mode enforces #![forbid(unsafe_code)]."
+        "Rust (edition 2024): stdlib only, 64KB BufReader/BufWriter over stdin/stdout, reusable scratch buffers, zero heap allocs per frame, no `.clone()` or `Arc<Mutex<_>>` to quiet the borrow checker; use `wrapping_*`/`checked_*` math and `.get()`. No `std::fs`/`net`/`process`/`env`/`os`/`time`/`thread`, no `include*!`/`env!`/`asm!`, no `#[path]`/`#[link]`, and no macro that builds a path, an import or an attribute. Strict mode enforces #![forbid(unsafe_code)]."
     }
 
     fn compile(
@@ -185,7 +185,7 @@ impl LanguageAdapter for BloodAdapter {
     }
 
     fn prompt_rules(&self) -> &'static str {
-        "Blood (v0.0.24): package.blood locks `caps: [.Stdio]` + `test_caps: []`; write `namespace`, `pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError }`, `Vec` is in prelude (NO `std.collections`), indices are `u64` (NO `.to_usize()` / NO `as` casts — use `.to_u8()`/`.to_u32()`/`.to_u64()`), `@overflow(wrap)`, `[u8]` views (`v.view_of()`, `v.get_view(i)`), `std.SecureMap` for untrusted keys, NO `std.perf`, `dbg(...)`, `std.os`, `std.ffi`, or `extern`."
+        "Blood (v0.0.24): package.blood has `entry: \"<ns>.main\"` and locks `caps: [.Stdio]` + `test_caps: []`; write `namespace <ns>` with no `import` (use full `std.*` paths), `pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError }`, `Vec` is in prelude (NO `std.collections`), indices are `u64` (NO `.to_usize()` / NO `as` casts — use `.to_u8()`/`.to_u32()`/`.to_u64()`), `@overflow(wrap)`, `[u8]` views (`v.view_of()`, `v.get_view(i)`), raw I/O with `std.sys.Stdio.read_all_bytes`/`std.bytes.Reader`/`std.bytes.Bytes`, `///` comments attached with no blank line, no `@budget` on hot leaf functions, `std.SecureMap` for untrusted keys, NO `std.perf`, `std.time`, `std.rand`, `std.fs_ops`, `dbg(...)`, `std.os`, `std.ffi`, or `extern`."
     }
 
     fn compile(
@@ -244,7 +244,7 @@ impl LanguageAdapter for ZigAdapter {
     }
 
     fn prompt_rules(&self) -> &'static str {
-        "Zig (0.14): single-file `src/main.zig` with `pub fn main() !void`, `std.io.bufferedReader`/`bufferedWriter` over stdin/stdout, stack/comptime LUTs and `@Vector` SIMD; strict compiles Gate 1 with `-OReleaseSafe` (overflow/bounds checks) and Gate 2 with `-OReleaseFast`; use std.io for streams, no std.posix/std.os/std.fs/std.net/std.process/std.c/std.DynLib/@embedFile/@cImport."
+        "Zig (0.14): single-file `src/main.zig` with `pub fn main() !void`, `std.io.bufferedReaderSize(65536, std.io.getStdIn().reader())` and `std.io.BufferedWriter(65536, @TypeOf(out)){ .unbuffered_writer = out }` (there is no `bufferedWriterSize`), `+%`/`*%` where wrapping is intended so ReleaseSafe does not trap, stack/comptime LUTs and `@Vector` SIMD; strict compiles Gate 1 with `-OReleaseSafe` (overflow/bounds checks) and Gate 2 with `-OReleaseFast`; use std.io for streams, bind `const std = @import(\"std\");` once and never rename it, no @field/std.posix/std.os/std.fs/std.net/std.process/std.c/std.DynLib/@embedFile/@cImport."
     }
 
     fn compile(
@@ -510,7 +510,7 @@ impl LanguageAdapter for CAdapter {
     }
 
     fn prompt_rules(&self) -> &'static str {
-        "C17: single-file `src/main.c` using `<stdio.h>`/`<stdint.h>`/`<stdlib.h>`/`<string.h>`, 64KB `setvbuf` on stdin/stdout, reusable heap/stack buffers, zero UB (strict runs Gate 1 under `-fsanitize=address,undefined`), no system/popen/fopen/socket/getenv."
+        "C17: single-file `src/main.c` using `<stdio.h>`/`<stdint.h>`/`<stdlib.h>`/`<string.h>`, 64KB `setvbuf` on stdin/stdout, reusable heap/stack buffers (never `malloc(0)` or a NULL `fread`), unsigned wrapping math, checked decimal overflow (`acc > (UINT64_MAX - d) / 10`), only standard angle-bracket headers, zero UB (strict runs Gate 1 under `-fsanitize=address,undefined`), no system/popen/fopen/socket/getenv."
     }
 
     fn compile(
@@ -570,7 +570,7 @@ impl LanguageAdapter for CppAdapter {
     }
 
     fn prompt_rules(&self) -> &'static str {
-        "C++20: single-file `src/main.cpp` using `<cstdio>`/`<cstdint>`/`<vector>`/`<string_view>`, buffered `fread`/`fwrite`, zero UB (strict runs Gate 1 under `-fsanitize=address,undefined`), no system/popen/std::filesystem/std::ifstream."
+        "C++20: single-file `src/main.cpp` using `<cstdio>`/`<cstdint>`/`<vector>`/`<string_view>`, buffered `fread`/`fwrite`, unsigned wrapping math, only standard angle-bracket headers, zero UB (strict runs Gate 1 under `-fsanitize=address,undefined`), no system/popen/std::filesystem/std::ifstream."
     }
 
     fn compile(

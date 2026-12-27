@@ -53,6 +53,44 @@ fn evaluate_refuses_a_forbidden_candidate_before_compiling_anything() {
 }
 
 #[test]
+fn a_wrong_answer_and_an_unwritable_report_exit_with_an_error() {
+    let dir = work_dir("exit_codes");
+    std::fs::write(dir.join("empty.rs"), "fn main() {}\n").expect("write candidate");
+    let evaluate = ["evaluate", "--baseline", BASELINE, "--candidate"];
+    let short = ["--workdir", "ws", "--bench-runs", "1"];
+    let wrong = redforge(&dir, &[&evaluate[..], &["empty.rs"], &short[..]].concat());
+    assert!(!wrong.status.success());
+    let err = String::from_utf8_lossy(&wrong.stderr);
+    assert!(err.contains("failed verification"), "{err}");
+    let arena = ["arena", "--target", BASELINE, "--entry", BASELINE];
+    let report = ["--report-json", "missing/report.json"];
+    let unwritten = redforge(&dir, &[&arena[..], &report[..], &short[..]].concat());
+    assert!(!unwritten.status.success());
+    let err = String::from_utf8_lossy(&unwritten.stderr);
+    assert!(err.contains("failed writing arena JSON"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_misspelled_option_is_refused_with_the_valid_values() {
+    let dir = work_dir("typos");
+    for (option, value, valid) in [
+        ("--security-profile", "strickt", "relaxed"),
+        ("--corpus-profile", "stres", "standard"),
+        ("--langs", "rust,zigg", "zig"),
+        ("--entry", "rust:llmv:a.rs", "llvm"),
+    ] {
+        let out = redforge(&dir, &["arena", "--target", "absent.rs", option, value]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains(valid),
+            "{option}: {err}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn arena_only_fails_on_an_unverified_entry_when_asked_to() {
     let dir = work_dir("require_all");
     std::fs::write(

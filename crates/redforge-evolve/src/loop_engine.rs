@@ -140,8 +140,20 @@ pub struct GenerationSummary {
     pub winner_score: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopStatus {
+    #[default]
+    Completed,
+    NoImprovement,
+    OutputLanguageNotMet,
+    Cancelled,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoopOutcome {
+    #[serde(default)]
+    pub status: LoopStatus,
     pub target_name: String,
     pub toolchain: ToolchainStatus,
     pub baseline_sha256: String,
@@ -152,12 +164,13 @@ pub struct LoopOutcome {
     pub generations: Vec<GenerationSummary>,
     pub best_score: f64,
     /// How the champion did against the original in turns, on inputs the search never saw.
-    /// Missing when the champion is the original itself.
+    /// Missing when there is no champion.
     #[serde(default)]
     pub confirmation: Option<Duel>,
     /// Finalists that did not hold up in their duel, and why.
     #[serde(default)]
     pub discarded_finalists: Vec<String>,
+    /// Falls back to the baseline language when no source is available.
     pub best_language: Language,
     pub best_source_path: Option<PathBuf>,
     pub best_source_code: Option<String>,
@@ -294,9 +307,14 @@ where
             cb(ev);
         }
     };
+    let finish = |outcome: LoopOutcome| {
+        emit(ProgressEvent::Completed(outcome.clone()));
+        Ok(outcome)
+    };
+    let mut outcome = LoopOutcome::empty(cfg);
 
     if is_cancelled() {
-        return Err("Evolution cycle cancelled by user".into());
+        return finish(outcome);
     }
 
     if !ai_cfg.dry_run {
@@ -304,9 +322,13 @@ where
             .require_for_candidate(cfg.security_profile, allow_unsandboxed)?;
     }
     ai_cfg.validate_generation()?;
+    let _lock = redforge_core::compiler::lock_workspace(&cfg.workspace_dir)?;
     let corpus = Corpus::generate(&cfg.corpus)?;
-    let toolchain = ToolchainStatus::detect();
-    redforge_core::compiler::init_workspace(&cfg.workspace_dir).map_err(|e| e.to_string())?;
+    outcome.toolchain = ToolchainStatus::detect();
+    if is_cancelled() {
+        return finish(outcome);
+    }
+    let toolchain = &outcome.toolchain;
 
     let baseline_code = fs::read_to_string(&cfg.baseline_source).map_err(|e| {
         format!(
@@ -317,13 +339,13 @@ where
 
     let base_dir = cfg.workspace_dir.join("baseline");
     let base_adapter = adapter_for(cfg.baseline_language);
-    if !base_adapter.is_available(&toolchain) {
+    if !base_adapter.is_available(toolchain) {
         return Err(format!(
             "baseline language `{}` compiler is not installed on host",
             cfg.baseline_language.as_str()
         ));
     }
-    let base_backend = base_adapter.default_backend(&toolchain);
+    let base_backend = base_adapter.default_backend(toolchain);
 
     let allow_unsafe = cfg.security_profile.allow_unsafe_rust();
     let base_art = compile_candidate_with_toolchain(
@@ -332,14 +354,13 @@ where
         cfg.baseline_language,
         base_backend,
         &baseline_code,
-        &toolchain,
+        toolchain,
         allow_unsafe,
-    )
-    .map_err(|e| format!("baseline compile failed: {e}"))?;
-
+    );
     if is_cancelled() {
-        return Err("Evolution cycle cancelled by user".into());
+        return finish(outcome);
     }
+    let base_art = base_art.map_err(|e| format!("baseline compile failed: {e}"))?;
 
     let oracle = BaselineOracle::establish_with_scale(
         &base_art.binary_path,
@@ -351,7 +372,11 @@ where
         cfg.bench_runs,
         cfg.timeout_ms,
         cfg.bench_scale,
-    )?;
+    );
+    if is_cancelled() {
+        return finish(outcome);
+    }
+    let oracle = oracle?;
 
     let memory = EvolutionaryMemory::open(&cfg.memory_db).map_err(|e| e.to_string())?;
     let run_id = memory
@@ -388,11 +413,7 @@ where
         hw_digest: baseline_hw_digest.clone(),
         build: None,
     }];
-    let original = beam[0].clone();
-    let mut best_for_output_lang: Option<BeamEntry> = cfg
-        .output_language
-        .target_lang()
-        .and_then(|req| beam.iter().find(|b| b.lang == req).cloned());
+    let mut best_for_output_lang: Option<BeamEntry> = None;
     let collect_keep_dirs = |beam: &[BeamEntry], best_target: &Option<BeamEntry>| -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = beam.iter().filter_map(|b| b.work_dir.clone()).collect();
         if let Some(wd) = best_target.as_ref().and_then(|b| b.work_dir.clone())
@@ -416,10 +437,7 @@ where
     } else {
         cfg.explore_languages.clone()
     };
-    explore_languages.retain(|&l| adapter_for(l).is_available(&toolchain));
-    if explore_languages.is_empty() {
-        explore_languages.push(cfg.baseline_language);
-    }
+    explore_languages.retain(|&l| adapter_for(l).is_available(toolchain));
 
     let token_tracker = RunTokenTracker::new();
     let mut history = Vec::new();
@@ -446,10 +464,7 @@ where
     type CandidatePrepErr = Box<(CandidateProposal, String, Vec<PathBuf>)>;
 
     for generation in 1..=total_generations {
-        if is_cancelled() {
-            if history.is_empty() {
-                return Err("Evolution cycle cancelled by user".into());
-            }
+        if is_cancelled() || explore_languages.is_empty() {
             break;
         }
 
@@ -556,6 +571,9 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
             champion.hw_digest
         );
 
+        if is_cancelled() {
+            break;
+        }
         let batch = generate_candidates_tracked(
             ai_cfg,
             generation,
@@ -570,7 +588,17 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
             stagnant_gens,
             cfg.persistent,
             Some(&token_tracker),
-        )?;
+        );
+        if is_cancelled() {
+            break;
+        }
+        let mut batch = batch?;
+        // File and model batches can both ignore the requested languages.
+        if !cfg.explore_languages.is_empty() {
+            batch
+                .candidates
+                .retain(|p| explore_languages.contains(&p.language));
+        }
 
         // Phase A (Parallel): Compile + Gate 1 Bit-Exact (with ASan/UBSan/ReleaseSafe policy) + Self-Healing Repair Loop
         let mut compile_errors: Vec<(CandidateProposal, String, Vec<PathBuf>)> = Vec::new();
@@ -580,7 +608,7 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
             let mut handles = Vec::new();
             for (slot, initial_proposal) in batch.candidates.into_iter().enumerate() {
                 let ws = cfg.workspace_dir.clone();
-                let tc_ref = &toolchain;
+                let tc_ref = toolchain;
                 let max_repairs = cfg.max_repair_attempts;
                 let oracle_ref = &oracle;
                 let corpus_ref = &corpus;
@@ -800,9 +828,6 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
         if is_cancelled() {
             let keep_dirs = collect_keep_dirs(&beam, &best_for_output_lang);
             cleanup_losing_candidates(&gen_created_dirs, &keep_dirs);
-            if history.is_empty() {
-                return Err("Evolution cycle cancelled by user".into());
-            }
             break;
         }
 
@@ -998,9 +1023,6 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
         }
 
         if cancelled_in_gen {
-            if history.is_empty() {
-                return Err("Evolution cycle cancelled by user".into());
-            }
             break;
         }
 
@@ -1025,34 +1047,81 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
         .filter(|b| wanted.is_none_or(|lang| b.lang == lang))
         .filter(|b| b.build.is_some() && seen.insert(&b.fingerprint))
         .collect();
-    let confirmed = confirm_champion(cfg, &oracle, &original, &finalists, &memory, is_cancelled)?;
-    let best = &confirmed.entry;
-    let outcome = LoopOutcome {
-        target_name: cfg.target_name.clone(),
-        toolchain,
-        baseline_sha256: oracle.expected_sha256,
-        baseline_ms: oracle.baseline_telemetry.median_ms,
-        baseline_rss_kb: oracle.baseline_telemetry.hw.peak_rss_kb,
-        baseline_bytes: oracle.baseline_telemetry.binary_bytes,
-        baseline_hw_digest,
-        generations: history,
-        best_score: best.score,
-        confirmation: confirmed.duel,
-        discarded_finalists: confirmed.discarded,
-        best_language: best.lang,
-        best_source_path: best.source_path.clone(),
-        best_source_code: Some(best.code.clone()),
-        token_usage: token_tracker.snapshot(),
-        disk_reclaimed_bytes: total_reclaimed_bytes,
-    };
-    emit(ProgressEvent::Completed(outcome.clone()));
-    Ok(outcome)
+    // Stopping is the only way out of a persistent search, so its finalists still get their duel.
+    let stop_duels = || !cfg.persistent && is_cancelled();
+    let results = duel_finalists(
+        cfg,
+        &oracle,
+        &finalists,
+        &memory,
+        stop_duels,
+        &mut outcome.discarded_finalists,
+    )?;
+    outcome.baseline_sha256 = oracle.expected_sha256;
+    outcome.baseline_ms = oracle.baseline_telemetry.median_ms;
+    outcome.baseline_rss_kb = oracle.baseline_telemetry.hw.peak_rss_kb;
+    outcome.baseline_bytes = oracle.baseline_telemetry.binary_bytes;
+    outcome.baseline_hw_digest = baseline_hw_digest;
+    outcome.generations = history;
+    outcome.token_usage = token_tracker.snapshot();
+    outcome.disk_reclaimed_bytes = total_reclaimed_bytes;
+    outcome.select(results, wanted, is_cancelled());
+    finish(outcome)
 }
 
-struct Confirmed {
-    entry: BeamEntry,
-    duel: Option<Duel>,
-    discarded: Vec<String>,
+struct Confirmed<'a> {
+    entry: &'a BeamEntry,
+    duel: Duel,
+    rank: f64,
+    score: f64,
+}
+
+impl LoopOutcome {
+    fn empty(cfg: &LoopConfig) -> Self {
+        Self {
+            status: LoopStatus::Cancelled,
+            target_name: cfg.target_name.clone(),
+            toolchain: ToolchainStatus::default(),
+            baseline_sha256: String::new(),
+            baseline_ms: 0.0,
+            baseline_rss_kb: 0,
+            baseline_bytes: 0,
+            baseline_hw_digest: String::new(),
+            generations: Vec::new(),
+            best_score: 0.0,
+            confirmation: None,
+            discarded_finalists: Vec::new(),
+            best_language: cfg.baseline_language,
+            best_source_path: None,
+            best_source_code: None,
+            token_usage: TokenUsage::default(),
+            disk_reclaimed_bytes: 0,
+        }
+    }
+
+    fn select(&mut self, results: Vec<Confirmed<'_>>, wanted: Option<Language>, cancelled: bool) {
+        // A completed translation can trade speed for language. A stop keeps only gains.
+        let best = results
+            .into_iter()
+            .filter(|r| !cancelled || r.score > 0.0)
+            .reduce(|best, next| if next.rank > best.rank { next } else { best });
+        self.status = if cancelled {
+            LoopStatus::Cancelled
+        } else if best.is_some() {
+            LoopStatus::Completed
+        } else if wanted.is_some_and(|lang| lang != self.best_language) {
+            LoopStatus::OutputLanguageNotMet
+        } else {
+            LoopStatus::NoImprovement
+        };
+        if let Some(best) = best {
+            self.best_score = best.score;
+            self.confirmation = Some(best.duel);
+            self.best_language = best.entry.lang;
+            self.best_source_path = best.entry.source_path.clone();
+            self.best_source_code = Some(best.entry.code.clone());
+        }
+    }
 }
 
 /// What a finalist is chosen by. A search for time alone counts only the gain the interval
@@ -1074,19 +1143,18 @@ fn finalist_rank(
     proven_score(baseline, candidate, &counted, weights)
 }
 
-fn confirm_champion(
+fn duel_finalists<'a>(
     cfg: &LoopConfig,
     oracle: &BaselineOracle,
-    original: &BeamEntry,
-    finalists: &[&BeamEntry],
+    finalists: &[&'a BeamEntry],
     memory: &EvolutionaryMemory,
     is_cancelled: impl Fn() -> bool,
-) -> Result<Confirmed, String> {
+    discarded: &mut Vec<String>,
+) -> Result<Vec<Confirmed<'a>>, String> {
     let translation = cfg
         .output_language
         .target_lang()
-        .is_some_and(|wanted| wanted != original.lang);
-    let mut discarded = Vec::new();
+        .is_some_and(|wanted| wanted != cfg.baseline_language);
     let mut ground = None;
     let mut results = Vec::new();
     for &finalist in finalists {
@@ -1100,7 +1168,7 @@ fn confirm_champion(
             Some(ground) => ground,
             empty => match DuelGround::prepare(
                 &oracle.binary_path,
-                original.lang,
+                cfg.baseline_language,
                 &cfg.corpus,
                 cfg.bench_runs,
                 cfg.timeout_ms,
@@ -1159,30 +1227,18 @@ fn confirm_champion(
                     &build.telemetry,
                     &duel,
                 );
-                results.push((rank, finalist, score, duel));
+                results.push(Confirmed {
+                    rank,
+                    entry: finalist,
+                    score,
+                    duel,
+                });
             }
             Err(_) if is_cancelled() => break,
             Err(reason) => discarded.push(format!("{label}: {reason}")),
         }
     }
-    let best = results
-        .into_iter()
-        .reduce(|best, next| if next.0 > best.0 { next } else { best });
-    let (entry, duel) = match best {
-        Some((_, winner, score, duel)) => (
-            BeamEntry {
-                score,
-                ..winner.clone()
-            },
-            Some(duel),
-        ),
-        None => (original.clone(), None),
-    };
-    Ok(Confirmed {
-        entry,
-        duel,
-        discarded,
-    })
+    Ok(results)
 }
 
 pub fn save_outcome_json(outcome: &LoopOutcome, out_path: &Path) -> Result<(), String> {
@@ -1196,8 +1252,64 @@ mod tests {
     use redforge_core::duel::Interval;
 
     #[test]
-    fn beam_removes_nonadjacent_copies_but_keeps_other_compilers() {
-        let entry = |code: &str, backend| BeamEntry {
+    fn an_outcome_says_how_it_ended_and_only_keeps_what_was_confirmed() {
+        let slower = entry("slower", Backend::Llvm);
+        let faster = entry("faster", Backend::Llvm);
+        let confirmed = |entry, score| Confirmed {
+            entry,
+            duel: duel(1.1, 1.2),
+            rank: score,
+            score,
+        };
+        let end = |results, wanted, cancelled| {
+            let mut out = LoopOutcome {
+                status: LoopStatus::Completed,
+                target_name: String::new(),
+                toolchain: ToolchainStatus::default(),
+                baseline_sha256: String::new(),
+                baseline_ms: 0.,
+                baseline_rss_kb: 0,
+                baseline_bytes: 0,
+                baseline_hw_digest: String::new(),
+                generations: Vec::new(),
+                best_score: 0.,
+                confirmation: None,
+                discarded_finalists: Vec::new(),
+                best_language: Language::Rust,
+                best_source_path: None,
+                best_source_code: None,
+                token_usage: TokenUsage::default(),
+                disk_reclaimed_bytes: 0,
+            };
+            out.select(results, wanted, cancelled);
+            (out.status, out.best_source_code)
+        };
+        let both = || vec![confirmed(&slower, -1.), confirmed(&faster, 5.)];
+        assert_eq!(
+            end(both(), None, false),
+            (LoopStatus::Completed, Some("faster".into()))
+        );
+        assert_eq!(
+            end(both(), None, true),
+            (LoopStatus::Cancelled, Some("faster".into()))
+        );
+        assert_eq!(
+            end(vec![confirmed(&slower, -1.)], None, true),
+            (LoopStatus::Cancelled, None)
+        );
+        assert_eq!(end(vec![], None, false), (LoopStatus::NoImprovement, None));
+        assert_eq!(
+            end(vec![], Some(Language::Rust), false),
+            (LoopStatus::NoImprovement, None)
+        );
+        assert_eq!(
+            end(vec![], Some(Language::Zig), false),
+            (LoopStatus::OutputLanguageNotMet, None)
+        );
+    }
+
+    fn entry(code: &str, backend: Backend) -> BeamEntry {
+        BeamEntry {
             lang: Language::Rust,
             fingerprint: fingerprint(Language::Rust, backend, "rust", code),
             code: code.into(),
@@ -1206,7 +1318,25 @@ mod tests {
             work_dir: None,
             hw_digest: String::new(),
             build: None,
-        };
+        }
+    }
+
+    fn duel(low: f64, median: f64) -> Duel {
+        Duel {
+            seed: 1,
+            rounds: 9,
+            speedup: Interval {
+                low,
+                median,
+                high: 2.,
+            },
+            verdict: Verdict::Faster,
+            compute_speedup: None,
+        }
+    }
+
+    #[test]
+    fn beam_removes_nonadjacent_copies_but_keeps_other_compilers() {
         let mut beam = vec![
             entry("a", Backend::Llvm),
             entry("b", Backend::Llvm),
@@ -1220,17 +1350,6 @@ mod tests {
 
     #[test]
     fn finalists_rank_by_the_guaranteed_gain_and_keep_their_penalties() {
-        let duel = |low, median| Duel {
-            seed: 1,
-            rounds: 9,
-            speedup: Interval {
-                low,
-                median,
-                high: 2.,
-            },
-            verdict: Verdict::Faster,
-            compute_speedup: None,
-        };
         let telemetry = |warning_count| Telemetry {
             min_ms: 100.,
             median_ms: 100.,

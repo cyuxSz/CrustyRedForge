@@ -447,18 +447,17 @@ impl EvolutionaryMemory {
         let query = self.conn.prepare("SELECT * FROM dead_ends")?;
         let sql = if query.column_names().contains(&"sequence_hex") {
             "SELECT id, target_name, language, strategy, failure_reason, shrunk_hex, created_at, sequence_hex
-             FROM dead_ends ORDER BY id DESC LIMIT ?1"
+             FROM dead_ends ORDER BY created_at DESC, id DESC LIMIT ?1"
         } else {
             "SELECT id, target_name, language, strategy, failure_reason, shrunk_hex, created_at, NULL
-             FROM dead_ends ORDER BY id DESC LIMIT ?1"
+             FROM dead_ends ORDER BY created_at DESC, id DESC LIMIT ?1"
         };
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map(params![limit as i64], Self::map_dead_end)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Returns dead ends strictly scoped to `target_name` (indexed via `idx_dead_ends_target`)
-    /// so failures from unrelated projects never pollute the current kernel's prompt.
+    /// Repeated failures refresh created_at in place, including global review findings.
     pub fn recent_dead_ends_for_target(
         &self,
         target_name: &str,
@@ -467,8 +466,8 @@ impl EvolutionaryMemory {
         let mut stmt = self.conn.prepare(
             "SELECT id, target_name, language, strategy, failure_reason, shrunk_hex, created_at, sequence_hex
              FROM dead_ends
-             WHERE target_name = ?1
-             ORDER BY id DESC LIMIT ?2",
+             WHERE target_name IN (?1, 'global')
+             ORDER BY created_at DESC, id DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![target_name, limit as i64], Self::map_dead_end)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -606,6 +605,32 @@ mod tests {
         assert_eq!(
             rows[0].shrunk_counterexample_sequence_hex,
             Some(vec!["70".into(), "5a".into()])
+        );
+    }
+
+    #[test]
+    fn recurring_failures_outrank_newer_ids_and_include_global_reviews() {
+        let mem = EvolutionaryMemory::open(Path::new(":memory:")).unwrap();
+        for target in ["local", "global", "other"] {
+            mem.record_dead_end(target, "rust", "scan", "failed", None)
+                .unwrap();
+        }
+        mem.conn
+            .execute(
+                "UPDATE dead_ends SET created_at = '2000-01-01T00:00:00+00:00'",
+                [],
+            )
+            .unwrap();
+        mem.record_dead_end("local", "rust", "scan", "failed", None)
+            .unwrap();
+        assert_eq!(mem.recent_dead_ends(1).unwrap()[0].target_name, "local");
+        let rows = mem.recent_dead_ends_for_target("local", 3).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].target_name, "local");
+        assert_eq!(rows[1].target_name, "global");
+        assert_eq!(
+            mem.recent_dead_ends_for_target("global", 3).unwrap().len(),
+            1
         );
     }
 

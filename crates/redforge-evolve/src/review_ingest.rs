@@ -50,7 +50,7 @@ pub const REVIEW_TAXONOMY: &[ReviewPatternRule] = &[
     ReviewPatternRule {
         category: "integer_overflow_truncation",
         strategy: "review_checked_arithmetic",
-        guidance: "Avoid narrowing `as u32`/`as usize` casts and unchecked arithmetic on untrusted sizes; use `checked_*`, `saturating_*`, `try_from`, or explicit `@overflow(wrap)`.",
+        guidance: "Check narrowing conversions and arithmetic on untrusted sizes. Use explicit wrapping only where required by the baseline.",
         keywords: &[
             "overflow",
             "underflow",
@@ -99,7 +99,7 @@ pub const REVIEW_TAXONOMY: &[ReviewPatternRule] = &[
     ReviewPatternRule {
         category: "silent_error_swallowing",
         strategy: "review_explicit_error_handling",
-        guidance: "Never silently swallow errors (`let _ =`, `unwrap_or_default`, dropping invalid records silently) when the baseline propagates or surfaces errors.",
+        guidance: "Propagate errors exactly as the baseline does, including invalid records.",
         keywords: &[
             "swallow",
             "silently",
@@ -115,7 +115,7 @@ pub const REVIEW_TAXONOMY: &[ReviewPatternRule] = &[
     ReviewPatternRule {
         category: "unchecked_panic_or_unwrap",
         strategy: "review_no_panic_on_input",
-        guidance: "Eliminate `.unwrap()`, `.expect()`, and unchecked slice indexing on untrusted input frames; use `.get()`, `split_at_checked`, or explicit error paths.",
+        guidance: "Check bounds and handle malformed frames explicitly without panics or unchecked indexing.",
         keywords: &[
             "panic",
             "unwrap",
@@ -147,7 +147,7 @@ pub const REVIEW_TAXONOMY: &[ReviewPatternRule] = &[
     ReviewPatternRule {
         category: "secret_env_leakage",
         strategy: "review_secret_isolation",
-        guidance: "Never inherit host secrets/API keys into untrusted child processes or compilers (`env_clear()`), never put keys in URL query strings, and redact credentials from logs.",
+        guidance: "Keep secrets out of child processes, URLs and logs.",
         keywords: &[
             "secret",
             "api key",
@@ -181,7 +181,7 @@ pub const REVIEW_TAXONOMY: &[ReviewPatternRule] = &[
     ReviewPatternRule {
         category: "hash_dos_and_determinism",
         strategy: "review_deterministic_hashing",
-        guidance: "Guarantee bit-exact deterministic ordering (prefer `BTreeMap` / sorted output over `HashMap` iteration), avoid HashDoS on untrusted keys (`std.SecureMap` in Blood), and avoid NaN/FP ordering drift.",
+        guidance: "Keep output ordering deterministic, guard against hash flooding and preserve floating-point behavior including NaNs.",
         keywords: &[
             "determinis",
             "non-determinis",
@@ -198,7 +198,7 @@ pub const REVIEW_TAXONOMY: &[ReviewPatternRule] = &[
     ReviewPatternRule {
         category: "unsafe_soundness_ub",
         strategy: "review_soundness_ub_guard",
-        guidance: "Avoid undefined behavior (unaligned loads, aliasing `&mut`, `transmute`, use-after-free, buffer over-read); enforce `#![forbid(unsafe_code)]` in Rust and ASan+UBSan / `ReleaseSafe` in C/C++/Zig.",
+        guidance: "Avoid undefined behavior, invalid aliasing, unaligned loads, use-after-free and buffer over-reads.",
         keywords: &[
             "undefined behavior",
             "soundness",
@@ -216,7 +216,7 @@ pub const REVIEW_TAXONOMY: &[ReviewPatternRule] = &[
     ReviewPatternRule {
         category: "dead_code_warnings_api_drift",
         strategy: "review_zero_warnings_integrity",
-        guidance: "Maintain zero compiler/clippy warnings, preserve helper functions used by sibling modules, and keep public CLI/MCP/ABI contracts in sync.",
+        guidance: "Keep builds warning-free and preserve public interfaces.",
         keywords: &[
             "warning",
             "dead_code",
@@ -638,15 +638,36 @@ pub fn ingest_github_pr_reviews(
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    // `gh api --paginate` concatenates JSON arrays `[...][...]` across pages; normalize into one array.
-    let normalized = raw.replace("][", ",");
+    let normalized = merge_review_pages(&out.stdout)?;
     ingest_reviews_json(&normalized, db_path, target_name, anonymize)
+}
+
+fn merge_review_pages(raw: &[u8]) -> Result<String, String> {
+    let mut comments = Vec::new();
+    for page in serde_json::Deserializer::from_slice(raw).into_iter::<Vec<serde_json::Value>>() {
+        comments.extend(page.map_err(|e| format!("invalid review page: {e}"))?);
+    }
+    serde_json::to_string(&comments).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_boundaries_do_not_change_comment_text() {
+        let pages = br#"[{"body":"a[i][j]"}][]
+            [{"body":"second"}]"#;
+        let comments = extract_comment_bodies(&merge_review_pages(pages).unwrap()).unwrap();
+        assert_eq!(
+            comments,
+            [
+                ("rust".into(), "a[i][j]".into()),
+                ("rust".into(), "second".into())
+            ]
+        );
+        assert!(merge_review_pages(b"[][bad]").is_err());
+    }
 
     #[test]
     fn ingests_coderabbit_style_comments_into_sqlite_memory_anonymized() {

@@ -63,6 +63,44 @@ pub(crate) struct Job {
 }
 
 impl Job {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn screening_input(&mut self) -> Result<Vec<u8>, String> {
+        let mode = self.mode;
+        self.mode = "screen";
+        let input = self.encode();
+        self.mode = mode;
+        input
+    }
+
+    pub(crate) fn retain_valid(&mut self, valid: &[bool]) -> Result<(), String> {
+        if valid.len()
+            != self.cases.len() - self.original_cases + self.warm_up.len() + self.sample.len()
+        {
+            return Err("wrong number of screening results".into());
+        }
+        let mut keep = std::iter::repeat_n(true, self.original_cases).chain(valid.iter().copied());
+        self.cases.retain(|_| keep.next() == Some(true));
+        self.warm_up.retain(|_| keep.next() == Some(true));
+        self.sample.retain(|_| keep.next() == Some(true));
+        if self.mode == "bench" {
+            if self.warm_up.is_empty() {
+                self.warm_up.clone_from(&self.cases);
+            }
+            if self.sample.is_empty() {
+                self.sample.clone_from(&self.cases);
+                self.unseen_sample = false;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sample_len(&self) -> usize {
+        self.sample.len()
+    }
+
     pub(crate) fn calls(&self) -> usize {
         self.cases.len()
     }
