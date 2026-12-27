@@ -229,7 +229,7 @@ fn two_builds_of_a_program_are_compared_with_their_own_files() {
     let limits = ["--picture-max", "1", "--picture-average", "1"];
     let (ok, stdout, stderr) = run(&[&["--output", "out.pgm"], &limits[..]].concat());
     assert!(
-        ok && stdout.contains("up to 1.00 of 255"),
+        fine(ok, &stderr) && stdout.contains("up to 1.00 of 255"),
         "{stdout}{stderr}"
     );
     let (ok, _, stderr) = run(&["--picture-average", "1"]);
