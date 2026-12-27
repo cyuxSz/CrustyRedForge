@@ -98,11 +98,7 @@ An LLM alone is a great hypothesis generator, but a poor judge: it guesses perfo
 
 ## Native GPU UI (`redforge-ui`)
 
-<div align="center">
-  <img src="docs/assets/ui-preview.png" alt="KOVAL v1.5.0 native Bayer-dithered UI" width="960" />
-  <br />
-  <sub><em><code>redforge-ui</code> (native <code>egui</code> app in <code>#![forbid(unsafe_code)]</code> Rust): Option F emblem, 6-toolchain status badges (<code>CARGO</code>, <code>FORGE</code>, <code>BLOOD</code>, <code>ZIG</code>, <code>C/C++</code>, <code>RATTLE</code>), Bayer-dithered liquid-blood beam lines (0 textures, 0 heap allocs/frame), <code>CORPUS: STD|SEC|STRESS</code>, <code>SEC: STRICT|RELAXED</code>, <code>OUT: AUTO|RUST|BLOOD|ZIG|C|C++|RATTLE</code>, <code>CLEAN</code>, <code>STOP</code>, Gate 1.5 alerts, real <code>blood profile</code> telemetry, and per-run AI token counters.</em></sub>
-</div>
+The preview above shows the new interface, still in development. The current release (v1.5.0) is a native `egui` app in `#![forbid(unsafe_code)]` Rust, with toolchain status, corpus, security and output controls, Gate 1.5 alerts, `blood profile` telemetry and per-run token counters.
 
 ---
 
