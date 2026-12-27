@@ -306,7 +306,7 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
                     "tolerance": { "type": "number", "minimum": 0, "description": "Largest difference between numbers in text: absolute up to 1, relative above" },
                     "byte_tolerance": { "type": "integer", "minimum": 0, "description": "Largest difference between bytes, for uncompressed pictures" },
                     "rounds": { "type": "integer", "minimum": 1, "default": defaults::PROGRAM_ROUNDS },
-                    "timeout_ms": { "type": "integer", "minimum": 1, "default": defaults::PROGRAM_TIMEOUT_MS }
+                    "timeout_ms": { "type": "integer", "minimum": 250, "default": defaults::PROGRAM_TIMEOUT_MS }
                 }
             }
         },
@@ -330,7 +330,7 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
                     "files_path": { "type": "string", "description": "Folder it needs. Every run starts in a new copy of it" },
                     "outputs": { "type": "array", "items": { "type": "string" }, "description": "Files it has to write, relative to that folder" },
                     "rounds": { "type": "integer", "minimum": 1, "default": defaults::PROGRAM_ROUNDS },
-                    "timeout_ms": { "type": "integer", "minimum": 1, "default": defaults::PROGRAM_TIMEOUT_MS }
+                    "timeout_ms": { "type": "integer", "minimum": 250, "default": defaults::PROGRAM_TIMEOUT_MS }
                 }
             }
         },
@@ -348,7 +348,7 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
                     "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments of the program" },
                     "stdin_path": { "type": "string", "description": "File it gets as its standard input" },
                     "files_path": { "type": "string", "description": "Folder it needs. Every run starts in a new copy of it" },
-                    "timeout_ms": { "type": "integer", "minimum": 1, "default": defaults::PROGRAM_TIMEOUT_MS }
+                    "timeout_ms": { "type": "integer", "minimum": 250, "default": defaults::PROGRAM_TIMEOUT_MS }
                 }
             }
         },
