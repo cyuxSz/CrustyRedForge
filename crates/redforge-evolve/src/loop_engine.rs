@@ -1055,25 +1055,23 @@ struct Confirmed {
     discarded: Vec<String>,
 }
 
-fn best_duel<T>(weights: &ScoreWeights, results: Vec<(T, f64, Duel)>) -> Option<(T, f64, Duel)> {
-    let rank = |(_, score, duel): &(T, f64, Duel)| {
-        if weights.latency > 0.0
-            && weights.memory == 0.0
-            && weights.binary_size == 0.0
-            && weights.cpu_cycles == 0.0
-        {
-            duel.speedup.low
-        } else {
-            *score
-        }
-    };
-    results.into_iter().reduce(|best, next| {
-        if rank(&next) > rank(&best) {
-            next
-        } else {
-            best
-        }
-    })
+/// What a finalist is chosen by. A search for time alone counts only the gain the interval
+/// guarantees, with the same penalties as any other score.
+fn finalist_rank(
+    weights: &ScoreWeights,
+    baseline: &Telemetry,
+    candidate: &Telemetry,
+    duel: &Duel,
+) -> f64 {
+    let mut counted = duel.clone();
+    if weights.latency > 0.0
+        && weights.memory == 0.0
+        && weights.binary_size == 0.0
+        && weights.cpu_cycles == 0.0
+    {
+        counted.speedup.median = counted.speedup.low;
+    }
+    proven_score(baseline, candidate, &counted, weights)
 }
 
 fn confirm_champion(
@@ -1151,13 +1149,22 @@ fn confirm_champion(
                         )
                         .map_err(|e| e.to_string())?;
                 }
-                results.push((finalist, score, duel));
+                let rank = finalist_rank(
+                    &cfg.weights,
+                    &oracle.baseline_telemetry,
+                    &build.telemetry,
+                    &duel,
+                );
+                results.push((rank, finalist, score, duel));
             }
             Err(reason) => discarded.push(format!("{label}: {reason}")),
         }
     }
-    let (entry, duel) = match best_duel(&cfg.weights, results) {
-        Some((winner, score, duel)) => (
+    let best = results
+        .into_iter()
+        .reduce(|best, next| if next.0 > best.0 { next } else { best });
+    let (entry, duel) = match best {
+        Some((_, winner, score, duel)) => (
             BeamEntry {
                 score,
                 ..winner.clone()
@@ -1207,7 +1214,7 @@ mod tests {
     }
 
     #[test]
-    fn later_duel_can_win_by_lower_bound_or_weighted_score() {
+    fn finalists_rank_by_the_guaranteed_gain_and_keep_their_penalties() {
         let duel = |low, median| Duel {
             seed: 1,
             rounds: 9,
@@ -1219,17 +1226,34 @@ mod tests {
             verdict: Verdict::Faster,
             compute_speedup: None,
         };
-        let a = duel(1.05, 1.8);
-        let b = duel(1.3, 1.4);
+        let telemetry = |warning_count| Telemetry {
+            min_ms: 100.,
+            median_ms: 100.,
+            p95_ms: 100.,
+            stddev_ms: 0.,
+            jitter_pct: 0.,
+            binary_bytes: 1000,
+            warning_count,
+            rss_regression_warning: None,
+            hw: Default::default(),
+        };
         let time = ScoreWeights {
             latency: 100.,
             memory: 0.,
             cpu_cycles: 0.,
             binary_size: 0.,
         };
+        let rank = |weights: &ScoreWeights, warnings, low, median| {
+            finalist_rank(
+                weights,
+                &telemetry(0),
+                &telemetry(warnings),
+                &duel(low, median),
+            )
+        };
+        assert!(rank(&time, 0, 1.3, 1.4) > rank(&time, 0, 1.05, 1.8));
         let mixed = ScoreWeights::default();
-        let wins = vec![("first", 20., a), ("second", 10., b)];
-        assert_eq!(best_duel(&time, wins.clone()).unwrap().0, "second");
-        assert_eq!(best_duel(&mixed, wins).unwrap().0, "first");
+        assert!(rank(&mixed, 0, 1.3, 1.4) < rank(&mixed, 0, 1.05, 1.8));
+        assert!(rank(&time, 0, 1.10, 1.15) > rank(&time, 5, 1.12, 1.16));
     }
 }

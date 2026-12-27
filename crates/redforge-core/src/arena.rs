@@ -151,6 +151,11 @@ impl ArenaReport {
             .collect()
     }
 
+    /// Whether somebody was left unmeasured because the arena was stopped.
+    pub fn was_stopped(&self) -> bool {
+        any_cancelled(&self.entries)
+    }
+
     /// Renders a reproducible Markdown comparison table (latency, RSS, binary, tokens, safety).
     pub fn to_markdown(&self) -> String {
         let mut md = String::new();
@@ -224,7 +229,12 @@ impl ArenaReport {
                 e.score_delta
             ));
         }
-        let name = |id: &Option<String>| id.as_deref().unwrap_or("the original").to_string();
+        let nobody = if self.was_stopped() {
+            "none, the arena was stopped"
+        } else {
+            "the original"
+        };
+        let name = |id: &Option<String>| id.as_deref().unwrap_or(nobody).to_string();
         md.push_str(&format!(
             "\n- **Winner:** `{}`\n- **Best by goal:** time `{}` · memory `{}` · size `{}`\n",
             name(&self.winner_id),
@@ -267,6 +277,12 @@ pub enum ArenaProgress {
         total: usize,
         entry: Box<ArenaEntry>,
     },
+}
+
+fn any_cancelled(entries: &[ArenaEntry]) -> bool {
+    entries
+        .iter()
+        .any(|e| e.error.as_deref() == Some(CANCELLED))
 }
 
 /// Why an entry has no result after the arena was stopped.
@@ -621,10 +637,12 @@ pub fn run_arena_live(
             language: proposal.language,
             backend: proposal.backend,
         });
-        let repairer =
-            |attempt: u32| proposer.filter(|_| attempt < cfg.max_repair_attempts && !cancelled());
+        let repairer = |attempt: u32| proposer.filter(|_| attempt < cfg.max_repair_attempts);
         let mut attempt = 0u32;
         let eval_res = loop {
+            if cancelled() {
+                break Err((CANCELLED.to_string(), attempt));
+            }
             let work_dir = cfg.workspace_dir.join(format!(
                 "arena_{slot}_{}_{}_r{attempt}",
                 proposal.id,
@@ -654,6 +672,9 @@ pub fn run_arena_live(
                     let Some(proposer) = repairer(attempt).filter(|_| !gate1.passed) else {
                         break Ok((art, gate1, attempt));
                     };
+                    if cancelled() {
+                        break Err((CANCELLED.to_string(), attempt));
+                    }
                     let reason = crate::oracle::runtime_feedback(
                         gate1.failure_reason.as_deref().unwrap_or_default(),
                     );
@@ -681,6 +702,9 @@ pub fn run_arena_live(
                     let Some(proposer) = repairer(attempt) else {
                         break Err((err_str, attempt));
                     };
+                    if cancelled() {
+                        break Err((CANCELLED.to_string(), attempt));
+                    }
                     attempt += 1;
                     match proposer.repair(
                         &Repair {
@@ -724,9 +748,12 @@ pub fn run_arena_live(
             .saturating_sub(before_tok.repair_tokens);
         let entry_tok_total = d_prompt.saturating_add(d_comp);
 
-        // Measuring is the longest step, so a stop that arrives while compiling skips it.
+        // Measuring is the longest step, so a stop that arrives while compiling skips it. An entry
+        // that already failed had nothing left to measure and keeps its reason.
         let eval_res = match eval_res {
-            Ok((_, _, repairs)) if cancelled() => Err((CANCELLED.to_string(), repairs)),
+            Ok((_, gate1, repairs)) if cancelled() && gate1.passed => {
+                Err((CANCELLED.to_string(), repairs))
+            }
             other => other,
         };
         match eval_res {
@@ -819,9 +846,7 @@ pub fn run_arena_live(
     if !source_files.is_empty() || candidates_file.is_none() {
         entries.sort_by_key(|e| e.id.strip_prefix('P').and_then(|s| s.parse::<usize>().ok()));
     }
-    let stopped = entries
-        .iter()
-        .any(|e| e.error.as_deref() == Some(CANCELLED));
+    let stopped = any_cancelled(&entries);
     let winner_id = entries
         .iter()
         .filter(|e| !stopped && e.gate1_passed && e.score_delta > 0.0)

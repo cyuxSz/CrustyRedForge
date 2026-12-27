@@ -265,18 +265,19 @@ fn a_stopped_arena_keeps_what_it_measured_and_names_no_winner() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let dir = TempDir::new("arena_stop");
-    let program = dir.0.join("echo.rs");
-    fs::write(&program, echo_program("")).unwrap();
+    let (slow, program) = (dir.0.join("slow.rs"), dir.0.join("echo.rs"));
+    std::fs::write(&slow, slow_echo()).unwrap();
+    std::fs::write(&program, echo_program("")).unwrap();
     let cfg = ArenaConfig {
         target_name: "stop".into(),
-        baseline_source: program.clone(),
+        baseline_source: slow,
         baseline_language: Language::Rust,
         languages: vec![],
         workspace_dir: dir.0.join("ws"),
         security_profile: SecurityProfile::Strict,
         max_repair_attempts: 0,
-        warmup_runs: 0,
-        bench_runs: 1,
+        warmup_runs: 1,
+        bench_runs: 15,
         bench_scale: 1,
         timeout_ms: 60_000,
         corpus: CorpusConfig::default(),
@@ -300,11 +301,16 @@ fn a_stopped_arena_keeps_what_it_measured_and_names_no_winner() {
         seen.into_inner(),
         ["0/3", "P1", "1/3 P1", "2/3 P2", "3/3 P3"]
     );
-    assert!(report.entries[0].gate1_passed);
+    assert!(
+        report.entries[0].score_delta > 0.0,
+        "it would have won: {:?}",
+        report.entries[0]
+    );
     for skipped in &report.entries[1..] {
         assert_eq!(skipped.error.as_deref(), Some(CANCELLED));
     }
     assert!(report.winner_id.is_none() && report.best_by_goal.size.is_none());
+    assert!(!report.to_markdown().contains("the original"));
     let early = run_arena_cancellable(&cfg, &entries, None, None, &cancel, |_| {});
     assert_eq!(early.err().as_deref(), Some(CANCELLED));
 }
@@ -347,6 +353,12 @@ fn echo_program(extra: &str) -> String {
         "use std::io::{{Read, Write}};\nfn main() {{\n    let mut data = Vec::new();\n    \
          std::io::stdin().lock().read_to_end(&mut data).unwrap();\n    {extra}\n    \
          std::io::stdout().lock().write_all(&data).unwrap();\n}}\n"
+    )
+}
+
+fn slow_echo() -> String {
+    echo_program(
+        "for _ in 0..40 { for b in data.iter_mut() { *b = std::hint::black_box(*b).reverse_bits(); } }",
     )
 }
 
@@ -438,10 +450,7 @@ fn caching_the_same_work_does_not_win_the_duel() {
 #[test]
 fn a_steady_gain_wins_and_says_by_how_much() {
     let dir = TempDir::new("duel_gain");
-    let slow = echo_program(
-        "for _ in 0..40 { for b in data.iter_mut() { *b = std::hint::black_box(*b).reverse_bits(); } }",
-    );
-    let report = arena_between(&dir, &slow, &echo_program(""));
+    let report = arena_between(&dir, &slow_echo(), &echo_program(""));
     let duel = report.entries[0].duel.as_ref().expect("the entry duelled");
     assert!(duel.speedup.low > 1.5, "{duel:?}");
     assert_eq!(report.winner_id.as_deref(), Some("P1"));
