@@ -201,11 +201,25 @@ pub fn compiler_feedback(input: &str) -> String {
 
 pub(crate) fn compiler_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[cfg(target_os = "linux")]
-    if let Some(limit) = crate::sandbox::resolve_exe_path("prlimit") {
-        let mut cmd = Command::new(limit);
-        cmd.args(["--data=4294967296", "--fsize=4294967296", "--"])
-            .arg(program);
-        return cmd;
+    {
+        // Raising a lower hard limit fails, and then no compiler would start.
+        static PRLIMIT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        let limited = |limit: &Path, program: &std::ffi::OsStr| {
+            let mut cmd = Command::new(limit);
+            cmd.args(["--data=4294967296", "--fsize=4294967296", "--"])
+                .arg(program);
+            cmd
+        };
+        let usable = PRLIMIT.get_or_init(|| {
+            crate::sandbox::resolve_exe_path("prlimit").filter(|limit| {
+                let probe = limited(limit, "/bin/true".as_ref());
+                run_supervised(probe, StdinSource::Null, true, &Limits::with_timeout(3000))
+                    .is_ok_and(|out| out.status.success())
+            })
+        });
+        if let Some(limit) = usable {
+            return limited(limit, program.as_ref());
+        }
     }
     Command::new(program)
 }
@@ -569,8 +583,11 @@ pub fn init_workspace(path: &Path) -> std::io::Result<()> {
     if marker.symlink_metadata().is_ok_and(|m| m.is_file()) {
         return Ok(());
     }
-    fs::File::create_new(marker)?;
-    Ok(())
+    match fs::File::create_new(&marker) {
+        // Another run may have marked the same folder just now.
+        Err(_) if marker.symlink_metadata().is_ok_and(|m| m.is_file()) => Ok(()),
+        created => created.map(|_| ()),
+    }
 }
 
 fn can_clean(path: &Path) -> bool {

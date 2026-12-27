@@ -841,6 +841,11 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                 prep.artifact.budget_warnings.clone(),
                 prep.artifact.warning_count,
             );
+            // Stopping kills the running job, which says nothing about the candidate.
+            if !report.gate1.passed && is_cancelled() {
+                cancelled_in_gen = true;
+                break;
+            }
 
             let _ = memory.record_candidate(
                 run_id,
@@ -1098,13 +1103,17 @@ fn confirm_champion(
         };
         let ground = match &mut ground {
             Some(ground) => ground,
-            empty => empty.insert(DuelGround::prepare(
+            empty => match DuelGround::prepare(
                 &oracle.binary_path,
                 original.lang,
                 &cfg.corpus,
                 cfg.bench_runs,
                 cfg.timeout_ms,
-            )?),
+            ) {
+                Ok(ready) => empty.insert(ready),
+                Err(_) if is_cancelled() => break,
+                Err(error) => return Err(error),
+            },
         };
         if is_cancelled() {
             break;
@@ -1157,6 +1166,7 @@ fn confirm_champion(
                 );
                 results.push((rank, finalist, score, duel));
             }
+            Err(_) if is_cancelled() => break,
             Err(reason) => discarded.push(format!("{label}: {reason}")),
         }
     }

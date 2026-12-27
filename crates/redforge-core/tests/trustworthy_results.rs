@@ -309,7 +309,9 @@ fn a_stopped_arena_keeps_what_it_measured_and_names_no_winner() {
     for skipped in &report.entries[1..] {
         assert_eq!(skipped.error.as_deref(), Some(CANCELLED));
     }
-    assert!(report.winner_id.is_none() && report.best_by_goal.size.is_none());
+    let best = &report.best_by_goal;
+    assert!(report.winner_id.is_none() && best.time.is_none());
+    assert!(best.memory.is_none() && best.size.is_none());
     assert!(!report.to_markdown().contains("the original"));
     let early = run_arena_cancellable(&cfg, &entries, None, None, &cancel, |_| {});
     assert_eq!(early.err().as_deref(), Some(CANCELLED));

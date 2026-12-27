@@ -296,6 +296,12 @@ fn check_use_tree<'a>(
             Some(Tok::Ident(name)) => {
                 path.push(name);
                 i += 1;
+                if is_banned_rust_macro(name) {
+                    return Err(forbidden(format!("importing {name}")));
+                }
+                if toks.get(i) == Some(&Tok::Punct(b'$')) {
+                    return Err(forbidden("macro-generated import"));
+                }
                 if path.first() == Some(&"std")
                     && path.get(1).is_some_and(|m| is_banned_rust_module(m))
                 {
@@ -339,6 +345,7 @@ fn check_use_tree<'a>(
                 }
                 i += 1;
             }
+            Some(Tok::Punct(b'$')) => return Err(forbidden("macro-generated import")),
             _ => {}
         }
         path.truncate(base);
@@ -356,8 +363,9 @@ fn check_rust_macros(toks: &[Tok<'_>]) -> Result<(), String> {
             [Ident("extern"), Ident("crate"), ..] => return Err(forbidden("extern crate")),
             [Punct(b'$'), Ident(_), PathSep | Punct(b'!'), ..]
             | [PathSep, Punct(b'$'), ..]
-            | [Punct(b'#'), Punct(b'['), Punct(b'$'), ..]
-            | [Punct(b'#'), Punct(b'!'), Punct(b'['), Punct(b'$'), ..] => {
+            | [Ident("std"), Punct(b'$'), ..]
+            | [Punct(b'#'), Punct(b'$'), ..]
+            | [Punct(b'#'), Punct(b'!'), Punct(b'$'), ..] => {
                 return Err(forbidden("macro-generated path, invocation or attribute"));
             }
             [Ident("debug_assertions" | "overflow_checks"), ..] => {
@@ -381,6 +389,12 @@ fn check_rust_macros(toks: &[Tok<'_>]) -> Result<(), String> {
                     args = None;
                 }
                 depth = depth.saturating_sub(1);
+            }
+            // A lone `#` could become an attribute once the macro puts it before a bracket.
+            Punct(b'#')
+                if args.is_some() && !matches!(toks.get(i + 1), Some(Punct(b'[' | b'!'))) =>
+            {
+                return Err(forbidden("macro argument #"));
             }
             Ident(name)
                 if args.is_some()
@@ -417,7 +431,8 @@ fn check_rust(toks: &[Tok<'_>]) -> Result<(), String> {
                 _ => {}
             },
             Tok::Ident(name)
-                if is_banned_rust_macro(name) && toks.get(i + 1) == Some(&Tok::Punct(b'!')) =>
+                if is_banned_rust_macro(name)
+                    && matches!(toks.get(i + 1), Some(Tok::Punct(b'!' | b'$'))) =>
             {
                 return Err(forbidden(format!("{name}!")));
             }
@@ -439,6 +454,9 @@ fn check_rust(toks: &[Tok<'_>]) -> Result<(), String> {
                                     attribute_end = open + offset + 1;
                                     break;
                                 }
+                            }
+                            Tok::Punct(b'$') => {
+                                return Err(forbidden("macro-generated attribute"));
                             }
                             Tok::Ident(name) if is_banned_rust_attribute(name) => {
                                 return Err(forbidden(format!("#[{name}]")));
@@ -511,7 +529,8 @@ fn check_zig(toks: &[Tok<'_>], allow_unsafe: bool) -> Result<(), String> {
                 }
                 continue;
             }
-            Tok::Builtin(name @ ("cImport" | "embedFile")) => {
+            // `@field(@This(), "std")` would name the library where only identifiers are checked.
+            Tok::Builtin(name @ ("cImport" | "embedFile" | "field")) => {
                 return Err(forbidden(format!("@{name}")));
             }
             Tok::Builtin("extern") if !allow_unsafe => return Err(forbidden("@extern")),
@@ -756,7 +775,7 @@ fn check_c_family(src: &str, lang: Language, allow_unsafe: bool) -> Result<(), S
     }
     let spliced = splice_lines(src);
     // A raw string keeps its line breaks, so splicing it would move its end.
-    if lang == Language::Cpp && matches!(spliced, Cow::Owned(_)) && src.contains("R\"") {
+    if lang == Language::Cpp && matches!(spliced, Cow::Owned(_)) && spliced.contains("R\"") {
         return Err("a raw string together with a line continuation cannot be checked".into());
     }
     let toks = tokenize(&spliced, lang);
@@ -971,6 +990,45 @@ mod tests {
                 &["#include <stdio.h>\n/* open */ fread(buf,1,n,stdin); fwrite(buf,1,n,stdout);"],
             );
         }
+    }
+
+    #[test]
+    fn renamed_macros_and_split_tokens_do_not_pass() {
+        assert_rejected(
+            Language::Rust,
+            &[
+                "use std::include_str as s; fn main() { s!(\"x\"); }",
+                "use core::{include_bytes as s}; fn main() { s!(\"x\"); }",
+                "use std::option_env as s; fn main() { s!(\"x\"); }",
+                "macro_rules! m { ($x:ident) => { use std::{$x}; }; } m!(process);",
+                "macro_rules! m { ($($x:tt)*) => { use std $($x)*; }; } m!(::process);",
+                "macro_rules! m { ($a:tt) => { std $a process::exit(1) }; }",
+                "macro_rules! m { ($a:tt) => { include_str $a (\"x\") }; }",
+                "macro_rules! m { ($a:meta) => { #[cfg_attr(all(), $a)] mod x; }; }",
+                "macro_rules! m { ($a:tt) => { #$a mod x; }; }",
+                "macro_rules! m { ($a:tt) => { $a [path = \"x\"] mod x; }; } m!(#);",
+            ],
+        );
+        assert_accepted(
+            Language::Rust,
+            &[
+                "use std::io::{self, Read, Write as W}; fn main() { print!(\"{:#?}\", 1); }",
+                "macro_rules! add { ($a:expr, $b:expr) => { $a + $b }; } fn main() { add!(1, 2); }",
+            ],
+        );
+        assert_rejected(
+            Language::Zig,
+            &[
+                "const std = @import(\"std\"); const s = @field(@This(), \"std\");",
+                "const builtin = @import(\"builtin\"); const b = @field(@This(), \"builtin\");",
+            ],
+        );
+        assert_rejected(
+            Language::Cpp,
+            &[
+                "const char *s = R\\\n\"(x)\\\n\" /*\n)\"; int main() { return system(\"id\"); }\n/* */",
+            ],
+        );
     }
 
     #[test]
