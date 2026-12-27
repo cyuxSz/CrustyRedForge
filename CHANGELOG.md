@@ -1,7 +1,7 @@
 # Changelog
 
 ## Unreleased
-- `koval program` compares two builds of any program with its own arguments, input and files. Both have to end with the same code and write the same, or stay within a tolerance you declare. Then it compares time, startup, memory and size. Over MCP it is `koval_compare_programs`.
+- `koval program` compares two builds of any program with its own arguments, input and files. Both have to end with the same code and write the same, or stay within a tolerance you declare. Then it compares time, startup, memory and size. It fails when the new one is worse for the goal, or when there is no output to compare. Over MCP it is `koval_compare_programs`.
 - `evolve`, `arena`, `evaluate`, `sweep` and their MCP tools accept a goal (`speed`, `memory`, `size` or `balanced`) and limits. For example, `--goal memory --min-gain 30 --max-slower 5` only accepts a program that uses at least 30% less memory and is proven to be at most 5% slower.
 - Peak memory is measured again on Windows, also for programs that end at once. It always came out as zero before, after waiting for the whole time limit.
 - `doctor` measures a small program before it says that Windows can measure memory.

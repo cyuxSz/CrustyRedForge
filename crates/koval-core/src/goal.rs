@@ -161,8 +161,15 @@ impl Limits {
             {
                 return Some(format!("it uses {:.1}% more memory", -less));
             }
-            if self.less_memory.is_some_and(|least| less < least) {
-                return Some(format!("it uses {less:.1}% less memory, not enough"));
+            if let Some(least) = self.less_memory {
+                if less < least {
+                    return Some(format!("it uses {less:.1}% less memory, not enough"));
+                }
+                if least > 0.0 && !rss_differs(before, after) {
+                    return Some(format!(
+                        "it uses {less:.1}% less memory, which can be noise"
+                    ));
+                }
             }
         }
         let (before, after) = (base.binary_bytes, cand.binary_bytes);
@@ -264,6 +271,15 @@ mod tests {
         assert!(score(8_000, 1000, &a_bit_slower) < 0.0, "too little gain");
         assert!(score(6_000, 1200, &a_bit_slower) < 0.0, "too large");
         assert!(score(0, 1000, &a_bit_slower) < 0.0, "not measured");
+
+        let limits = Limits {
+            less_memory: Some(2.0),
+            ..Default::default()
+        };
+        let reason = limits.broken(&base, &telemetry(9_700, 1000), &a_bit_slower);
+        assert!(reason.unwrap().contains("noise"));
+        let clear = limits.broken(&base, &telemetry(9_000, 1000), &a_bit_slower);
+        assert_eq!(clear, None);
     }
 
     #[test]
