@@ -152,7 +152,7 @@ impl ArenaReport {
             .collect()
     }
 
-    /// Whether somebody was left unmeasured because the arena was stopped.
+    /// Whether somebody was left without a final result because the arena was stopped.
     pub fn was_stopped(&self) -> bool {
         any_cancelled(&self.entries)
     }
@@ -287,7 +287,7 @@ fn any_cancelled(entries: &[ArenaEntry]) -> bool {
 }
 
 /// Why an entry has no result after the arena was stopped.
-pub const CANCELLED: &str = "cancelled before it was measured";
+pub const CANCELLED: &str = "cancelled before its result was final";
 
 fn failed_entry(id: String, language: Language, backend: Backend, reason: String) -> ArenaEntry {
     ArenaEntry {
@@ -445,14 +445,19 @@ pub fn run_arena_live(
         cfg.bench_scale,
     )?;
 
-    let duel_ground = DuelGround::prepare_scaled(
-        &base_art.binary_path,
-        cfg.baseline_language,
-        &cfg.corpus,
-        cfg.bench_runs,
-        cfg.timeout_ms,
-        cfg.bench_scale,
-    )?;
+    let prepare_ground = || {
+        DuelGround::prepare_scaled(
+            &base_art.binary_path,
+            cfg.baseline_language,
+            &cfg.corpus,
+            cfg.bench_runs,
+            cfg.timeout_ms,
+            cfg.bench_scale,
+        )
+    };
+    let duel_ground = prepare_ground()?;
+    // Ready before anything is spent on candidates, so a failure here cannot lose their results.
+    let second_ground = prepare_ground()?;
 
     let tracker = RunTokenTracker::new();
     let mut entries = Vec::new();
@@ -855,14 +860,20 @@ pub fn run_arena_live(
     if !source_files.is_empty() || candidates_file.is_none() {
         entries.sort_by_key(|e| e.id.strip_prefix('P').and_then(|s| s.parse::<usize>().ok()));
     }
-    let stopped = any_cancelled(&entries);
-    let winner_id = if stopped {
+    let winner_id = if any_cancelled(&entries) {
         None
     } else {
-        confirm_winner(cfg, &oracle, &mut entries, finalists)?
+        confirm_winner(
+            cfg,
+            &oracle,
+            &second_ground,
+            &mut entries,
+            finalists,
+            cancelled,
+        )
     };
 
-    let best_by_goal = if stopped {
+    let best_by_goal = if any_cancelled(&entries) {
         BestByGoal::default()
     } else {
         BestByGoal::among(&entries, &oracle.baseline_telemetry)
@@ -902,48 +913,39 @@ struct Finalist {
 }
 
 /// The best score may be luck, so its entry duels again on other inputs and keeps that result.
-/// Whoever leads after it does the same, until the leader is one that repeated its gain.
+/// Whoever leads after it does the same, until the leader is one that repeated its gain. A leader
+/// that could not repeat it because the arena was stopped is marked as cancelled.
 fn confirm_winner(
     cfg: &ArenaConfig,
     oracle: &BaselineOracle,
+    ground: &DuelGround,
     entries: &mut [ArenaEntry],
     mut finalists: Vec<Finalist>,
-) -> Result<Option<String>, String> {
-    let mut ground = None;
+    cancelled: impl Fn() -> bool,
+) -> Option<String> {
     loop {
-        let Some(best) = entries
+        let best = entries
             .iter_mut()
             .filter(|e| e.gate1_passed && e.score_delta > 0.0)
-            .max_by(|a, b| a.score_delta.total_cmp(&b.score_delta))
-        else {
-            return Ok(None);
-        };
+            .max_by(|a, b| a.score_delta.total_cmp(&b.score_delta))?;
         let Some(index) = finalists.iter().position(|f| f.id == best.id) else {
-            return Ok(Some(best.id.clone()));
+            return Some(best.id.clone());
         };
-        let mut finalist = finalists.swap_remove(index);
-        if ground.is_none() {
-            ground = Some(DuelGround::prepare_scaled(
-                &oracle.binary_path,
-                cfg.baseline_language,
-                &cfg.corpus,
-                cfg.bench_runs,
-                cfg.timeout_ms,
-                cfg.bench_scale,
-            )?);
+        if cancelled() {
+            best.error = Some(CANCELLED.into());
+            return None;
         }
+        let mut finalist = finalists.swap_remove(index);
         let report = &mut finalist.report;
-        best.duel = ground.as_ref().and_then(|ground| {
-            ground.settle(
-                report,
-                &finalist.checked_bin,
-                &finalist.release_bin,
-                best.language,
-                !cfg.security_profile.allow_unsafe_rust(),
-                &oracle.baseline_telemetry,
-                &cfg.weights,
-            )
-        });
+        best.duel = ground.settle(
+            report,
+            &finalist.checked_bin,
+            &finalist.release_bin,
+            best.language,
+            !cfg.security_profile.allow_unsafe_rust(),
+            &oracle.baseline_telemetry,
+            &cfg.weights,
+        );
         best.gate1_passed = report.gate1.passed;
         best.error.clone_from(&report.gate1.failure_reason);
         best.score_delta = report.score_delta;

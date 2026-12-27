@@ -1330,8 +1330,16 @@ fn record_rule(
     if result.score <= 0.0 || result.duel.verdict != Verdict::Faster {
         return Ok(());
     }
-    let base = oracle.baseline_telemetry.hw.peak_rss_kb;
-    let rss = build.telemetry.hw.peak_rss_kb;
+    let baseline = &oracle.baseline_telemetry;
+    let base = baseline.hw.peak_rss_kb;
+    let rss = result
+        .details
+        .as_ref()
+        .map_or(build.telemetry.hw.peak_rss_kb, |details| {
+            with_duel_memory(baseline, &build.telemetry, details)
+                .hw
+                .peak_rss_kb
+        });
     let rss_pct = if base > 0 && rss > 0 {
         100.0 * (1.0 - rss as f64 / base as f64)
     } else {

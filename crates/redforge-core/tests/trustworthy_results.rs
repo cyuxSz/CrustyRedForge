@@ -313,6 +313,17 @@ fn a_stopped_arena_keeps_what_it_measured_and_names_no_winner() {
     assert!(report.winner_id.is_none() && best.time.is_none());
     assert!(best.memory.is_none() && best.size.is_none());
     assert!(!report.to_markdown().contains("the original"));
+    cancel.store(false, Ordering::Relaxed);
+    let before_the_second_duel =
+        run_arena_cancellable(&cfg, &entries[..1], None, None, &cancel, |event| {
+            if matches!(event, ArenaProgress::EntryFinished { .. }) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        })
+        .expect("what was measured is kept");
+    let leader = &before_the_second_duel.entries[0];
+    assert!(leader.duel.is_some() && before_the_second_duel.was_stopped());
+    assert!(before_the_second_duel.winner_id.is_none());
     let early = run_arena_cancellable(&cfg, &entries, None, None, &cancel, |_| {});
     assert_eq!(early.err().as_deref(), Some(CANCELLED));
 }

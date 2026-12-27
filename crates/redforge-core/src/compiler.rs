@@ -575,7 +575,15 @@ const WORKSPACE_MARKER: &str = ".redforge-workspace";
 /// Keep the handle alive for the whole run. Unlinking the file would allow a second lock.
 #[must_use]
 pub struct WorkspaceLock {
-    _file: fs::File,
+    file: fs::File,
+}
+
+/// A process being started copies every open file for a moment, and closing ours would leave the
+/// lock with that copy. Unlocking releases it for both.
+impl Drop for WorkspaceLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 const WORKSPACE_LOCK: &str = ".redforge.lock";
@@ -586,14 +594,14 @@ pub fn lock_workspace(path: &Path) -> Result<WorkspaceLock, String> {
         fs::TryLockError::WouldBlock => format!("workspace {} is already in use", path.display()),
         fs::TryLockError::Error(e) => lock_failure(path, &e),
     })?;
-    Ok(WorkspaceLock { _file: file })
+    Ok(WorkspaceLock { file })
 }
 
 /// Waits for its turn. For short jobs that several clients send to the same folder.
 pub fn wait_for_workspace(path: &Path) -> Result<WorkspaceLock, String> {
     let file = open_lock(path)?;
     file.lock().map_err(|e| lock_failure(path, &e))?;
-    Ok(WorkspaceLock { _file: file })
+    Ok(WorkspaceLock { file })
 }
 
 fn lock_failure(path: &Path, error: &std::io::Error) -> String {
@@ -619,7 +627,13 @@ fn is_in_use(path: &Path) -> bool {
         .read(true)
         .write(true)
         .open(path.join(WORKSPACE_LOCK))
-        .is_ok_and(|file| matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)))
+        .is_ok_and(|file| match file.try_lock() {
+            Ok(()) => {
+                drop(WorkspaceLock { file });
+                false
+            }
+            Err(error) => matches!(error, fs::TryLockError::WouldBlock),
+        })
 }
 
 /// Creates the workspace and marks it as safe to clean. A folder that already held something else
@@ -1457,6 +1471,7 @@ mod tests {
         let tmp = crate::sandbox::PrivateDir::new("locks").unwrap();
         let root = tmp.path().join("busy");
         let guard = lock_workspace(&root).unwrap();
+        let _copy_in_a_starting_process = guard.file.try_clone().unwrap();
         let _other = lock_workspace(&tmp.path().join("other")).unwrap();
         let nested = root.join("evolve_1_0");
         let running = lock_workspace(&nested).unwrap();
