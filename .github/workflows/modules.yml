@@ -76,6 +76,29 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked -p koval-cli
 
+      - name: What the linker gets and how long PowerShell takes
+        if: failure()
+        run: |
+          $env:CARGO_PROFILE_RELEASE_LTO = "thin"
+          $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1"
+          foreach ($cpu in "x86-64", "x86-64-v3", "native") {
+            "== target-cpu=$cpu"
+            $env:RUSTFLAGS = "-C target-cpu=$cpu --print link-args --verbose"
+            cargo build --release --manifest-path examples/kernels/rust_baseline/Cargo.toml --target-dir "$env:RUNNER_TEMP/$cpu" 2>&1
+          }
+          rustc --print cfg -C target-cpu=native
+          $modules = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules"
+          foreach ($path in $null, $modules) {
+            $info = [System.Diagnostics.ProcessStartInfo]::new("powershell", '-NoProfile -NonInteractive -Command "Add-Type -TypeDefinition \"public class A{}\"; $env:PSModulePath"')
+            $info.EnvironmentVariables.Clear()
+            foreach ($name in "SystemRoot", "TEMP", "TMP") { $info.EnvironmentVariables[$name] = [Environment]::GetEnvironmentVariable($name) }
+            if ($path) { $info.EnvironmentVariables["PSModulePath"] = $path }
+            $info.UseShellExecute = $false
+            $time = Measure-Command { $run = [System.Diagnostics.Process]::Start($info); if (-not $run.WaitForExit(120000)) { $run.Kill() } }
+            "PowerShell with modules '$path': $($time.TotalSeconds) s"
+          }
+          exit 0
+
   modules:
     runs-on: ubuntu-24.04
     steps:
