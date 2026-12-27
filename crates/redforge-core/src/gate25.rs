@@ -452,8 +452,7 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
         gate1_passed: true,
         compile_ms: ref_compile_ms,
         median_ms: Some(oracle.baseline_telemetry.median_ms),
-        p95_ms: Some(oracle.baseline_telemetry.p95_ms)
-            .filter(|_| cfg.bench_runs >= MIN_RUNS_FOR_P95),
+        p95_ms: (cfg.bench_runs >= MIN_RUNS_FOR_P95).then_some(oracle.baseline_telemetry.p95_ms),
         speedup_vs_default: Some(1.0),
         peak_rss_kb: Some(oracle.baseline_telemetry.hw.peak_rss_kb).filter(|&rss| rss > 0),
         binary_bytes: Some(ref_bytes),
