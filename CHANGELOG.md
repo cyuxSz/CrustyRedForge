@@ -1,6 +1,12 @@
 # Changelog
 
 ## Unreleased
+- Peak memory is measured again on Windows, also for programs that end at once. It always came out as zero before, after waiting for the whole time limit.
+- The sweep of compiler options uses shorter names, which the linker of Windows could refuse in a long folder. When a path is still too long, the error says so.
+- `doctor` measures a small program before it says that Windows can measure memory.
+- `evaluate` says what it is doing and prints a short summary. The full result needs `--json`; the old `redforge evaluate` still prints it.
+- `memory` no longer creates a database when there is none, and every option has an explanation in `--help`.
+- CI builds and tests on Windows and fails if memory is not measured there.
 - **New name:** the project is now KOVAL, the crates are `koval-*` and the command is `koval`. Nothing to migrate: `redforge` still runs the new command, `REDFORGE_*` variables and `redforge_*` MCP tools still answer, an existing `redforge_memory.db` keeps being used and `clean` still recognizes the old folders.
 - Search corpora cover byte, length, integer, line ending and UTF-8 boundaries within the existing frame budget. Duels exclude search inputs and incompatible generated boundaries have a deterministic fallback.
 - Gate 1 reduces and replays stateful counterexamples under time, execution and output limits, preserving single-frame hex and storing sequences separately in JSON and SQLite.

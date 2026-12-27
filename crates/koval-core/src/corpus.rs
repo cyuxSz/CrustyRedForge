@@ -123,25 +123,30 @@ impl Corpus {
     /// optional domain-specific seed files from `custom_corpus_dir`, and optional `CorpusProfile`
     /// security/stress probes.
     pub fn generate(cfg: &CorpusConfig) -> Result<Self, String> {
-        Self::generate_with(cfg, Examples::All)
+        Self::generate_with(cfg, Examples::All).inspect(|corpus| corpus.announce(cfg))
     }
 
     /// Like [`Self::generate`], without the user examples a duel keeps for itself: one of every
     /// four when there are enough. Whatever wins here must still pass a duel.
     pub fn for_search(cfg: &CorpusConfig) -> Result<Self, String> {
-        Self::generate_with(cfg, Examples::Search)
+        Self::generate_with(cfg, Examples::Search).inspect(|corpus| corpus.announce(cfg))
+    }
+
+    /// Said once per command: the duels that follow read the same folder without repeating it.
+    fn announce(&self, cfg: &CorpusConfig) {
+        if let Some(dir) = &cfg.custom_corpus_dir {
+            eprintln!(
+                "Using {} of your examples from {}",
+                self.custom_count,
+                dir.display()
+            );
+        }
     }
 
     fn generate_with(cfg: &CorpusConfig, examples: Examples) -> Result<Self, String> {
         let mut rng = SplitMix64::new(cfg.seed);
         let mut frames = if let Some(dir) = &cfg.custom_corpus_dir {
-            let frames = load_custom_frames(dir)?;
-            eprintln!(
-                "Loaded {} custom examples from {}",
-                frames.len(),
-                dir.display()
-            );
-            frames
+            load_custom_frames(dir)?
         } else {
             Vec::new()
         };
@@ -315,7 +320,7 @@ impl Corpus {
     }
 
     pub(crate) fn for_duel(cfg: &CorpusConfig, seed: u64) -> Result<Self, String> {
-        let search = Self::for_search(cfg)?;
+        let search = Self::generate_with(cfg, Examples::Search)?;
         let mut duel = Self::generate_with(
             &CorpusConfig {
                 seed,

@@ -205,7 +205,7 @@ pub(crate) fn collect_hardware_profile_with_file(
 
     if Path::new("/usr/bin/time").exists() {
         collect_linux_gnu_time(&mut prof, binary, tmp_in, timeout_ms, policy);
-    } else if cfg!(windows)
+    } else if windows_peak_works()
         && let Some(rss_kb) = measure_windows_peak_rss_kb(binary, tmp_in, timeout_ms)
     {
         prof.peak_rss_kb = rss_kb;
@@ -268,7 +268,10 @@ pub(crate) fn measure_peak_rss_kb(
     policy: RunPolicy,
 ) -> Option<u64> {
     if cfg!(windows) {
-        return measure_windows_peak_rss_kb(binary, tmp_in, timeout_ms);
+        // Where it cannot work, every run would wait for the whole limit.
+        return windows_peak_works()
+            .then(|| measure_windows_peak_rss_kb(binary, tmp_in, timeout_ms))
+            .flatten();
     }
     let mut prof = HardwareProfile::default();
     if Path::new("/usr/bin/time").exists() {
@@ -521,44 +524,27 @@ fn collect_blood_profile_summary(
     }
 }
 
-fn rss_command(binary: &Path, input: &Path, timeout_ms_clamped: u64) -> Command {
-    let bin_escaped = binary.to_string_lossy().replace('\'', "''");
-    let in_escaped = input.to_string_lossy().replace('\'', "''");
-
-    let ps_script = format!(
-        "$psi = New-Object System.Diagnostics.ProcessStartInfo;\
-         $psi.FileName = '{bin_escaped}';\
-         $psi.RedirectStandardInput = $true;\
-         $psi.RedirectStandardOutput = $true;\
-         $psi.UseShellExecute = $false;\
-         $psi.EnvironmentVariables.Clear();\
-         $psi.EnvironmentVariables['SystemRoot'] = $env:SystemRoot;\
-         $psi.EnvironmentVariables['LANG'] = 'C';\
-         $psi.EnvironmentVariables['LC_ALL'] = 'C';\
-         $psi.EnvironmentVariables['TZ'] = 'UTC';\
-         $p = [System.Diagnostics.Process]::Start($psi);\
-         $drainTask = $p.StandardOutput.BaseStream.CopyToAsync([System.IO.Stream]::Null);\
-         $inStream = [System.IO.File]::OpenRead('{in_escaped}');\
-         $writeTask = $inStream.CopyToAsync($p.StandardInput.BaseStream).ContinueWith([Action[System.Threading.Tasks.Task]]{{ param($t) $inStream.Dispose(); try {{ $p.StandardInput.Close() }} catch {{}} }});\
-         $sw = [System.Diagnostics.Stopwatch]::StartNew();\
-         $peak = 0;\
-         while (-not $p.HasExited) {{\
-           try {{ $p.Refresh(); if ($p.PeakWorkingSet64 -gt $peak) {{ $peak = $p.PeakWorkingSet64 }} }} catch {{}};\
-           if ($sw.ElapsedMilliseconds -gt {timeout_ms_clamped}) {{ try {{ $p.Kill() }} catch {{}}; exit 124 }};\
-           Start-Sleep -Milliseconds 1\
-         }};\
-         try {{ $p.Refresh(); if ($p.PeakWorkingSet64 -gt $peak) {{ $peak = $p.PeakWorkingSet64 }} }} catch {{}};\
-         $p.WaitForExit();if ($p.ExitCode -ne 0) {{ exit 1 }};\
-         try {{ $drainTask.Wait(1000) | Out-Null; $writeTask.Wait(1000) | Out-Null }} catch {{}};\
-         Write-Output ([math]::Floor($peak / 1024))"
-    );
-
+/// Everything this script starts sees a clean environment. Its own holds only what it needs to
+/// compile the call that reads the peak of a process that has already ended.
+fn rss_command(binary: &Path, input: &Path, timeout_ms: u64) -> Command {
     let mut cmd = Command::new("powershell");
-    cmd.env_clear();
+    cmd.env_clear()
+        .env("KOVAL_PEAK_PROGRAM", binary)
+        .env("KOVAL_PEAK_INPUT", input)
+        .env("KOVAL_PEAK_MS", timeout_ms.to_string())
+        .env("TEMP", std::env::temp_dir())
+        .env("TMP", std::env::temp_dir());
     if let Some(root) = std::env::var_os("SYSTEMROOT") {
         cmd.env("SYSTEMROOT", root);
     }
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps_script]);
+    let script = include_str!("windows_peak.ps1");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    #[cfg(windows)]
+    {
+        // A console of its own, so its encoding can change without touching the one of the user.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, CREATE_NO_WINDOW);
+    }
     cmd
 }
 
@@ -567,9 +553,12 @@ fn measure_windows_peak_rss_kb(
     tmp_in: &TempInputFile,
     timeout_ms: u64,
 ) -> Option<u64> {
-    let timeout_ms_clamped = timeout_ms.max(250);
-    let cmd = rss_command(binary, &tmp_in.path, timeout_ms_clamped);
-    let out = run_with_timeout(cmd, None, true, timeout_ms_clamped.saturating_add(2000)).ok()?;
+    let timeout_ms = timeout_ms.max(250);
+    // `CreateProcess` looks for a relative program in other folders first.
+    let binary = std::path::absolute(binary).ok()?;
+    let cmd = rss_command(&binary, &tmp_in.path, timeout_ms);
+    // The script keeps the limit of the program; the rest is for PowerShell to start.
+    let out = run_with_timeout(cmd, None, true, timeout_ms.saturating_add(45_000)).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -577,6 +566,21 @@ fn measure_windows_peak_rss_kb(
         .lines()
         .rev()
         .find_map(|l| l.trim().parse::<u64>().ok())
+        .filter(|&kb| kb > 0)
+}
+
+/// Whether the peak memory of a short program can really be measured here. Tried once.
+pub fn windows_peak_works() -> bool {
+    static WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WORKS.get_or_init(|| {
+        cfg!(windows)
+            && std::env::var_os("SYSTEMROOT").is_some_and(|root| {
+                let sort = Path::new(&root).join("System32").join("sort.exe");
+                TempInputFile::create(b"b\r\na\r\n").is_some_and(|input| {
+                    measure_windows_peak_rss_kb(&sort, &input, 5_000).is_some()
+                })
+            })
+    })
 }
 
 #[cfg(test)]
@@ -588,12 +592,30 @@ mod tests {
         let cmd = rss_command(Path::new("file.exe"), Path::new("input"), 250);
         assert!(cmd.get_args().any(|arg| {
             arg.to_string_lossy()
-                .contains("$psi.EnvironmentVariables.Clear()")
+                .contains("$info.EnvironmentVariables.Clear()")
         }));
-        assert!(
-            cmd.get_envs()
-                .all(|(key, _)| key.eq_ignore_ascii_case("SYSTEMROOT"))
-        );
+        assert!(cmd.get_envs().all(|(key, _)| {
+            let key = key.to_string_lossy().to_ascii_uppercase();
+            key.starts_with("KOVAL_PEAK_") || ["SYSTEMROOT", "TEMP", "TMP"].contains(&key.as_str())
+        }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_measures_the_peak_of_short_and_large_runs() {
+        assert!(windows_peak_works());
+        let system = PathBuf::from(std::env::var_os("SYSTEMROOT").unwrap()).join("System32");
+        let peak = |program: &str, data: &[u8]| {
+            let input = TempInputFile::create(data).unwrap();
+            measure_windows_peak_rss_kb(&system.join(program), &input, 20_000)
+        };
+        // More input and output than a pipe holds, and memory that grows only after the last byte.
+        let large = b"0123456789abcdef\r\n".repeat(500_000);
+        let (small, large) = (peak("sort.exe", b"b\r\na\r\n"), peak("sort.exe", &large));
+        assert!(small.unwrap() > 500, "{small:?}");
+        assert!(large.unwrap() > small.unwrap() + 4_000, "{large:?}");
+        // It ends without reading its input.
+        assert!(peak("whoami.exe", &b"x".repeat(1_000_000)).unwrap() > 500);
     }
 
     #[test]

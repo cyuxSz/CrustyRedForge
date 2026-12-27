@@ -1,17 +1,16 @@
 #![forbid(unsafe_code)]
 
+mod evaluate;
+
 use clap::{Parser, Subcommand};
 use koval_core::adapters::adapter_for;
 use koval_core::arena::{ArenaConfig, ArenaReport, save_arena_json, save_arena_markdown};
-use koval_core::compiler::{
-    ToolchainStatus, clean_workspace, compile_candidate_with_toolchain, lock_workspace,
-};
-use koval_core::contract::{Backend, Language, SecurityProfile, validate_source};
-use koval_core::corpus::{Corpus, CorpusConfig, CorpusProfile};
+use koval_core::compiler::{ToolchainStatus, clean_workspace};
+use koval_core::contract::{Backend, Language, SecurityProfile};
+use koval_core::corpus::{CorpusConfig, CorpusProfile};
 use koval_core::defaults;
-use koval_core::duel::DuelGround;
 use koval_core::installer;
-use koval_core::oracle::{BaselineOracle, ScoreWeights, sha256_hex};
+use koval_core::oracle::ScoreWeights;
 use koval_core::sandbox::sandbox_status;
 #[cfg(feature = "ai")]
 use koval_evolve::ai_client::AiConfig;
@@ -61,27 +60,37 @@ enum Commands {
     /// Run the evolutionary cross-language verification and optimization loop
     #[cfg(feature = "ai")]
     Evolve {
+        /// Source file of the program to improve
         #[arg(long)]
         target: PathBuf,
+        /// Name of the program in reports and in the memory
         #[arg(long, default_value = "kernel")]
         name: String,
+        /// Language of the original, when its extension does not say it
         #[arg(long, value_parser = parse_language)]
         lang: Option<Language>,
         /// Comma-separated exploration languages (e.g. `rust,blood,zig,c`); defaults to available `rust,blood`
         #[arg(long, value_parser = parse_lang_csv)]
         explore: Option<Languages>,
+        /// Folder for the builds. Only one run can use it at a time
         #[arg(long, alias = "workspace", default_value = ".koval_tmp")]
         workdir: PathBuf,
+        /// Database with what earlier runs learned
         #[arg(long, default_value_os_t = koval_core::legacy::memory_db())]
         db: PathBuf,
+        /// Rounds of candidates to try
         #[arg(long, default_value_t = defaults::GENERATIONS)]
         generations: u32,
+        /// Best candidates that pass on to the next round
         #[arg(long, default_value_t = defaults::BEAM_WIDTH)]
         beam_width: usize,
+        /// Times a candidate that fails goes back to be repaired
         #[arg(long, default_value_t = defaults::MAX_REPAIRS)]
         max_repairs: u32,
+        /// Times each program is timed
         #[arg(long, default_value_t = defaults::BENCH_RUNS)]
         bench_runs: usize,
+        /// How many times larger than one pass over the inputs each timed run is
         #[arg(long, default_value_t = defaults::BENCH_SCALE)]
         bench_scale: usize,
         /// Relentless optimization mode: raises patience (8), lowers convergence delta (0.25), and runs up to max(generations, 25) rounds until convergence or Ctrl+C
@@ -99,26 +108,34 @@ enum Commands {
         /// Rolling GC window: automatically reclaim candidate build artifacts older than N generations behind (default: 2; original baseline is never touched)
         #[arg(long, default_value_t = defaults::KEEP_GENERATIONS)]
         keep_gens: u32,
+        /// Longest a single run may take, in milliseconds
         #[arg(long, default_value_t = defaults::TIMEOUT_MS)]
         timeout_ms: u64,
+        /// Folder with your own examples, one input per file
         #[arg(long)]
         corpus_dir: Option<PathBuf>,
+        /// JSON file with candidates already written, instead of asking a model
         #[arg(long)]
         candidates_file: Option<PathBuf>,
+        /// Use the built-in example candidates, without a model
         #[arg(long)]
         dry_run: bool,
         /// Allow trusted model or batch code to run without bubblewrap.
         #[arg(long)]
         allow_unsandboxed: bool,
+        /// Also save the full report as JSON in this file
         #[arg(long)]
         report_json: Option<PathBuf>,
+        /// Save the source of the winner in this file, if there is one
         #[arg(long)]
         export_champion: Option<PathBuf>,
     },
     /// Compare multiple languages (Rust, Blood, Zig, C, C++, Rattle) head-to-head against one immutable SHA-256 oracle
     Arena {
+        /// Source file of the program to improve
         #[arg(long)]
         target: PathBuf,
+        /// Name of the program in reports and in the memory
         #[arg(long, default_value = "arena_kernel")]
         name: String,
         /// Comma-separated languages to benchmark (default: `rust,blood,zig,c`)
@@ -127,22 +144,31 @@ enum Commands {
         /// Explicit candidate source files: `<path>`, `<lang>:<path>`, or `<lang>:<backend>:<path>` (repeatable)
         #[arg(long = "entry", value_parser = parse_arena_entry)]
         entries: Vec<ArenaSource>,
+        /// `strict` forbids unsafe code and checks with sanitizers; `relaxed` allows unsafe code
         #[arg(long, default_value = "strict", value_parser = parse_security_profile)]
         security_profile: SecurityProfile,
+        /// Generated inputs: `standard`, `security` or `stress`
         #[arg(long, default_value = "standard", value_parser = parse_corpus_profile)]
         corpus_profile: CorpusProfile,
+        /// Folder with your own examples, one input per file
         #[arg(long)]
         corpus_dir: Option<PathBuf>,
+        /// Times each program is timed
         #[arg(long, default_value_t = defaults::BENCH_RUNS)]
         bench_runs: usize,
+        /// How many times larger than one pass over the inputs each timed run is
         #[arg(long, default_value_t = defaults::BENCH_SCALE)]
         bench_scale: usize,
+        /// Times a candidate that fails goes back to be repaired
         #[arg(long, default_value_t = defaults::MAX_REPAIRS)]
         max_repairs: u32,
+        /// Longest a single run may take, in milliseconds
         #[arg(long, default_value_t = defaults::TIMEOUT_MS)]
         timeout_ms: u64,
+        /// JSON file with candidates already written, instead of asking a model
         #[arg(long)]
         candidates_file: Option<PathBuf>,
+        /// Use the built-in example candidates, without a model
         #[arg(long)]
         dry_run: bool,
         /// Allow trusted model or batch code to run without bubblewrap.
@@ -151,50 +177,42 @@ enum Commands {
         /// Exit with an error unless every entry compiles, runs and matches the oracle (for CI)
         #[arg(long)]
         require_all: bool,
+        /// Folder for the builds. Only one run can use it at a time
         #[arg(long, alias = "workspace", default_value = ".koval_arena_tmp")]
         workdir: PathBuf,
+        /// Also save the full report as JSON in this file
         #[arg(long)]
         report_json: Option<PathBuf>,
+        /// Also save the report as Markdown in this file
         #[arg(long)]
         report_md: Option<PathBuf>,
     },
-    /// Evaluate a single candidate file bit-for-bit against a baseline file (supports Rust, Blood, Zig, C, C++, Rattle)
-    Evaluate {
-        #[arg(long)]
-        baseline: PathBuf,
-        #[arg(long)]
-        candidate: PathBuf,
-        #[arg(long)]
-        backend: Option<String>,
-        #[arg(long, alias = "workspace", default_value = ".koval_eval_tmp")]
-        workdir: PathBuf,
-        #[arg(long, default_value_t = defaults::BENCH_RUNS)]
-        bench_runs: usize,
-        #[arg(long, default_value_t = defaults::BENCH_SCALE)]
-        bench_scale: usize,
-        #[arg(long, default_value = "strict", value_parser = parse_security_profile)]
-        security_profile: SecurityProfile,
-        #[arg(long, default_value = "standard", value_parser = parse_corpus_profile)]
-        corpus_profile: CorpusProfile,
-        #[arg(long)]
-        corpus_dir: Option<PathBuf>,
-    },
+    /// Compare one candidate file with the original: same answers, then time, memory and size (Rust, Blood, Zig, C, C++, Rattle, Go)
+    Evaluate(evaluate::Options),
     /// Gate 2.5: automated Rust compiler flag & PGO recompilation sweep (`target-cpu=native`, `lto=fat`, PGO) with SHA-256 verification
     Sweep {
+        /// Source file of the program to improve
         #[arg(long)]
         target: PathBuf,
+        /// Name of the program in reports and in the memory
         #[arg(long, default_value = "gate25_target")]
         name: String,
+        /// `strict` forbids unsafe code and checks with sanitizers; `relaxed` allows unsafe code
         #[arg(long, default_value = "strict", value_parser = parse_security_profile)]
         security_profile: SecurityProfile,
+        /// Generated inputs: `standard`, `security` or `stress`
         #[arg(long, default_value = "standard", value_parser = parse_corpus_profile)]
         corpus_profile: CorpusProfile,
+        /// Folder with your own examples, one input per file
         #[arg(long)]
         corpus_dir: Option<PathBuf>,
+        /// Times each program is timed
         #[arg(long, default_value_t = defaults::BENCH_RUNS)]
         bench_runs: usize,
+        /// How many times larger than one pass over the inputs each timed run is
         #[arg(long, default_value_t = defaults::BENCH_SCALE)]
         bench_scale: usize,
+        /// Longest a single run may take, in milliseconds
         #[arg(long, default_value_t = defaults::TIMEOUT_MS)]
         timeout_ms: u64,
         /// Skip 2-stage Profile-Guided Optimization even if `llvm-profdata` is installed
@@ -203,10 +221,13 @@ enum Commands {
         /// Exit with an error if any permutation fails or is skipped (for CI)
         #[arg(long)]
         require_all: bool,
+        /// Folder for the builds. Only one run can use it at a time
         #[arg(long, alias = "workspace", default_value = ".koval_sweep_tmp")]
         workdir: PathBuf,
+        /// Also save the full report as JSON in this file
         #[arg(long)]
         report_json: Option<PathBuf>,
+        /// Also save the report as Markdown in this file
         #[arg(long)]
         report_md: Option<PathBuf>,
     },
@@ -225,10 +246,13 @@ enum Commands {
         /// Pairs of processes to time
         #[arg(long, default_value_t = defaults::JS_ROUNDS)]
         rounds: usize,
+        /// Longest a single run may take, in milliseconds
         #[arg(long, default_value_t = defaults::JS_TIMEOUT_MS)]
         timeout_ms: u64,
+        /// Seed of the order and the varied inputs, to repeat a comparison
         #[arg(long, default_value_t = 1)]
         seed: u64,
+        /// Also save the full report as JSON in this file
         #[arg(long)]
         report_json: Option<PathBuf>,
         /// Exit with an error unless every candidate is verified (for CI)
@@ -237,6 +261,7 @@ enum Commands {
     },
     /// Safely clean temporary build directories & stale .shared_target artifacts without touching user source files or SQLite memory
     Clean {
+        /// Folder for the builds. Only one run can use it at a time
         #[arg(long, alias = "workspace", default_value = ".koval_tmp")]
         workdir: PathBuf,
         /// Keep compiled dependency cache inside .shared_target (only sweep ephemeral candidate binaries)
@@ -255,8 +280,10 @@ enum Commands {
         /// GitHub Pull Request number to fetch review comments from via `gh api`
         #[arg(long)]
         pr: Option<u64>,
+        /// Program the lessons are about, or `global` for all
         #[arg(long, default_value = "global")]
         target: String,
+        /// Database with what earlier runs learned
         #[arg(long, default_value_os_t = koval_core::legacy::memory_db())]
         db: PathBuf,
         /// Preserve raw excerpts instead of stripping URLs and file paths
@@ -266,14 +293,17 @@ enum Commands {
     /// Inspect verified optimization rules and dead ends stored in SQLite memory
     #[cfg(feature = "ai")]
     Memory {
+        /// Database with what earlier runs learned
         #[arg(long, default_value_os_t = koval_core::legacy::memory_db())]
         db: PathBuf,
+        /// Most rules and most failures to show
         #[arg(long, default_value_t = 15)]
         limit: usize,
     },
     /// Start MCP (Model Context Protocol) JSON-RPC stdio server for Antigravity / IDE agents
     #[cfg(feature = "ai")]
     Mcp {
+        /// Database with what earlier runs learned
         #[arg(long, default_value_os_t = koval_core::legacy::memory_db())]
         db: PathBuf,
     },
@@ -562,6 +592,42 @@ fn warn_about_missing_compilers(chosen: impl Iterator<Item = Language>) {
             ),
         }
     }
+}
+
+/// Reading never creates the database: without one there is simply nothing learned yet.
+#[cfg(feature = "ai")]
+fn show_memory(db: &Path, limit: usize) -> Result<(), String> {
+    if !db.exists() {
+        println!(
+            "Nothing learned yet: {} does not exist. `koval evolve` creates it.",
+            db.display()
+        );
+        return Ok(());
+    }
+    let mem = EvolutionaryMemory::open(db).map_err(|e| format!("failed opening memory DB: {e}"))?;
+    let rules = mem.top_rules(limit).map_err(|e| e.to_string())?;
+    println!("=== VERIFIED RULES ({}) ===", rules.len());
+    for r in rules {
+        println!(
+            "[{:+.1}] {} ({} -> {}) | {} | lat={:+.1}% rss={:+.1}%",
+            r.score_delta,
+            r.target_name,
+            r.from_lang,
+            r.to_lang,
+            r.strategy,
+            r.latency_delta_pct,
+            r.rss_delta_pct
+        );
+    }
+    let dead = mem.recent_dead_ends(limit).map_err(|e| e.to_string())?;
+    println!("=== DEAD ENDS ({}) ===", dead.len());
+    for d in dead {
+        println!(
+            "[FAIL] {} ({}) {} -> {}",
+            d.target_name, d.language, d.strategy, d.failure_reason
+        );
+    }
+    Ok(())
 }
 
 /// Says on stderr when candidates will run with less isolation than the documentation promises.
@@ -984,167 +1050,7 @@ fn run() -> Result<(), String> {
                 }
             }
         }
-        Commands::Evaluate {
-            baseline,
-            candidate,
-            backend,
-            workdir,
-            bench_runs,
-            bench_scale,
-            security_profile,
-            corpus_profile,
-            corpus_dir,
-        } => {
-            let cand_lang = Language::from_path(&candidate);
-            let backend = backend
-                .as_deref()
-                .map(|s| parse_backend(s, cand_lang))
-                .transpose()?;
-            warn_about_isolation();
-            let corpus_cfg = CorpusConfig {
-                custom_corpus_dir: corpus_dir,
-                profile: corpus_profile,
-                ..Default::default()
-            };
-            let corpus = Corpus::generate(&corpus_cfg).unwrap_or_else(|e| {
-                eprintln!("corpus error: {e}");
-                std::process::exit(1);
-            });
-            let tc = ToolchainStatus::detect();
-            let base_lang = Language::from_path(&baseline);
-            let base_backend = adapter_for(base_lang).default_backend(&tc);
-            let cand_backend =
-                backend.unwrap_or_else(|| adapter_for(cand_lang).default_backend(&tc));
-            let allow_unsafe = security_profile.allow_unsafe_rust();
-
-            let base_code = std::fs::read_to_string(&baseline).unwrap_or_else(|e| {
-                eprintln!("failed reading baseline: {e}");
-                std::process::exit(1);
-            });
-            let cand_code = std::fs::read_to_string(&candidate).unwrap_or_else(|e| {
-                eprintln!("failed reading candidate: {e}");
-                std::process::exit(1);
-            });
-            if let Err(reason) = validate_source(cand_lang, &cand_code, allow_unsafe) {
-                eprintln!("candidate rejected before compiling: {reason}");
-                std::process::exit(1);
-            }
-
-            let _lock = lock_workspace(&workdir)?;
-            let base_art = compile_candidate_with_toolchain(
-                &workdir.join("baseline"),
-                "eval_baseline",
-                base_lang,
-                base_backend,
-                &base_code,
-                &tc,
-                allow_unsafe,
-            )
-            .unwrap_or_else(|e| {
-                eprintln!("baseline compile failed: {e}");
-                std::process::exit(1);
-            });
-
-            let oracle = BaselineOracle::establish_with_scale(
-                &base_art.binary_path,
-                Some(&base_art.work_dir),
-                base_lang,
-                base_art.binary_bytes,
-                &corpus,
-                1,
-                bench_runs,
-                defaults::TIMEOUT_MS,
-                bench_scale.max(1),
-            )
-            .unwrap_or_else(|e| {
-                eprintln!("oracle setup failed: {e}");
-                std::process::exit(1);
-            });
-
-            let cand_art = compile_candidate_with_toolchain(
-                &workdir.join("candidate"),
-                "eval_candidate",
-                cand_lang,
-                cand_backend,
-                &cand_code,
-                &tc,
-                allow_unsafe,
-            )
-            .unwrap_or_else(|e| {
-                eprintln!("candidate compile failed: {e}");
-                std::process::exit(1);
-            });
-
-            let gate1 = oracle.verify_gate1_with_policy(
-                cand_art.gate1_binary(),
-                &corpus,
-                cand_lang,
-                !allow_unsafe,
-            );
-            let mut report = oracle.benchmark_gate2_with_quality(
-                &cand_art.binary_path,
-                Some(&cand_art.work_dir),
-                cand_lang,
-                cand_art.binary_bytes,
-                &corpus,
-                1,
-                bench_runs,
-                &ScoreWeights::default(),
-                gate1,
-                cand_art.budget_warnings.clone(),
-                cand_art.warning_count,
-            );
-            // Only the duel uses new inputs and takes turns, so its score replaces the first one.
-            let duel = if report.gate1.passed {
-                DuelGround::prepare_scaled(
-                    &base_art.binary_path,
-                    base_lang,
-                    &corpus_cfg,
-                    bench_runs,
-                    defaults::TIMEOUT_MS,
-                    bench_scale,
-                )?
-                .settle_with_details(
-                    &mut report,
-                    cand_art.gate1_binary(),
-                    &cand_art.binary_path,
-                    cand_lang,
-                    !allow_unsafe,
-                    &oracle.baseline_telemetry,
-                    &ScoreWeights::default(),
-                )
-            } else {
-                None
-            };
-            let (duel, duel_details) = duel.unzip();
-            let out = serde_json::json!({
-                "duel": duel,
-                "duel_details": duel_details,
-                "baseline_source_sha256": sha256_hex(base_code.as_bytes()),
-                "language": cand_lang.as_str(),
-                "backend": cand_backend.as_str(),
-                "compiler_used": cand_art.compiler_used,
-                "safety_guarantee": cand_art.safety_guarantee,
-                "compile_ms": cand_art.compile_ms,
-                "baseline_sha256": oracle.expected_sha256,
-                "custom_examples": corpus.custom_count,
-                "report": report,
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-            );
-            if !report.gate1.passed {
-                return Err(format!(
-                    "candidate failed verification: {}",
-                    report
-                        .gate1
-                        .failure_reason
-                        .as_deref()
-                        .unwrap_or("unknown failure")
-                ));
-            }
-        }
+        Commands::Evaluate(options) => evaluate::run(options)?,
         #[cfg(feature = "ai")]
         Commands::IngestReviews {
             file,
@@ -1181,36 +1087,7 @@ fn run() -> Result<(), String> {
             }
         }
         #[cfg(feature = "ai")]
-        Commands::Memory { db, limit } => match EvolutionaryMemory::open(&db) {
-            Ok(mem) => {
-                let rules = mem.top_rules(limit).unwrap_or_default();
-                println!("=== VERIFIED RULES ({}) ===", rules.len());
-                for r in rules {
-                    println!(
-                        "[{:+.1}] {} ({} -> {}) | {} | lat={:+.1}% rss={:+.1}%",
-                        r.score_delta,
-                        r.target_name,
-                        r.from_lang,
-                        r.to_lang,
-                        r.strategy,
-                        r.latency_delta_pct,
-                        r.rss_delta_pct
-                    );
-                }
-                let dead = mem.recent_dead_ends(limit).unwrap_or_default();
-                println!("=== DEAD ENDS ({}) ===", dead.len());
-                for d in dead {
-                    println!(
-                        "[FAIL] {} ({}) {} -> {}",
-                        d.target_name, d.language, d.strategy, d.failure_reason
-                    );
-                }
-            }
-            Err(e) => {
-                eprintln!("failed opening memory DB: {e}");
-                std::process::exit(1);
-            }
-        },
+        Commands::Memory { db, limit } => show_memory(&db, limit)?,
         Commands::Sweep {
             target,
             name,
@@ -1284,6 +1161,22 @@ fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_option_of_every_command_is_explained() {
+        use clap::CommandFactory;
+        for command in Cli::command().get_subcommands() {
+            assert!(command.get_about().is_some(), "{}", command.get_name());
+            for arg in command.get_arguments() {
+                assert!(
+                    arg.get_help().is_some(),
+                    "{} {} has no explanation",
+                    command.get_name(),
+                    arg.get_id()
+                );
+            }
+        }
+    }
 
     #[test]
     fn entry_preserves_drive_letters_with_and_without_prefixes() {

@@ -72,6 +72,74 @@ fn a_wrong_answer_and_an_unwritable_report_exit_with_an_error() {
 }
 
 #[test]
+fn evaluate_prints_a_summary_and_json_only_when_asked() {
+    let dir = work_dir("summary");
+    for i in 0..9 {
+        std::fs::create_dir_all(dir.join("mine")).expect("examples");
+        std::fs::write(dir.join(format!("mine/{i}")), format!("k{i}={i};\n")).expect("example");
+    }
+    let args = [
+        "evaluate",
+        "--baseline",
+        BASELINE,
+        "--candidate",
+        BASELINE,
+        "--corpus-dir",
+        "mine",
+        "--workdir",
+        "ws",
+        "--bench-runs",
+        "1",
+    ];
+    let out = koval(&dir, &args);
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stderr}");
+    for line in [
+        "Answers  identical",
+        "(9 of yours)",
+        "Time ",
+        "Memory ",
+        "Size ",
+    ] {
+        assert!(stdout.contains(line), "{line} is missing:\n{stdout}");
+    }
+    assert!(stderr.contains("[5/5]"), "{stderr}");
+    assert_eq!(stderr.matches("of your examples").count(), 1, "{stderr}");
+
+    // The old command keeps the output its scripts read.
+    let old = Command::new(env!("CARGO_BIN_EXE_redforge"))
+        .current_dir(&dir)
+        .args(args)
+        .output()
+        .expect("run redforge");
+    for out in [koval(&dir, &[&args[..], &["--json"]].concat()), old] {
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("only JSON");
+        assert_eq!(json["report"]["gate1"]["passed"], true);
+        if cfg!(windows) || Path::new("/usr/bin/time").exists() {
+            let peak = &json["report"]["telemetry"]["hw"]["peak_rss_kb"];
+            assert!(peak.as_u64() > Some(0), "{peak}");
+            assert!(!json["duel_details"]["peak_memory_kb"].is_null());
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "ai")]
+#[test]
+fn reading_the_memory_creates_nothing() {
+    let dir = work_dir("memory");
+    let out = koval(&dir, &["memory"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Nothing learned yet"), "{stdout}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_misspelled_option_is_refused_with_the_valid_values() {
     let dir = work_dir("typos");
     for (option, value, valid) in [
