@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="../assets/logo.png" alt="CrustyRedForge 徽标" width="180" />
+<img src="../assets/banner.png" alt="KOVAL. Faster code in any language. Same output, bit for bit. Less power, same work." width="960" />
 
-# CrustyRedForge
+# KOVAL
 
 **面向系统工程师与 AI Agent 的多语言（`Rust ⇄ Blood ⇄ Zig ⇄ C/C++ ⇄ Rattle`）进化式超优化引擎与差分竞技场。**
 
@@ -11,10 +11,6 @@
 
 <sub>[English](../../README.md) · [Español](README_es.md) · [Português (Brasil)](README_pt-BR.md) · **简体中文** · [日本語](README_ja.md)</sub>
 
-<br />
-
-<img src="../assets/banner.png" alt="CrustyRedForge v1.5.0 横幅" width="960" />
-
 </div>
 
 ---
@@ -22,7 +18,7 @@
 ## 工作原理
 
 <div align="center">
-  <img src="../assets/architecture.png" alt="CrustyRedForge v1.5.0 多语言优化流水线" width="960" />
+  <img src="../assets/architecture.png" alt="KOVAL v1.5.0 多语言优化流水线" width="960" />
 </div>
 
 - **不可变逐位验证器（Gate 1）与环境密钥隔离：** 基于二进制帧 ABI（[`contracts/abi_spec.md`](../../contracts/abi_spec.md)）与对抗测试集锁定 SHA-256，所有候选进程强制 `env_clear()` + `bwrap --clearenv`，编译器调用自动剥离 API 密钥环境变量。

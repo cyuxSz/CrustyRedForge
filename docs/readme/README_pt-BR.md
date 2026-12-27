@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="../assets/logo.png" alt="Logo CrustyRedForge" width="180" />
+<img src="../assets/banner.png" alt="KOVAL. Faster code in any language. Same output, bit for bit. Less power, same work." width="960" />
 
-# CrustyRedForge
+# KOVAL
 
 **Motor evolutivo multi-linguagem (`Rust ⇄ Blood ⇄ Zig ⇄ C/C++ ⇄ Rattle`) de superotimização e Arena diferencial — para engenheiros de sistemas e agentes de IA.**
 
@@ -11,10 +11,6 @@ e compare latência, Peak RSS, tamanho binário e custo de tokens de IA entre li
 
 <sub>[English](../../README.md) · [Español](README_es.md) · **Português (Brasil)** · [简体中文](README_zh.md) · [日本語](README_ja.md)</sub>
 
-<br />
-
-<img src="../assets/banner.png" alt="CrustyRedForge v1.5.0 Banner" width="960" />
-
 </div>
 
 ---
@@ -22,7 +18,7 @@ e compare latência, Peak RSS, tamanho binário e custo de tokens de IA entre li
 ## Como funciona
 
 <div align="center">
-  <img src="../assets/architecture.png" alt="Pipeline multi-linguagem do CrustyRedForge v1.5.0" width="960" />
+  <img src="../assets/architecture.png" alt="Pipeline multi-linguagem do KOVAL v1.5.0" width="960" />
 </div>
 
 - **Oráculo imutável bit-a-bit (Gate 1) + isolamento `env_clear()`:** compila o kernel base sob o ABI binário ([`contracts/abi_spec.md`](../../contracts/abi_spec.md)) e trava o SHA-256 com `env_clear()` + `bwrap --clearenv` e corpus adversarial (`--corpus-profile standard|security|stress`).
