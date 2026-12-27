@@ -930,7 +930,11 @@ pub(crate) fn compile_rust_internal(
     if !output.status.success() {
         return Err(CompileError::BuildFailed {
             compiler: label,
-            stderr: truncate_stderr(&output.stderr, 2500),
+            stderr: format!(
+                "{}{}",
+                long_path_hint(&output.stderr),
+                truncate_stderr(&output.stderr, 2500)
+            ),
         });
     }
 
@@ -1349,6 +1353,15 @@ pub fn extract_blood_budget_warnings(diagnostics: &str) -> Vec<String> {
         .take(6)
         .map(|s| s.to_string())
         .collect()
+}
+
+/// The linker of Windows says that `.obj` is missing when a path is too long for it.
+pub(crate) fn long_path_hint(stderr: &str) -> &'static str {
+    if stderr.contains("LNK1181") && stderr.contains("'.obj'") {
+        "the folder has too long a path for the linker of Windows, use a shorter one\n"
+    } else {
+        ""
+    }
 }
 
 pub(crate) fn truncate_stderr(s: &str, max_chars: usize) -> String {
