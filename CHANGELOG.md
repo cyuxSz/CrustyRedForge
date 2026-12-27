@@ -5,6 +5,7 @@
 - `koval budget` (`koval_budget` over MCP) saves the size, memory and time of a program and fails when a later build needs more than the limit and the noise explain.
 - `koval program` compares two builds of any program with its own arguments, input and files. Both have to end with the same code and write the same, or stay within a tolerance you declare. Then it compares time, startup, memory and size. It fails when the new one is worse for the goal, or when there is no output to compare. Over MCP it is `koval_compare_programs`.
 - `evolve`, `arena`, `evaluate`, `sweep` and their MCP tools accept a goal (`speed`, `memory`, `size` or `balanced`) and limits. For example, `--goal memory --min-gain 30 --max-slower 5` only accepts a program that uses at least 30% less memory and is proven to be at most 5% slower.
+- A change of peak memory below 256 KB counts as noise. The limit was only 5%, which two runs of the same small program often pass.
 - Peak memory is measured again on Windows, also for programs that end at once. It always came out as zero before, after waiting for the whole time limit.
 - The sweep of compiler options uses shorter names, which the linker of Windows could refuse in a long folder. When a path is still too long, the error says so.
 - `doctor` measures a small program before it says that Windows can measure memory.
