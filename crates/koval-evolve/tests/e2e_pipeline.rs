@@ -102,7 +102,9 @@ fn mcp_tool_annotations_describe_side_effects() {
         );
         let clean = name == "koval_clean_workspace";
         assert_eq!(hints["readOnlyHint"], read);
-        assert_eq!(hints["destructiveHint"], clean);
+        // Saving a mark replaces the one before.
+        let replaces = name == "koval_budget";
+        assert_eq!(hints["destructiveHint"], clean || replaces);
         assert_eq!(hints["idempotentHint"], read || clean);
         assert_eq!(
             hints["openWorldHint"],
