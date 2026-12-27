@@ -27,6 +27,8 @@ pub(crate) struct Limits {
     pub timeout_ms: u64,
     pub max_stdout_bytes: usize,
     pub max_stderr_bytes: usize,
+    /// Also end what the process leaves running when it ends well. Not possible on Windows.
+    pub end_leftovers: bool,
 }
 
 impl Limits {
@@ -35,6 +37,7 @@ impl Limits {
             timeout_ms,
             max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
             max_stderr_bytes: MAX_STDERR_BYTES,
+            end_leftovers: false,
         }
     }
 }
@@ -202,6 +205,7 @@ pub(crate) fn run_supervised(
         .map(|p| spawn_capped_reader(p, limits.max_stderr_bytes, "stderr", &shared));
 
     let watchdog_shared = Arc::clone(&shared);
+    let end_leftovers = limits.end_leftovers;
     let watchdog = thread::spawn(move || {
         let guard = watchdog_shared.lock();
         let (mut state, _) = watchdog_shared
@@ -221,7 +225,8 @@ pub(crate) fn run_supervised(
             }
         }
         // A group can outlive its leader. Never signal a recycled individual PID.
-        if state.phase != Phase::Finished && (!state.reaped || cfg!(unix)) {
+        let ended_well = state.phase == Phase::Finished && !end_leftovers;
+        if !ended_well && (!state.reaped || cfg!(unix)) {
             kill_job(pid);
         }
     });

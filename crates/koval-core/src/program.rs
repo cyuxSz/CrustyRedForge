@@ -21,6 +21,8 @@ use std::process::Command;
 
 /// Fewest pairs whose interval holds the median 95% of the time.
 const MIN_ROUNDS: usize = 6;
+/// The supervisor waits at least this long.
+const MIN_TIMEOUT_MS: u64 = 250;
 /// A score below this is a worse program. Above it, a few bytes more do not matter.
 const WORSE_SCORE: f64 = -0.5;
 
@@ -107,6 +109,9 @@ impl Case {
                 name.display()
             ));
         }
+        if self.timeout_ms < MIN_TIMEOUT_MS {
+            return Err(format!("the time limit is at least {MIN_TIMEOUT_MS} ms"));
+        }
         let absolute = |path: &Option<PathBuf>| {
             path.as_ref()
                 .map(std::path::absolute)
@@ -139,7 +144,24 @@ impl Prepared<'_> {
 
     pub(crate) fn peak_kb(&self, program: &Invocation, exit_code: i32) -> Option<u64> {
         let dir = fresh_folder(self.files.as_deref()).ok()?;
-        measure_program_peak_kb(program, dir.path(), exit_code)
+        measure_program_peak_kb(program, dir.path(), exit_code).map(|(kb, _)| kb)
+    }
+
+    /// The same, if the run also gave the expected answer. Windows cannot tell what it printed.
+    fn checked_peak_kb(
+        &self,
+        program: &Invocation,
+        expected: &Answer,
+        tolerance: &Tolerance,
+    ) -> Option<u64> {
+        let dir = fresh_folder(self.files.as_deref()).ok()?;
+        let (kb, stdout) = measure_program_peak_kb(program, dir.path(), expected.exit_code)?;
+        let stdout = stdout.unwrap_or_else(|| expected.parts[0].1.clone());
+        let answer = Answer {
+            exit_code: expected.exit_code,
+            parts: answer_parts(stdout, dir.path(), &self.case.outputs).ok()?,
+        };
+        tolerance.compare(expected, &answer).ok().map(|_| kb)
     }
 }
 
@@ -226,6 +248,12 @@ fn fresh_folder(files: Option<&Path>) -> Result<PrivateDir, String> {
 
 fn read_output(dir: &Path, name: &Path) -> Result<Vec<u8>, String> {
     let path = dir.join(name);
+    // A program could write through a link, and that file may be from another run.
+    let real =
+        fs::canonicalize(&path).map_err(|_| format!("it did not write {}", name.display()))?;
+    if !fs::canonicalize(dir).is_ok_and(|dir| real.starts_with(dir)) {
+        return Err(format!("{} is a link to another folder", name.display()));
+    }
     let size = fs::symlink_metadata(&path)
         .ok()
         .filter(fs::Metadata::is_file)
@@ -237,6 +265,19 @@ fn read_output(dir: &Path, name: &Path) -> Result<Vec<u8>, String> {
     fs::read(&path).map_err(|e| format!("reading {}: {e}", name.display()))
 }
 
+/// What it printed and the files it was asked to write, by name.
+fn answer_parts(
+    stdout: Vec<u8>,
+    dir: &Path,
+    outputs: &[PathBuf],
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut parts = vec![("stdout".to_string(), stdout)];
+    for name in outputs {
+        parts.push((name.display().to_string(), read_output(dir, name)?));
+    }
+    Ok(parts)
+}
+
 /// Runs once in a new folder. The time leaves out copying the files and reading the outputs.
 fn run_once(
     invocation: &Invocation,
@@ -244,7 +285,10 @@ fn run_once(
     outputs: &[PathBuf],
 ) -> Result<(Answer, f64), String> {
     let dir = fresh_folder(files)?;
-    let limits = Limits::with_timeout(invocation.timeout_ms);
+    let limits = Limits {
+        end_leftovers: true,
+        ..Limits::with_timeout(invocation.timeout_ms)
+    };
     let run = run_supervised(
         invocation.command(dir.path()),
         invocation.input()?,
@@ -252,10 +296,7 @@ fn run_once(
         &limits,
     )?;
     let exit_code = run.status.code().ok_or("it was ended by a signal")?;
-    let mut parts = vec![("stdout".to_string(), run.stdout)];
-    for name in outputs {
-        parts.push((name.display().to_string(), read_output(dir.path(), name)?));
-    }
+    let parts = answer_parts(run.stdout, dir.path(), outputs)?;
     Ok((Answer { exit_code, parts }, run.elapsed_ms))
 }
 
@@ -296,9 +337,15 @@ fn close_text(mut a: &str, mut b: &str, tolerance: f64) -> bool {
     loop {
         match (leading_number(a), leading_number(b)) {
             (Some((x, x_len)), Some((y, y_len))) => {
+                // Two large whole numbers can be the same `f64`.
+                let whole = |text: &str| text.parse::<i128>().ok();
+                let gap = match (whole(&a[..x_len]), whole(&b[..y_len])) {
+                    (Some(i), Some(j)) => i.abs_diff(j) as f64,
+                    _ => (x - y).abs(),
+                };
                 let close = x.is_finite()
                     && y.is_finite()
-                    && (x - y).abs() <= tolerance * x.abs().max(y.abs()).max(1.0);
+                    && gap <= tolerance * x.abs().max(y.abs()).max(1.0);
                 if !close && a[..x_len] != b[..y_len] {
                     return false;
                 }
@@ -438,7 +485,10 @@ impl Comparison<'_> {
     }
 
     fn memory(&self) -> Option<Sides<Spread>> {
-        let peak = |program: &Invocation| self.case.peak_kb(program, self.expected.exit_code);
+        let peak = |program: &Invocation| {
+            self.case
+                .checked_peak_kb(program, &self.expected, &self.tolerance)
+        };
         let (mut baseline, mut candidate) = (Vec::new(), Vec::new());
         for _ in 0..MEMORY_ROUNDS {
             baseline.push(peak(&self.before)?);
@@ -571,6 +621,11 @@ pub fn compare_programs(
     let cand = telemetry(time.candidate_ms, cand_kb, after_bytes);
     report.score_delta = proven_score(&base, &cand, &time.duel, &cfg.weights);
     report.limit_broken = cfg.weights.limits.broken(&base, &cand, &time.duel);
+    let only_memory = cfg.weights.memory > 0.0
+        && cfg.weights.latency + cfg.weights.cpu_cycles + cfg.weights.binary_size == 0.0;
+    if only_memory && report.peak_memory_kb.is_none() {
+        report.limit_broken = Some("its memory could not be measured".into());
+    }
     report.time = Some(time);
     Ok(report)
 }
@@ -675,6 +730,7 @@ mod tests {
         assert!(close("x = 1.0001, y=-0.0\n", "x = 1.0002, y=0\n", 0.001));
         assert!(close("1000000", "1000900", 0.001), "relative above 1");
         assert!(!close("0.5", "0.502", 0.001));
+        assert!(!close("9007199254740992", "9007199254740993", 0.0));
         assert!(!close("x = 1.0", "y = 1.0", 0.5));
         assert!(!close("1.0 2.0", "1.0", 0.5));
         assert!(!close("3 é", "3 è", 0.5));
@@ -720,6 +776,43 @@ mod tests {
         assert!(report(-40.0).accepted().unwrap_err().contains("worse"));
         assert!(report(0.0).accepted().is_ok() && report(-0.1).accepted().is_ok());
         assert!(report(0.0).summary().contains("both ended with code 3"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_run_leaves_nothing_behind_and_reads_nothing_outside() {
+        let run = |script: String, outputs: &[&str]| {
+            let case = Case {
+                args: vec!["-c".into(), script],
+                outputs: outputs.iter().map(PathBuf::from).collect(),
+                timeout_ms: 5_000,
+                ..Default::default()
+            };
+            let prepared = case.prepare().unwrap();
+            let program = prepared.invoke(Path::new("/bin/sh"), &case.args);
+            prepared.run(&program).map(|(answer, _)| answer)
+        };
+        let answer = run("/bin/sleep 60 >/dev/null 2>&1 & echo $!".into(), &[]).unwrap();
+        let pid = String::from_utf8_lossy(&answer.parts[0].1)
+            .trim()
+            .to_string();
+        let alive = || {
+            fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.contains(") Z"))
+        };
+        for _ in 0..100 {
+            if alive() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        assert!(!pid.is_empty() && !alive());
+
+        let outside = PrivateDir::new("koval_outside").unwrap();
+        fs::write(outside.path().join("data"), "old").unwrap();
+        let script = format!("/bin/ln -s '{}' out", outside.path().display());
+        let error = run(script, &["out/data"]).err().unwrap();
+        assert!(error.contains("link"), "{error}");
+        let answer = run("/bin/mkdir out; echo new > out/data".into(), &["out/data"]).unwrap();
+        assert_eq!(answer.parts[1].1, b"new\n");
     }
 
     #[test]

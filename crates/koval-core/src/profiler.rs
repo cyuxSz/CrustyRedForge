@@ -593,12 +593,13 @@ fn quote_argument(arg: &str) -> String {
     quoted
 }
 
-/// Peak memory in KB of one run of a program of the user, if it ends with `exit_code`.
+/// Peak memory in KB of one run of a program of the user, if it ends with `exit_code`, and what it
+/// printed where that can be known.
 pub(crate) fn measure_program_peak_kb(
     program: &Invocation,
     dir: &Path,
     exit_code: i32,
-) -> Option<u64> {
+) -> Option<(u64, Option<Vec<u8>>)> {
     let timeout_ms = program.timeout_ms.max(250);
     if cfg!(windows) {
         let empty = TempInputFile::create(b"")?;
@@ -611,7 +612,7 @@ pub(crate) fn measure_program_peak_kb(
             .env("KOVAL_PEAK_DIR", dir)
             .env("KOVAL_PEAK_EXIT", exit_code.to_string())
             .env("KOVAL_PEAK_KEEP", names.join(";"));
-        return peak_from_script(cmd, timeout_ms);
+        return peak_from_script(cmd, timeout_ms).map(|kb| (kb, None));
     }
     let time = Path::new("/usr/bin/time");
     if !time.exists() {
@@ -625,9 +626,9 @@ pub(crate) fn measure_program_peak_kb(
         .args(program.args);
     program.prepare(&mut cmd, dir);
     let limits = Limits::with_timeout(timeout_ms);
-    let out = run_supervised(cmd, program.input().ok()?, false, &limits).ok()?;
+    let out = run_supervised(cmd, program.input().ok()?, true, &limits).ok()?;
     let [rss, ..] = parse_time_report(&out.stderr, &tag)?;
-    Some(rss).filter(|&kb| kb > 0 && out.status.code() == Some(exit_code))
+    (rss > 0 && out.status.code() == Some(exit_code)).then_some((rss, Some(out.stdout)))
 }
 
 /// Whether the peak memory of a short program can really be measured here. Tried once.
