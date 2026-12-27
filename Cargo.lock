@@ -2677,6 +2677,7 @@ version = "1.6.0"
 dependencies = [
  "chrono",
  "redforge-core",
+ "redforge-lang-js",
  "rusqlite",
  "serde",
  "serde_json",

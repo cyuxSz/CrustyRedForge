@@ -9,7 +9,7 @@ use crate::compiler::{ToolchainStatus, strip_secret_env_vars};
 use crate::oracle::sha256_hex;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// How a toolchain gets onto the machine.
 #[derive(Debug, Clone, Copy)]
@@ -239,7 +239,12 @@ fn download_size(url: &str) -> Option<u64> {
 }
 
 fn run(cmd: &mut Command, what: &str) -> Result<(), String> {
-    let status = cmd.status().map_err(|e| format!("{what}: {e}"))?;
+    // Whoever calls this may be talking a protocol over its own stdin and stdout.
+    let status = cmd
+        .stdin(Stdio::null())
+        .stdout(std::io::stderr())
+        .status()
+        .map_err(|e| format!("{what}: {e}"))?;
     if status.success() {
         Ok(())
     } else {

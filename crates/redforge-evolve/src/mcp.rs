@@ -9,6 +9,7 @@ use redforge_core::arena::ArenaConfig;
 use redforge_core::compiler::{ToolchainStatus, clean_workspace, compile_candidate_with_toolchain};
 use redforge_core::contract::{Backend, CandidateProposal, Language, validate_candidate};
 use redforge_core::corpus::{Corpus, CorpusConfig, CorpusProfile};
+use redforge_core::installer;
 use redforge_core::oracle::{BaselineOracle, ScoreWeights, sha256_hex};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -28,6 +29,8 @@ struct CachedOracle {
 pub struct McpServerState {
     oracle_cache: HashMap<(String, String, usize), CachedOracle>,
     toolchain: Option<ToolchainStatus>,
+    /// Installations already described to the caller, the only ones it can confirm.
+    shown_plans: Vec<&'static str>,
     pub cache_hits: u64,
 }
 
@@ -99,7 +102,7 @@ pub fn handle_jsonrpc_line(
                 "tools": [
                     {
                         "name": "redforge_doctor",
-                        "description": "Detect installed Rust/Cargo, Forge, Blood, Zig, Clang/GCC, Rattle, perf, GNU time, and Windows RSS support.",
+                        "description": "Detect installed Rust/Cargo, Forge, Blood, Zig, Clang/GCC, Go, Rattle, perf, GNU time, and Windows RSS support.",
                         "inputSchema": { "type": "object", "properties": {} }
                     },
                     {
@@ -149,7 +152,7 @@ pub fn handle_jsonrpc_line(
                     },
                     {
                         "name": "redforge_run_arena",
-                        "description": "Run a multi-language empirical benchmark & token-economics arena comparing Rust, Blood, Zig, C, C++, and Rattle against one immutable SHA-256 oracle.",
+                        "description": "Run a multi-language empirical benchmark & token-economics arena comparing Rust, Blood, Zig, C, C++, Go, and Rattle against one immutable SHA-256 oracle.",
                         "inputSchema": {
                             "type": "object",
                             "required": ["target_path"],
@@ -159,9 +162,43 @@ pub fn handle_jsonrpc_line(
                                 "languages": { "type": "array", "items": { "type": "string", "enum": ["rust", "blood", "zig", "c", "cpp", "rattle", "go"] } },
                                 "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
                                 "corpus_profile": { "type": "string", "enum": ["standard", "security", "stress"], "default": "standard" },
+                                "bench_runs": { "type": "integer", "minimum": 1, "default": 5 },
                                 "bench_scale": { "type": "integer", "minimum": 1, "default": 1 },
                                 "candidates_file": { "type": "string" },
                                 "dry_run": { "type": "boolean", "default": true }
+                            }
+                        }
+                    },
+                    {
+                        "name": "redforge_modules",
+                        "description": "List every language and optional module: what is installed, what is missing and how to get it. Downloads nothing.",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "redforge_setup",
+                        "description": "Install missing compilers from their official sources, checked by SHA-256. The first call only shows the source, size, digest and folder of each one. Show that to the user and call again with confirm: true only if they agree.",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["languages"],
+                            "properties": {
+                                "languages": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+                                "confirm": { "type": "boolean", "default": false }
+                            }
+                        }
+                    },
+                    {
+                        "name": "redforge_compare_javascript",
+                        "description": "Experimental: check that JavaScript candidates answer like the original function, time them in pairs and reward the ones that stay readable. Needs Node 22.13 or newer.",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["original_path", "candidate_paths", "cases_path"],
+                            "properties": {
+                                "original_path": { "type": "string", "description": "File whose default export is the function as it is today" },
+                                "candidate_paths": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+                                "cases_path": { "type": "string", "description": "JSON file with the arguments of each call" },
+                                "rounds": { "type": "integer", "minimum": 1, "default": 11 },
+                                "timeout_ms": { "type": "integer", "minimum": 1, "default": 60000 },
+                                "seed": { "type": "integer", "minimum": 0, "default": 1 }
                             }
                         }
                     },
@@ -267,6 +304,130 @@ pub fn handle_jsonrpc_line(
     Some(resp)
 }
 
+fn list_modules(tc: &ToolchainStatus) -> Value {
+    let toolchains: Vec<Value> = installer::toolchains()
+        .iter()
+        .map(|tool| {
+            let installed = tool.installed_version(tc);
+            let how = match (&installed, tool.plan()) {
+                (Some(_), _) => None,
+                (None, Ok(_)) => Some(format!("redforge_setup with languages: [\"{}\"]", tool.id)),
+                (None, Err(how)) => Some(how),
+            };
+            json!({
+                "id": tool.id,
+                "name": tool.name,
+                "needed_for": tool.needed_for,
+                "installed": installed,
+                "how_to_install": how
+            })
+        })
+        .collect();
+    json!({ "toolchains": toolchains, "javascript_in_this_build": cfg!(feature = "js") })
+}
+
+/// Describes the installations asked for. Only the ones a previous call described are carried out,
+/// and only with `confirm`, so nobody gets a download they have not seen.
+fn setup(args: &Value, state: &mut McpServerState) -> Result<Value, String> {
+    let names: Vec<&str> = args
+        .get("languages")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if names.is_empty() {
+        return Err("missing languages".into());
+    }
+    let tc = state.toolchain();
+    let mut already = Vec::new();
+    let mut plans: Vec<installer::Plan> = Vec::new();
+    for name in names {
+        let tool = installer::find(name).ok_or_else(|| {
+            format!("unknown language `{name}`; redforge_modules lists the ones available")
+        })?;
+        if let Some(version) = tool.installed_version(&tc) {
+            already.push(json!({ "id": tool.id, "version": version }));
+        } else if !plans.iter().any(|p| p.toolchain.id == tool.id) {
+            plans.push(tool.plan()?);
+        }
+    }
+    let confirmed = args.get("confirm").and_then(Value::as_bool) == Some(true)
+        && plans
+            .iter()
+            .all(|p| state.shown_plans.contains(&p.toolchain.id));
+    if plans.is_empty() || !confirmed {
+        state
+            .shown_plans
+            .extend(plans.iter().map(|p| p.toolchain.id));
+        let plan: Vec<String> = plans.iter().map(installer::Plan::describe).collect();
+        return Ok(json!({
+            "already_installed": already,
+            "would_install": plan,
+            "downloaded": false,
+            "next": if plans.is_empty() { "nothing to install" }
+                else { "show this to the user; call again with confirm: true only if they agree" }
+        }));
+    }
+    let mut installed = Vec::new();
+    for plan in &plans {
+        // Whatever happens next, the versions seen before are out of date.
+        state.toolchain = None;
+        installer::install(plan).map_err(|e| {
+            format!(
+                "{}: {e}. Installed before it: {installed:?}",
+                plan.toolchain.name
+            )
+        })?;
+        installed.push(plan.toolchain.id);
+    }
+    let bins: Vec<PathBuf> = plans.iter().map(installer::Plan::bin_dir).collect();
+    Ok(json!({
+        "already_installed": already,
+        "installed": installed,
+        "downloaded": true,
+        "next": "add these folders to PATH and start the server again",
+        "path": bins
+    }))
+}
+
+#[cfg(feature = "js")]
+fn compare_javascript(args: &Value) -> Result<Value, String> {
+    let text = |key: &str| {
+        args.get(key)
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .ok_or_else(|| format!("missing {key}"))
+    };
+    let number = |key: &str, default: u64| args.get(key).and_then(Value::as_u64).unwrap_or(default);
+    let candidates: Vec<PathBuf> = args
+        .get("candidate_paths")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    if candidates.is_empty() {
+        return Err("missing candidate_paths".into());
+    }
+    let report = redforge_lang_js::run(&redforge_lang_js::JsConfig {
+        original: text("original_path")?,
+        candidates,
+        cases: text("cases_path")?,
+        rounds: number("rounds", 11) as usize,
+        timeout_ms: number("timeout_ms", 60_000),
+        seed: number("seed", 1),
+    })?;
+    let markdown = report.to_markdown();
+    Ok(json!({ "report": report, "markdown": markdown }))
+}
+
+#[cfg(not(feature = "js"))]
+fn compare_javascript(_: &Value) -> Result<Value, String> {
+    Err("this build has no `js` module (cargo feature `js`)".into())
+}
+
 fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpServerState) -> Value {
     let resolve_db = |a: &Value| -> PathBuf {
         a.get("db_path")
@@ -277,6 +438,11 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
 
     match name {
         "redforge_doctor" => serde_json::to_value(state.toolchain()).unwrap_or(json!({})),
+        "redforge_modules" => list_modules(&state.toolchain()),
+        "redforge_setup" => setup(args, state).unwrap_or_else(|e| json!({ "error": e })),
+        "redforge_compare_javascript" => {
+            compare_javascript(args).unwrap_or_else(|e| json!({ "error": e }))
+        }
         "redforge_query_memory" => {
             let db = resolve_db(args);
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;

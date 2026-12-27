@@ -15,7 +15,7 @@ default = ["ai", "js"]
 # Candidates written by a language model, the evolution loop, its SQLite memory and the MCP server.
 ai = ["dep:redforge-evolve", "dep:ctrlc"]
 # Experimental: JavaScript functions that stay JavaScript.
-js = ["dep:redforge-lang-js"]
+js = ["dep:redforge-lang-js", "redforge-evolve?/js"]
 
 [dependencies]
 redforge-core = { path = "../redforge-core" }

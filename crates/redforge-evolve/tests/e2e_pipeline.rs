@@ -484,6 +484,56 @@ fn memory_deduplicates_rules_and_contract_extracts_fenced_json() {
     assert!(validate_repair_identity(&orig, &drifted).is_err());
 }
 
+fn call_mcp_tool(state: &mut McpServerState, name: &str, arguments: serde_json::Value) -> String {
+    let req = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": name, "arguments": arguments }
+    });
+    let resp = handle_jsonrpc_line(&req.to_string(), Path::new(":memory:"), state).expect("call");
+    resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("text")
+        .to_string()
+}
+
+#[test]
+fn mcp_offers_what_the_console_offers_and_never_downloads_unseen() {
+    let mut state = McpServerState::default();
+    let modules = call_mcp_tool(&mut state, "redforge_modules", json!({}));
+    for tool in redforge_core::installer::toolchains() {
+        assert!(modules.contains(tool.name), "{} missing", tool.name);
+    }
+
+    let unknown = call_mcp_tool(
+        &mut state,
+        "redforge_setup",
+        json!({"languages": ["cobble"]}),
+    );
+    assert!(unknown.contains("unknown language"), "{unknown}");
+    let empty = call_mcp_tool(&mut state, "redforge_setup", json!({"confirm": true}));
+    assert!(empty.contains("missing languages"), "{empty}");
+    // Confirming before having seen the plan only shows it.
+    let first = call_mcp_tool(
+        &mut state,
+        "redforge_setup",
+        json!({"languages": ["zig"], "confirm": true}),
+    );
+    assert!(
+        first.contains("\"downloaded\": false") || first.contains("only on Linux"),
+        "{first}"
+    );
+
+    let js = call_mcp_tool(
+        &mut state,
+        "redforge_compare_javascript",
+        json!({"original_path": "a.mjs", "cases_path": "c.json"}),
+    );
+    assert!(
+        js.contains("missing candidate_paths") || js.contains("no `js` module"),
+        "{js}"
+    );
+}
+
 #[test]
 fn mcp_initialize_version_and_tools_list_advertise_v110_options() {
     let db = PathBuf::from(":memory:");
