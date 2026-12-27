@@ -237,7 +237,7 @@ impl ArenaReport {
         };
         let name = |id: &Option<String>| id.as_deref().unwrap_or(nobody).to_string();
         md.push_str(&format!(
-            "\n- **Winner:** `{}`\n- **Best by goal:** time `{}` · memory `{}` · size `{}`\n",
+            "\n- **Winner:** `{}`\n- **Best by goal:** time `{}` · memory `{}` · size `{}`\n- Duels are decided by the time of the whole process, startup included.\n",
             name(&self.winner_id),
             name(&self.best_by_goal.time),
             name(&self.best_by_goal.memory),
