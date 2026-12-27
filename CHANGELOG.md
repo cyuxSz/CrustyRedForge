@@ -35,7 +35,7 @@
 - Misspelled options are refused with the valid values, and `--entry` accepts Windows drive letters.
 - `evaluate` exits with an error when the candidate fails, and so does any report that cannot be written.
 - An evolution says how it ended: improved, no improvement, output language not met or cancelled. The original is never exported as a champion.
-- Two runs cannot share a work directory at the same time.
+- Two runs cannot share a work directory at the same time, `sweep` included, and `clean` keeps the folders of runs that are still going.
 - The model only receives the rules of the languages it may answer in.
 - JavaScript runs name no winner when timed inputs repeat, drop invented inputs that only make the original fail, and compare exceptions during warm-up.
 - Known failures are ordered by when they last happened and include those learned from reviews.

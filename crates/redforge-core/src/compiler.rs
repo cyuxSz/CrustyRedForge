@@ -578,21 +578,48 @@ pub struct WorkspaceLock {
     _file: fs::File,
 }
 
+const WORKSPACE_LOCK: &str = ".redforge.lock";
+
 pub fn lock_workspace(path: &Path) -> Result<WorkspaceLock, String> {
-    let failure = |e: std::io::Error| format!("cannot lock workspace {}: {e}", path.display());
-    init_workspace(path).map_err(failure)?;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.join(".redforge.lock"))
-        .map_err(failure)?;
+    let file = open_lock(path)?;
     file.try_lock().map_err(|err| match err {
         fs::TryLockError::WouldBlock => format!("workspace {} is already in use", path.display()),
-        fs::TryLockError::Error(e) => failure(e),
+        fs::TryLockError::Error(e) => lock_failure(path, &e),
     })?;
     Ok(WorkspaceLock { _file: file })
+}
+
+/// Waits for its turn. For short jobs that several clients send to the same folder.
+pub fn wait_for_workspace(path: &Path) -> Result<WorkspaceLock, String> {
+    let file = open_lock(path)?;
+    file.lock().map_err(|e| lock_failure(path, &e))?;
+    Ok(WorkspaceLock { _file: file })
+}
+
+fn lock_failure(path: &Path, error: &std::io::Error) -> String {
+    format!("cannot lock workspace {}: {error}", path.display())
+}
+
+fn open_lock(path: &Path) -> Result<fs::File, String> {
+    init_workspace(path)
+        .and_then(|()| {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path.join(WORKSPACE_LOCK))
+        })
+        .map_err(|e| lock_failure(path, &e))
+}
+
+/// Whether a run holds this folder now. Never creates the lock.
+fn is_in_use(path: &Path) -> bool {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.join(WORKSPACE_LOCK))
+        .is_ok_and(|file| matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)))
 }
 
 /// Creates the workspace and marks it as safe to clean. A folder that already held something else
@@ -731,6 +758,10 @@ pub fn clean_workspace(workspace_dir: &Path, keep_shared_cache: bool) -> CleanRe
                     || name.starts_with("evolve_")
                     || name == "candidate")
             {
+                if is_in_use(&path) {
+                    report.warning = Some(format!("Kept {}: a run is using it.", path.display()));
+                    continue;
+                }
                 let sz = dir_size_bytes(&path);
                 if fs::remove_dir_all(&path).is_ok() {
                     report.removed_dirs += 1;
@@ -1427,6 +1458,18 @@ mod tests {
         let root = tmp.path().join("busy");
         let guard = lock_workspace(&root).unwrap();
         let _other = lock_workspace(&tmp.path().join("other")).unwrap();
+        let nested = root.join("evolve_1_0");
+        let running = lock_workspace(&nested).unwrap();
+        fs::create_dir(root.join("cand_1_0")).unwrap();
+        drop(guard);
+        let report = clean_workspace(&root, true);
+        assert!(report.warning.unwrap().contains("a run is using it"));
+        assert!(nested.exists() && !root.join("cand_1_0").exists());
+        drop(running);
+        assert!(clean_workspace(&root, true).warning.is_none());
+        assert!(!nested.exists());
+
+        let guard = lock_workspace(&root).unwrap();
         fs::create_dir(root.join("baseline")).unwrap();
         let err = lock_workspace(&root.join(".")).err().unwrap();
         assert!(err.contains("busy") && err.contains("in use"), "{err}");

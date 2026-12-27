@@ -63,17 +63,18 @@ impl OutputLanguage {
     }
 
     pub fn from_str_opt(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "auto" => Some(Self::Auto),
-            "rust" | "rs" => Some(Self::Rust),
-            "blood" => Some(Self::Blood),
-            "zig" => Some(Self::Zig),
-            "c" => Some(Self::C),
-            "cpp" | "c++" | "cxx" => Some(Self::Cpp),
-            "rattle" | "rt" => Some(Self::Rattle),
-            "go" | "golang" => Some(Self::Go),
-            _ => None,
+        if s.trim().eq_ignore_ascii_case("auto") {
+            return Some(Self::Auto);
         }
+        Some(match Language::from_str_opt(s)? {
+            Language::Rust => Self::Rust,
+            Language::Blood => Self::Blood,
+            Language::Zig => Self::Zig,
+            Language::C => Self::C,
+            Language::Cpp => Self::Cpp,
+            Language::Rattle => Self::Rattle,
+            Language::Go => Self::Go,
+        })
     }
 
     pub fn as_str(self) -> &'static str {
@@ -1053,8 +1054,10 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
         .filter(|b| wanted.is_none_or(|lang| b.lang == lang))
         .filter(|b| b.build.is_some() && seen.insert(&b.fingerprint))
         .collect();
-    // Stopping is the only way out of a persistent search, so its finalists still get their duel.
-    let stop_duels = || !cfg.persistent && is_cancelled();
+    // Stopping a persistent search is a normal way to end it, so its finalists still get their
+    // duel. Stopping after the search always stops.
+    let search_was_stopped = cfg.persistent && is_cancelled();
+    let stop_duels = || !search_was_stopped && is_cancelled();
     let results = duel_finalists(
         cfg,
         &oracle,

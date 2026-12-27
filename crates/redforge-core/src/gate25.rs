@@ -398,7 +398,7 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
     };
     validate_candidate(&prop, allow_unsafe).map_err(|e| e.to_string())?;
 
-    crate::compiler::init_workspace(&cfg.workspace_dir).map_err(|e| e.to_string())?;
+    let _lock = crate::compiler::lock_workspace(&cfg.workspace_dir)?;
     let shared_target = cfg.workspace_dir.join(".shared_target");
     fs::create_dir_all(&shared_target).map_err(|e| e.to_string())?;
     let shared_target = fs::canonicalize(&shared_target).unwrap_or(shared_target);

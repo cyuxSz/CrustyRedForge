@@ -1244,7 +1244,6 @@ fn run() -> Result<(), String> {
                 weights: ScoreWeights::default(),
                 enable_pgo: !no_pgo,
             };
-            let _lock = lock_workspace(&cfg.workspace_dir)?;
             match redforge_core::gate25::run_gate25_sweep(&cfg) {
                 Ok(report) => {
                     let md = report.to_markdown();

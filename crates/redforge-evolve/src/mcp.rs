@@ -997,8 +997,8 @@ fn dispatch_tool(
             let base_src = std::fs::read_to_string(base_path)
                 .map_err(|e| format!("read baseline failed: {e}"))?;
             let ws = PathBuf::from(".redforge_mcp_tmp");
-            redforge_core::compiler::init_workspace(&ws)
-                .map_err(|err| format!("workspace error: {err}"))?;
+            // Two evaluations at once would also spoil each other's times.
+            let _lock = redforge_core::compiler::wait_for_workspace(&ws)?;
             let base_hash = sha256_hex(base_src.as_bytes());
             let corpus_cfg = corpus_config(args);
             let bench_runs = count(args, "bench_runs", defaults::BENCH_RUNS);
