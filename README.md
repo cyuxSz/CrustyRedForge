@@ -1,16 +1,16 @@
 <div align="center">
 
-<img src="docs/assets/logo.png" alt="CrustyRedForge logo" width="180" />
+<img src="docs/assets/logo.png" alt="KOVAL logo" width="180" />
 
-# CrustyRedForge
+# KOVAL
 
 **Evolutionary multi-language superoptimization engine & differential Arena — built for systems engineers and AI agents.**
 
 Explore `P1..Pn` candidate implementations in parallel, enforce **bit-for-bit SHA-256 equivalence + two-stage safety & capability isolation**,<br />
 and benchmark latency, Peak RSS, binary size, hardware/Blood profiles, and AI token economics across systems languages.
 
-[![CI](https://img.shields.io/github/actions/workflow/status/cyuxSz/CrustyRedForge/evolve.yml?branch=main&style=flat-square&label=CI%20evolve-linux&color=22c55e)](https://github.com/cyuxSz/CrustyRedForge/actions/workflows/evolve.yml)
-[![Release](https://img.shields.io/badge/release-v1.6.0-dc2626?style=flat-square)](https://github.com/cyuxSz/CrustyRedForge/releases/tag/v1.6.0)
+[![CI](https://img.shields.io/github/actions/workflow/status/cyuxSz/KOVAL/evolve.yml?branch=main&style=flat-square&label=CI%20evolve-linux&color=22c55e)](https://github.com/cyuxSz/KOVAL/actions/workflows/evolve.yml)
+[![Release](https://img.shields.io/badge/release-v1.6.0-dc2626?style=flat-square)](https://github.com/cyuxSz/KOVAL/releases/tag/v1.6.0)
 [![Rust](https://img.shields.io/badge/Rust-forbid(unsafe__code)-111318?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
 [![Blood](https://img.shields.io/badge/Blood-v0.0.24-b91c1c?style=flat-square)](https://github.com/anomalyco/blood/releases/tag/v0.0.24)
 [![Zig](https://img.shields.io/badge/Zig-0.14.0-f7a41d?style=flat-square&logo=zig&logoColor=white)](https://ziglang.org/)
@@ -30,34 +30,34 @@ and benchmark latency, Peak RSS, binary size, hardware/Blood profiles, and AI to
 
 <br />
 
-<img src="docs/assets/banner.png" alt="CrustyRedForge — Evolutionary Multi-Language Superoptimizer, Arena & Gate 2.5 PGO" width="960" />
+<img src="docs/assets/banner.png" alt="KOVAL — Evolutionary Multi-Language Superoptimizer, Arena & Gate 2.5 PGO" width="960" />
 
 </div>
 
 ---
 
-## Why CrustyRedForge (Instead of Plain AI Alone)?
+## Why KOVAL (Instead of Plain AI Alone)?
 
-An LLM alone is a great hypothesis generator, but a poor judge: it guesses performance, misses subtle edge cases, wastes tokens on broken builds, and forgets failed attempts between sessions. **CrustyRedForge** closes the loop with deterministic bit-exact verification, capability & environment isolation, automated PR/CodeRabbit review learning, and real hardware + token telemetry:
+An LLM alone is a great hypothesis generator, but a poor judge: it guesses performance, misses subtle edge cases, wastes tokens on broken builds, and forgets failed attempts between sessions. **KOVAL** closes the loop with deterministic bit-exact verification, capability & environment isolation, automated PR/CodeRabbit review learning, and real hardware + token telemetry:
 
 - **Immutable Bit-Exact Oracle (Gate 1) + Environment Filtering:** Compiles your baseline kernel under the framed binary ABI ([`contracts/abi_spec.md`](contracts/abi_spec.md)) and locks a SHA-256 digest across deterministic boundary, property-based, mutational fuzzing, and adversarial probes (`--corpus-profile standard|security|stress`). Candidate runs start with a cleared environment. Compilers remove sensitive environment variables. A mismatch can be shrunk locally, and repairs preserve `(id, language, backend)`.
-- **Pluggable `LanguageAdapter` + Compiler-Enforced Sandboxing:** Explores across **Rust** (`Forge` native & `LLVM` with `-F unsafe-code`), **Blood `v0.0.24`** (`package.blood` locked to `caps: [.Stdio]` + `test_caps: []`, `blood check`, real `blood profile --alloc --heap-live`, and workspace-scoped `BLOOD_CACHE_DIR` with automatic orphan `v1/ws` GC), **Zig `0.14.0`** (`-OReleaseSafe` in Gate 1 → `-OReleaseFast` in Gate 2), **C17 / C++20** (`ASan+UBSan` in Gate 1 → `-O3` in Gate 2), **Go** (standard library only, without `cgo` or `unsafe`), and **Rattle** (`rattle-proved` enforced in `strict`). An experimental module compares **JavaScript** functions that stay readable JavaScript (`redforge js`).
-- **Differential Multi-Language Arena (`redforge arena`):** Benchmarks multiple languages head-to-head against the exact same immutable SHA-256 oracle, reporting Latency, Speedup, Peak RSS, Binary size, Safety guarantee, `blood profile` diagnostics, and isolated per-run AI **Tokenomics** (`prompt`, `completion`, `repair`, `speedup / 1k tokens`).
+- **Pluggable `LanguageAdapter` + Compiler-Enforced Sandboxing:** Explores across **Rust** (`Forge` native & `LLVM` with `-F unsafe-code`), **Blood `v0.0.24`** (`package.blood` locked to `caps: [.Stdio]` + `test_caps: []`, `blood check`, real `blood profile --alloc --heap-live`, and workspace-scoped `BLOOD_CACHE_DIR` with automatic orphan `v1/ws` GC), **Zig `0.14.0`** (`-OReleaseSafe` in Gate 1 → `-OReleaseFast` in Gate 2), **C17 / C++20** (`ASan+UBSan` in Gate 1 → `-O3` in Gate 2), **Go** (standard library only, without `cgo` or `unsafe`), and **Rattle** (`rattle-proved` enforced in `strict`). An experimental module compares **JavaScript** functions that stay readable JavaScript (`koval js`).
+- **Differential Multi-Language Arena (`koval arena`):** Benchmarks multiple languages head-to-head against the exact same immutable SHA-256 oracle, reporting Latency, Speedup, Peak RSS, Binary size, Safety guarantee, `blood profile` diagnostics, and isolated per-run AI **Tokenomics** (`prompt`, `completion`, `repair`, `speedup / 1k tokens`).
 - **Duels and Margins of Error:** A finalist only wins if it beats the original in turns, on inputs the search never saw, and the whole 95% interval is above the noise. Otherwise the original stays.
 - **A Candidate Sees Only What It Needs:** Inside `bwrap` a run gets the system libraries, its own program and its input. Home folders, the project and `/etc` are not there, and there is no network. `blood profile` works on a private copy of the package under the same rules.
-- **Gate 1.5 (12 Review-Derived Invariants) + Automated CodeRabbit Ingestion (`redforge ingest-reviews`):** Penalizes actionable compiler warnings (`-2 pts` each) and anti-DoS Peak RSS spikes (`>2.5×` baseline, `-25 pts`), ingests real GitHub / CodeRabbit PR review comments into SQLite as anonymized hints and dead ends across 12 generalized systems-security categories, and reclaims stale build artifacts + orphaned Blood `v1/ws` stores automatically (`--keep-gens 2`).
-- **Self-Hosted & Chained Dogfooding (5×):** CrustyRedForge self-optimized [`corpus.rs`](crates/redforge-core/src/corpus.rs) (**-26.2%**), [`contract.rs`](crates/redforge-core/src/contract.rs) across 2 chained passes (**3.80×** in `v1.1.0` → another **3.11×** in `v1.2.0` beating `unsafe` SSE2), [`compiler.rs::count_compiler_warnings`](crates/redforge-core/src/compiler.rs) (**7.16×** in `v1.4.0`, beating C17 `-O3`), and [`review_ingest.rs::classify_review_comment`](crates/redforge-evolve/src/review_ingest.rs) across 3 chained generations (**7.93×** in `v1.5.0`, compact `u16` 4×-unrolled branchless Aho-Corasick DFA in `#![forbid(unsafe_code)]` Rust beating C17 `-O3`!).
+- **Gate 1.5 (12 Review-Derived Invariants) + Automated CodeRabbit Ingestion (`koval ingest-reviews`):** Penalizes actionable compiler warnings (`-2 pts` each) and anti-DoS Peak RSS spikes (`>2.5×` baseline, `-25 pts`), ingests real GitHub / CodeRabbit PR review comments into SQLite as anonymized hints and dead ends across 12 generalized systems-security categories, and reclaims stale build artifacts + orphaned Blood `v1/ws` stores automatically (`--keep-gens 2`).
+- **Self-Hosted & Chained Dogfooding (5×):** KOVAL self-optimized [`corpus.rs`](crates/koval-core/src/corpus.rs) (**-26.2%**), [`contract.rs`](crates/koval-core/src/contract.rs) across 2 chained passes (**3.80×** in `v1.1.0` → another **3.11×** in `v1.2.0` beating `unsafe` SSE2), [`compiler.rs::count_compiler_warnings`](crates/koval-core/src/compiler.rs) (**7.16×** in `v1.4.0`, beating C17 `-O3`), and [`review_ingest.rs::classify_review_comment`](crates/koval-evolve/src/review_ingest.rs) across 3 chained generations (**7.93×** in `v1.5.0`, compact `u16` 4×-unrolled branchless Aho-Corasick DFA in `#![forbid(unsafe_code)]` Rust beating C17 `-O3`!).
 
 ---
 
 ## How It Works
 
 <div align="center">
-  <img src="docs/assets/architecture.png" alt="CrustyRedForge Multi-Language Pipeline Diagram" width="960" />
+  <img src="docs/assets/architecture.png" alt="KOVAL Multi-Language Pipeline Diagram" width="960" />
 </div>
 
 1. **Baseline & Cached Oracle Lock:** Compile the baseline kernel in any supported language, generate the deterministic + adversarial corpus (`standard|security|stress`), cache Gate 1/2 wires in shared `TempInputFile` descriptors, and lock the reference SHA-256 + baseline telemetry.
-2. **Adaptive Beam Fan-Out (`P1..Pn`) or Arena (`redforge arena`):** Query target-scoped rules verified by a duel and isolated `dead_ends`, track per-run & per-language tokens via `RunTokenTracker`, and chain each generation on top of the previous beam champions across `--explore rust,blood,zig,c,go`.
+2. **Adaptive Beam Fan-Out (`P1..Pn`) or Arena (`koval arena`):** Query target-scoped rules verified by a duel and isolated `dead_ends`, track per-run & per-language tokens via `RunTokenTracker`, and chain each generation on top of the previous beam champions across `--explore rust,blood,zig,c,go`.
 3. **Gate 0/1 (Parallel) + Two-Stage Safety + Gate 1.5:** Validate with the 36-token lexer-aware 256-bit `[u64; 4]` + 8B SWAR scanner (plus Blood `caps: [.Stdio]` compiler lock and stripped compiler secrets), compile via each language's `LanguageAdapter`, count warnings with the 7.16× dogfooded 32B SWAR scanner, and verify bit-exact SHA-256 under a `Condvar` watchdog and the available isolation reported by `doctor`.
 4. **Gate 2 + Real `blood profile` + Rolling GC + Export:** Benchmark bit-exact survivors sequentially on the optimized binary (re-verifying SHA-256!), capture GNU `time`, `perf stat`, and real Blood `v0.0.24` `blood profile --alloc --heap-live` diagnostics, reclaim artifacts + orphaned Blood `v1/ws` caches older than `gen - keep_gens`, and export the champion cleanly (even on `Ctrl+C` / UI `STOP`).
 
@@ -91,12 +91,12 @@ An LLM alone is a great hypothesis generator, but a poor judge: it guesses perfo
 
 ---
 
-## Native GPU UI (`redforge-ui`)
+## Native GPU UI (`koval-ui`)
 
 <div align="center">
-  <img src="docs/assets/ui-preview.png" alt="CrustyRedForge native Bayer-dithered UI" width="960" />
+  <img src="docs/assets/ui-preview.png" alt="KOVAL native Bayer-dithered UI" width="960" />
   <br />
-  <sub><em><code>redforge-ui</code> (native <code>egui</code> app in <code>#![forbid(unsafe_code)]</code> Rust): Option F emblem, a badge per compiler, an arena tab that draws the margin of error of every duel, a tab with the state of each compiler, Bayer-dithered liquid-blood beam lines (0 textures, 0 heap allocs/frame), <code>CORPUS: STD|SEC|STRESS</code>, <code>SEC: STRICT|RELAXED</code>, <code>OUT</code> for the final language, <code>CLEAN</code>, <code>STOP</code>, Gate 1.5 alerts, real <code>blood profile</code> telemetry, and per-run AI token counters.</em></sub>
+  <sub><em><code>koval-ui</code> (native <code>egui</code> app in <code>#![forbid(unsafe_code)]</code> Rust): Option F emblem, a badge per compiler, an arena tab that draws the margin of error of every duel, a tab with the state of each compiler, Bayer-dithered liquid-blood beam lines (0 textures, 0 heap allocs/frame), <code>CORPUS: STD|SEC|STRESS</code>, <code>SEC: STRICT|RELAXED</code>, <code>OUT</code> for the final language, <code>CLEAN</code>, <code>STOP</code>, Gate 1.5 alerts, real <code>blood profile</code> telemetry, and per-run AI token counters.</em></sub>
 </div>
 
 ---
@@ -105,7 +105,7 @@ An LLM alone is a great hypothesis generator, but a poor judge: it guesses perfo
 
 ### 1. Multi-Language Differential Arena — `kv_hash_kernel` (`strict` · `security` · 496 frames × 6)
 
-Measured with `redforge arena` on 2026-12-27 in a Kaggle container (Linux x86\_64), from [`arena.json`](docs/readme/arena.json). That container does not allow `bwrap`, so only `prlimit` applied. Every build is **bit-exact**. Each speedup is a duel in turns on inputs the search never saw, with its 95% interval:
+Measured with `koval arena` on 2026-12-27 in a Kaggle container (Linux x86\_64), from [`arena.json`](docs/readme/arena.json). That container does not allow `bwrap`, so only `prlimit` applied. Every build is **bit-exact**. Each speedup is a duel in turns on inputs the search never saw, with its 95% interval:
 
 <!-- arena table: generated, see readme_figures.rs -->
 | ID | Language | Compiler | Median | Speedup [95%] | Without startup | Peak RSS | Binary |
@@ -146,21 +146,21 @@ Tables 2 and 3 were measured when each version was released, on one machine and 
 
 | Internal Hot Path | SHA-256 Verified | Profile | Baseline → Champion |
 | :--- | :---: | :--- | :---: |
-| [`corpus.rs`](crates/redforge-core/src/corpus.rs) (stack decimal + zero-copy slicing, `v1.0.4`) | `ad87e29c1dcc…` ✓ | `strict` | `32.02 ms → 23.65 ms` (**-26.2%**) |
-| [`contract.rs`](crates/redforge-core/src/contract.rs) Pass 1 (`[u16; 256]` dispatch + byte JSON, `v1.1.0`) | `7b1d1f9e7e9f…` ✓ | `strict` | `57.77 ms → 15.14 ms` (**3.80×**) |
-| [`contract.rs`](crates/redforge-core/src/contract.rs) Pass 2 (`[u64; 4]` decoder + 8B SWAR vs SSE2, `v1.2.0`) | `e93944fdc1a4…` ✓ | `strict` | `96.09 ms → 30.86 ms` (**3.11×**, beats `unsafe` SSE2) |
-| [`compiler.rs`](crates/redforge-core/src/compiler.rs) (32B SWAR anchor-jump via 6-way Arena, `v1.4.0`) | `acef73d1cd5b…` ✓ | `strict` | `127.31 ms → 17.79 ms` (**7.16×**, beats C17 `-O3`) |
-| [`review_ingest.rs`](crates/redforge-evolve/src/review_ingest.rs) (3-gen chained compact `u16` Aho-Corasick DFA, `v1.5.0`) | `a46e52ada353…` ✓ | `strict` | **`291.45 ms → 36.76 ms` (7.93×, beats C17 `-O3`)** |
+| [`corpus.rs`](crates/koval-core/src/corpus.rs) (stack decimal + zero-copy slicing, `v1.0.4`) | `ad87e29c1dcc…` ✓ | `strict` | `32.02 ms → 23.65 ms` (**-26.2%**) |
+| [`contract.rs`](crates/koval-core/src/contract.rs) Pass 1 (`[u16; 256]` dispatch + byte JSON, `v1.1.0`) | `7b1d1f9e7e9f…` ✓ | `strict` | `57.77 ms → 15.14 ms` (**3.80×**) |
+| [`contract.rs`](crates/koval-core/src/contract.rs) Pass 2 (`[u64; 4]` decoder + 8B SWAR vs SSE2, `v1.2.0`) | `e93944fdc1a4…` ✓ | `strict` | `96.09 ms → 30.86 ms` (**3.11×**, beats `unsafe` SSE2) |
+| [`compiler.rs`](crates/koval-core/src/compiler.rs) (32B SWAR anchor-jump via 6-way Arena, `v1.4.0`) | `acef73d1cd5b…` ✓ | `strict` | `127.31 ms → 17.79 ms` (**7.16×**, beats C17 `-O3`) |
+| [`review_ingest.rs`](crates/koval-evolve/src/review_ingest.rs) (3-gen chained compact `u16` Aho-Corasick DFA, `v1.5.0`) | `a46e52ada353…` ✓ | `strict` | **`291.45 ms → 36.76 ms` (7.93×, beats C17 `-O3`)** |
 
 ---
 
 ## Quickstart
 
-Model generation requires a nonblank `REDFORGE_API_KEY`. To run offline, pass `--dry-run` (the default in MCP, where `dry_run: false` calls the model), provide a JSON batch with `--candidates-file`, or supply arena entries with `--entry`. An explicit dry run selects built-in examples even if a batch file is also supplied. The evolution example below uses built-in candidates. To generate new ones, set the key and remove `--dry-run`.
+Model generation requires a nonblank `KOVAL_API_KEY`. To run offline, pass `--dry-run` (the default in MCP, where `dry_run: false` calls the model), provide a JSON batch with `--candidates-file`, or supply arena entries with `--entry`. An explicit dry run selects built-in examples even if a batch file is also supplied. The evolution example below uses built-in candidates. To generate new ones, set the key and remove `--dry-run`.
 
 ### Running untrusted candidates
 
-The source filters catch known patterns. **Bubblewrap provides the runtime boundary** on Linux. Install it with `sudo apt install bubblewrap` on Debian or Ubuntu and check `redforge doctor` for `bwrap` or `bwrap+prlimit`. Compilers run on the host. Use a dedicated machine or VM for untrusted source.
+The source filters catch known patterns. **Bubblewrap provides the runtime boundary** on Linux. Install it with `sudo apt install bubblewrap` on Debian or Ubuntu and check `koval doctor` for `bwrap` or `bwrap+prlimit`. Compilers run on the host. Use a dedicated machine or VM for untrusted source.
 
 In strict mode, model proposals, JSON batches and MCP `candidate_code` require working bubblewrap. Only for code you trust, pass `--allow-unsandboxed` to `arena` or `evolve`, or set `allow_unsandboxed: true` in MCP. Without isolation, candidates can reach your files and network. Explicit `--entry` and `--candidate` files and built-in dry runs still work with a warning. Model repairs of explicit entries require the same isolation or opt-in. MCP returns `sandbox` and `sandbox_warning` with every measurement.
 
@@ -168,7 +168,7 @@ C and C++ accept only listed standard angle-bracket headers. Use `fread` and `fw
 
 Builds and profile merges have 120 seconds and 1 MiB per output stream. Linux `prlimit`, when available, caps data and individual files at 4 GiB. Unix supervision stops whole job groups. Repair feedback contains failure class, exit code or the first differing byte offset and lengths. Compiler diagnostics are redacted and capped at 4 KiB. Treat local candidate output as untrusted.
 
-Use a dedicated work directory. The CLI and MCP check for `.redforge-workspace` before cleaning, except in `.redforge_tmp` and `.redforge_*_tmp`.
+Use a dedicated work directory. The CLI and MCP check for `.koval-workspace` before cleaning, except in `.koval_tmp` and `.koval_*_tmp`.
 
 Use `--corpus-dir PATH` (MCP `corpus_dir`) to add examples to evaluation, evolution, the arena or the compiler sweep. Each file supplies one frame. Scaled runs include small variations of those examples.
 
@@ -177,11 +177,11 @@ Use `--corpus-dir PATH` (MCP `corpus_dir`) to add examples to evaluation, evolut
 cargo test --workspace
 
 # 2. See which languages are ready, and install the missing ones after a yes (SHA-256 checked)
-cargo run --release -p redforge-cli -- modules
-cargo run --release -p redforge-cli -- setup blood zig go
+cargo run --release -p koval-cli -- modules
+cargo run --release -p koval-cli -- setup blood zig go
 
 # 3. Run the 6-way Multi-Language Differential Arena (Rust Forge/LLVM · Blood v0.0.24 · Zig · C · C++)
-cargo run --release -p redforge-cli -- arena \
+cargo run --release -p koval-cli -- arena \
   --target examples/kernels/rust_baseline/src/main.rs \
   --name kv_hash_kernel \
   --entry rust:forge:examples/kernels/rust_baseline/src/main.rs \
@@ -195,7 +195,7 @@ cargo run --release -p redforge-cli -- arena \
   --report-md arena_report.md
 
 # 4. Run offline evolution with example candidates and export the Rust champion
-cargo run --release -p redforge-cli -- evolve \
+cargo run --release -p koval-cli -- evolve \
   --target examples/kernels/rust_baseline/src/main.rs \
   --name kv_hash_kernel \
   --explore rust,blood,zig,c \
@@ -208,49 +208,49 @@ cargo run --release -p redforge-cli -- evolve \
   --dry-run
 
 # 5. Ingest PR / CodeRabbit review comments into SQLite memory (anonymized by default)
-cargo run --release -p redforge-cli -- ingest-reviews \
+cargo run --release -p koval-cli -- ingest-reviews \
   --file pr_reviews.json \
   --target my_kernel \
-  --db redforge_memory.db
+  --db koval_memory.db
 
 # 6. Gate 2.5: automated compiler flag & 2-stage PGO sweep (re-verifies SHA-256 on every permutation)
-cargo run --release -p redforge-cli -- sweep \
+cargo run --release -p koval-cli -- sweep \
   --target examples/kernels/rust_baseline/src/main.rs \
   --name kv_hash_gate25 \
   --corpus-profile security \
   --report-md gate25_sweep.md
 
 # 7. Evaluate any single candidate (.rs, .blood, .zig, .c, .cpp, .rtl) bit-exact
-cargo run --release -p redforge-cli -- evaluate \
+cargo run --release -p koval-cli -- evaluate \
   --baseline examples/kernels/rust_baseline/src/main.rs \
   --candidate examples/kernels/blood_candidate/src/main.blood \
   --security-profile strict
 
 # 8. Reclaim build artifacts & orphaned Blood v1/ws stores safely
-cargo run --release -p redforge-cli -- clean --workdir .redforge_tmp --keep-shared-cache
+cargo run --release -p koval-cli -- clean --workdir .koval_tmp --keep-shared-cache
 
 # 9. Launch native egui GPU interface
-cargo run --release -p redforge-ui
+cargo run --release -p koval-ui
 ```
 
 ---
 
 ## MCP Server & AI Agents
 
-CrustyRedForge exposes a strict **JSON-RPC 2.0 MCP** server over `stdin`/`stdout` with cached `BaselineOracle` evaluation, lexer-aware pre-compile validation, reported runtime isolation, Gate 2.5 PGO sweeps, and multi-language schema discovery:
+KOVAL exposes a strict **JSON-RPC 2.0 MCP** server over `stdin`/`stdout` with cached `BaselineOracle` evaluation, lexer-aware pre-compile validation, reported runtime isolation, Gate 2.5 PGO sweeps, and multi-language schema discovery:
 
 ```bash
-cargo run --release -p redforge-cli -- mcp --db redforge_memory.db
+cargo run --release -p koval-cli -- mcp --db koval_memory.db
 ```
 
-- **MCP Tools (12):** `redforge_doctor`, `redforge_evaluate_candidate`, `redforge_run_evolve`, `redforge_run_arena`, `redforge_gate25_sweep`, `redforge_record_rule`, `redforge_ingest_reviews`, `redforge_query_memory`, `redforge_clean_workspace`, `redforge_modules`, `redforge_setup` (shows the plan first and installs only what was shown and confirmed), `redforge_compare_javascript`.
+- **MCP Tools (12):** `koval_doctor`, `koval_evaluate_candidate`, `koval_run_evolve`, `koval_run_arena`, `koval_gate25_sweep`, `koval_record_rule`, `koval_ingest_reviews`, `koval_query_memory`, `koval_clean_workspace`, `koval_modules`, `koval_setup` (shows the plan first and installs only what was shown and confirmed), `koval_compare_javascript`.
 - **Agent Contract:** Read [`AGENTS.md`](AGENTS.md) for the verified multi-language rules (`Rust`, `Blood v0.0.24` with `caps: [.Stdio]`, `Zig 0.14`, `C17/C++20 ASan+UBSan`, `Rattle`, 12-category Gate 1.5 invariants, Gate 2.5 PGO sweep, branchless digital-logic/SWAR patterns, and framed ABI [`contracts/abi_spec.md`](contracts/abi_spec.md)).
 
 ### Cloud & Devcontainers
 
-- **GitHub Actions CI:** [`.github/workflows/evolve.yml`](.github/workflows/evolve.yml) installs Rust (+ `llvm-tools` for real 2-stage PGO), Forge `v0.2.4`, Blood `v0.0.24`, Zig `0.14.0`, Clang, GCC, and Bubblewrap, runs every workspace test, executes the 6-way strict `redforge arena`, runs Gate 2.5 `redforge sweep`, runs `evolve` + `clean`, and uploads `arena_report.{md,json}`, `gate25_sweep.{md,json}`, `redforge_report.json`, `redforge_memory.db`, and `exported_champion.rs`.
+- **GitHub Actions CI:** [`.github/workflows/evolve.yml`](.github/workflows/evolve.yml) installs Rust (+ `llvm-tools` for real 2-stage PGO), Forge `v0.2.4`, Blood `v0.0.24`, Zig `0.14.0`, Clang, GCC, and Bubblewrap, runs every workspace test, executes the 6-way strict `koval arena`, runs Gate 2.5 `koval sweep`, runs `evolve` + `clean`, and uploads `arena_report.{md,json}`, `gate25_sweep.{md,json}`, `koval_report.json`, `koval_memory.db`, and `exported_champion.rs`.
 - **GitHub Codespaces:** [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) provisions Ubuntu 24.04 + Rust + Forge + Blood `v0.0.24` + Zig `0.14.0` + Clang/GCC + Bubblewrap automatically.
-- **Kaggle Linux Runner:** [`cloud/kaggle_runner.ipynb`](cloud/kaggle_runner.ipynb) ready to run `redforge arena` and `redforge evolve` on `cyuxSz/CrustyRedForge`.
+- **Kaggle Linux Runner:** [`cloud/kaggle_runner.ipynb`](cloud/kaggle_runner.ipynb) ready to run `koval arena` and `koval evolve` on `cyuxSz/KOVAL`.
 
 ---
 

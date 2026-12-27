@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/redforge-core",
-    "crates/redforge-evolve",
-    "crates/redforge-lang-js",
-    "crates/redforge-cli",
-    "crates/redforge-ui",
+    "crates/koval-core",
+    "crates/koval-evolve",
+    "crates/koval-lang-js",
+    "crates/koval-cli",
+    "crates/koval-ui",
 ]
 
 [workspace.package]
@@ -13,7 +13,7 @@ version = "1.6.0"
 edition = "2024"
 license = "MIT"
 authors = ["cyuxSz"]
-repository = "https://github.com/cyuxSz/CrustyRedForge"
+repository = "https://github.com/cyuxSz/KOVAL"
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }

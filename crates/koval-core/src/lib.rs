@@ -1,0 +1,19 @@
+#![forbid(unsafe_code)]
+
+pub mod adapters;
+pub mod arena;
+pub mod compiler;
+pub mod contract;
+pub mod corpus;
+pub mod defaults;
+pub mod duel;
+pub mod gate25;
+mod go;
+pub mod installer;
+pub mod legacy;
+pub mod oracle;
+pub mod profiler;
+pub mod proposer;
+pub mod sandbox;
+mod source_guard;
+pub mod supervisor;

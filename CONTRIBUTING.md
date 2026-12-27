@@ -1,10 +1,10 @@
-# Contributing to CrustyRedForge
+# Contributing to KOVAL
 
-Thanks for helping make **CrustyRedForge** faster, safer, and easier to use for both humans and AI agents!
+Thanks for helping make **KOVAL** faster, safer, and easier to use for both humans and AI agents!
 
 ## Core Principles
 
-1. **Zero `unsafe` in engine crates:** All workspace crates (`redforge-core`, `redforge-cli`, `redforge-ui`) enforce `#![forbid(unsafe_code)]`.
+1. **Zero `unsafe` in engine crates:** All workspace crates (`koval-core`, `koval-cli`, `koval-ui`) enforce `#![forbid(unsafe_code)]`.
 2. **Bit-for-bit correctness first:** Any optimization to the engine or example kernels must preserve byte-identical SHA-256 output on Gate 1.
 3. **Clean CI before PR:** Please run all three checks locally:
    ```bash
@@ -12,7 +12,7 @@ Thanks for helping make **CrustyRedForge** faster, safer, and easier to use for 
    cargo clippy --workspace --all-targets -- -D warnings
    cargo test --workspace
    ```
-4. **No secrets or local databases:** Never commit `.db`, `.env`, API keys, or `.redforge_tmp` directories.
+4. **No secrets or local databases:** Never commit `.db`, `.env`, API keys, or `.koval_tmp` directories.
 
 ## Ways to Contribute
 

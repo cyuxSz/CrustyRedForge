@@ -1,0 +1,226 @@
+#![forbid(unsafe_code)]
+
+//! Exit codes and refusals of the `koval` binary itself, which is what CI and scripts rely on.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const BASELINE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../examples/kernels/rust_baseline/src/main.rs"
+);
+
+fn work_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("koval_cli_{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create work dir");
+    dir
+}
+
+fn koval(cwd: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_koval"))
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .expect("run koval")
+}
+
+#[test]
+fn evaluate_refuses_a_forbidden_candidate_before_compiling_anything() {
+    let dir = work_dir("evaluate");
+    std::fs::write(
+        dir.join("cand.rs"),
+        "use std as s;\nfn main() { let _ = s::fs::read(\"/etc/hostname\"); }\n",
+    )
+    .expect("write candidate");
+    let out = koval(
+        &dir,
+        &[
+            "evaluate",
+            "--baseline",
+            BASELINE,
+            "--candidate",
+            "cand.rs",
+            "--workdir",
+            "ws",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("rejected before compiling"), "{stderr}");
+    assert!(!dir.join("ws").exists(), "nothing may be compiled");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_wrong_answer_and_an_unwritable_report_exit_with_an_error() {
+    let dir = work_dir("exit_codes");
+    std::fs::write(dir.join("empty.rs"), "fn main() {}\n").expect("write candidate");
+    let evaluate = ["evaluate", "--baseline", BASELINE, "--candidate"];
+    let short = ["--workdir", "ws", "--bench-runs", "1"];
+    let wrong = koval(&dir, &[&evaluate[..], &["empty.rs"], &short[..]].concat());
+    assert!(!wrong.status.success());
+    let err = String::from_utf8_lossy(&wrong.stderr);
+    assert!(err.contains("failed verification"), "{err}");
+    let arena = ["arena", "--target", BASELINE, "--entry", BASELINE];
+    let report = ["--report-json", "missing/report.json"];
+    let unwritten = koval(&dir, &[&arena[..], &report[..], &short[..]].concat());
+    assert!(!unwritten.status.success());
+    let err = String::from_utf8_lossy(&unwritten.stderr);
+    assert!(err.contains("failed writing arena JSON"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_misspelled_option_is_refused_with_the_valid_values() {
+    let dir = work_dir("typos");
+    for (option, value, valid) in [
+        ("--security-profile", "strickt", "relaxed"),
+        ("--corpus-profile", "stres", "standard"),
+        ("--langs", "rust,zigg", "zig"),
+        ("--entry", "rust:llmv:a.rs", "llvm"),
+    ] {
+        let out = koval(&dir, &["arena", "--target", "absent.rs", option, value]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains(valid),
+            "{option}: {err}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn arena_only_fails_on_an_unverified_entry_when_asked_to() {
+    let dir = work_dir("require_all");
+    std::fs::write(
+        dir.join("broken.rs"),
+        "fn main() { let x: u8 = \"text\"; }\n",
+    )
+    .expect("write entry");
+    let mut args = vec![
+        "arena",
+        "--target",
+        BASELINE,
+        "--entry",
+        "rust:llvm:broken.rs",
+        "--bench-runs",
+        "1",
+        "--dry-run",
+        "--workdir",
+        "ws",
+    ];
+    let lenient = koval(&dir, &args);
+    assert_eq!(lenient.status.code(), Some(0));
+
+    args.push("--require-all");
+    let strict = koval(&dir, &args);
+    assert_eq!(strict.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&strict.stderr);
+    assert!(stderr.contains("1 not verified"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn strict_batch_requires_opt_in_before_compiling() {
+    let dir = work_dir("batch_policy");
+    // A non-executable wrapper also models an installed but unusable sandbox.
+    std::fs::write(dir.join("bwrap"), b"unavailable").unwrap();
+    let mut args = vec![
+        "arena",
+        "--target",
+        "absent.rs",
+        "--candidates-file",
+        "batch.json",
+        "--workdir",
+        "ws",
+    ];
+    let denied = koval_on_an_empty_machine(&dir, &args);
+    assert!(!denied.status.success());
+    let err = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        err.contains("--allow-unsandboxed") && err.contains("bubblewrap"),
+        "{err}"
+    );
+    assert!(!dir.join("ws").exists());
+    args.push("--dry-run");
+    let dry = koval_on_an_empty_machine(&dir, &args);
+    assert!(String::from_utf8_lossy(&dry.stderr).contains("failed reading baseline"));
+    args.pop();
+    args.push("--allow-unsandboxed");
+    let allowed = koval_on_an_empty_machine(&dir, &args);
+    let err = String::from_utf8_lossy(&allowed.stderr);
+    assert!(err.contains("failed reading baseline"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Runs `koval` where no compiler can be found and nobody can answer a question.
+fn koval_on_an_empty_machine(home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_koval"))
+        .current_dir(home)
+        .env("PATH", home)
+        .env("HOME", home)
+        .args(args)
+        .output()
+        .expect("run koval")
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn setup_shows_the_plan_and_downloads_nothing_without_a_yes() {
+    let home = work_dir("setup");
+    let out = koval_on_an_empty_machine(&home, &["setup", "zig"]);
+    assert_eq!(out.status.code(), Some(1));
+    let plan = String::from_utf8_lossy(&out.stdout);
+    assert!(plan.contains("https://ziglang.org/"), "{plan}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("nothing was downloaded"), "{stderr}");
+    assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn setup_refuses_a_language_it_does_not_know() {
+    let home = work_dir("setup_unknown");
+    let out = koval_on_an_empty_machine(&home, &["setup", "cobble", "--yes"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unknown language `cobble`"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn modules_lists_what_is_missing_and_how_to_get_it() {
+    let home = work_dir("modules");
+    let out = koval_on_an_empty_machine(&home, &["modules"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for id in [
+        "rust", "forge", "blood", "zig", "c", "rattle", "go", "ai", "js",
+    ] {
+        let line = stdout.lines().find(|l| l.split(' ').next() == Some(id));
+        assert!(line.is_some(), "{id} is not listed:\n{stdout}");
+    }
+    assert!(!stdout.contains("installed:"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn the_old_command_runs_the_new_one_and_keeps_its_exit_code() {
+    let dir = work_dir("old_name");
+    let old = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_redforge"))
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .expect("run redforge")
+    };
+    let version = old(&["--version"]);
+    assert!(version.status.success());
+    assert_eq!(version.stdout, koval(&dir, &["--version"]).stdout);
+    let refused = ["arena", "--target", "absent.rs"];
+    let expected = koval(&dir, &refused).status.code();
+    assert_ne!(expected, Some(0));
+    assert_eq!(old(&refused).status.code(), expected);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,4 +1,4 @@
-name: CrustyRedForge v1.6.0 Cloud Evolution, Arena & Gate 2.5 PGO CI
+name: KOVAL v1.6.0 Cloud Evolution, Arena & Gate 2.5 PGO CI
 
 on:
   push:
@@ -39,8 +39,8 @@ jobs:
             ~/.cache/blood
             ~/.local/zig-linux-x86_64-0.14.0
             ~/.cargo/registry
-          key: redforge-setup1-${{ runner.os }}-${{ hashFiles('Cargo.toml') }}
-          restore-keys: redforge-setup1-${{ runner.os }}-
+          key: koval-setup1-${{ runner.os }}-${{ hashFiles('Cargo.toml') }}
+          restore-keys: koval-setup1-${{ runner.os }}-
 
       - name: Install Rust toolchain (with llvm-tools for Gate 2.5 PGO)
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -50,7 +50,7 @@ jobs:
 
       - name: Install Blood, Forge and Zig (pinned versions, SHA-256 checked)
         run: |
-          cargo run --locked -q -p redforge-cli --no-default-features -- setup blood forge zig go --yes
+          cargo run --locked -q -p koval-cli --no-default-features -- setup blood forge zig go --yes
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
@@ -62,24 +62,24 @@ jobs:
       - name: Run Unit + Multi-Language, Security & Gate 2.5 E2E Tests
         run: cargo test --workspace
 
-      - name: Build redforge-cli
+      - name: Build koval-cli
         run: |
           if command -v forge >/dev/null 2>&1; then
-            forge build --release -p redforge-cli || cargo build --release -p redforge-cli
+            forge build --release -p koval-cli || cargo build --release -p koval-cli
           else
-            cargo build --release -p redforge-cli
+            cargo build --release -p koval-cli
           fi
 
       - name: Version & Doctor check
         run: |
-          ./target/release/redforge --version
-          ./target/release/redforge doctor | tee doctor.json
+          ./target/release/koval --version
+          ./target/release/koval doctor | tee doctor.json
           # The benchmarks below only mean something if candidates really run isolated.
           jq -e '.sandbox == "bwrap+prlimit"' doctor.json
 
       - name: Run 6-Way Strict Multi-Language Arena (Rust Forge/LLVM · Blood v0.0.24 · Zig · C · C++)
         run: |
-          ./target/release/redforge arena \
+          ./target/release/koval arena \
             --target examples/kernels/rust_baseline/src/main.rs \
             --name kv_hash_kernel \
             --entry rust:forge:examples/kernels/rust_baseline/src/main.rs \
@@ -99,7 +99,7 @@ jobs:
 
       - name: Run Gate 2.5 Automated Flag & 2-Stage PGO Recompilation Sweep
         run: |
-          ./target/release/redforge sweep \
+          ./target/release/koval sweep \
             --target examples/kernels/rust_baseline/src/main.rs \
             --name kv_hash_gate25 \
             --security-profile strict \
@@ -112,10 +112,10 @@ jobs:
 
       - name: Run Evolutionary Verification & Benchmark Loop
         env:
-          REDFORGE_PROVIDER: ${{ secrets.REDFORGE_PROVIDER }}
-          REDFORGE_API_URL: ${{ secrets.REDFORGE_API_URL }}
-          REDFORGE_API_KEY: ${{ secrets.REDFORGE_API_KEY }}
-          REDFORGE_MODEL: ${{ secrets.REDFORGE_MODEL }}
+          KOVAL_PROVIDER: ${{ secrets.REDFORGE_PROVIDER }}
+          KOVAL_API_URL: ${{ secrets.REDFORGE_API_URL }}
+          KOVAL_API_KEY: ${{ secrets.REDFORGE_API_KEY }}
+          KOVAL_MODEL: ${{ secrets.REDFORGE_MODEL }}
           # Inputs reach the shell as variables, never as part of the script.
           TARGET_FILE: ${{ inputs.target_file || 'examples/kernels/rust_baseline/src/main.rs' }}
           GENERATIONS: ${{ inputs.generations || '2' }}
@@ -125,7 +125,7 @@ jobs:
           if [ "$FORCE_DRY_RUN" = "true" ]; then
             dry_run=(--dry-run)
           fi
-          ./target/release/redforge evolve \
+          ./target/release/koval evolve \
             --target="$TARGET_FILE" \
             --name "ci_kernel" \
             --explore rust,blood,zig,c \
@@ -134,30 +134,30 @@ jobs:
             --corpus-profile security \
             --keep-gens 2 \
             --bench-runs 7 \
-            --db redforge_memory.db \
-            --report-json redforge_report.json \
+            --db koval_memory.db \
+            --report-json koval_report.json \
             --export-champion exported_champion.rs \
             "${dry_run[@]}"
 
       - name: Verify Internal Build Cleaner, Blood Store GC & SQLite Memory
         run: |
-          for workspace in .redforge_tmp .redforge_arena_tmp .redforge_sweep_tmp; do
-            test -f "$workspace/.redforge-workspace"
+          for workspace in .koval_tmp .koval_arena_tmp .koval_sweep_tmp; do
+            test -f "$workspace/.koval-workspace"
           done
-          ./target/release/redforge clean --workdir .redforge_tmp --keep-shared-cache
-          ./target/release/redforge clean --workdir .redforge_arena_tmp --keep-shared-cache
-          ./target/release/redforge clean --workdir .redforge_sweep_tmp --keep-shared-cache
-          ./target/release/redforge memory --db redforge_memory.db
+          ./target/release/koval clean --workdir .koval_tmp --keep-shared-cache
+          ./target/release/koval clean --workdir .koval_arena_tmp --keep-shared-cache
+          ./target/release/koval clean --workdir .koval_sweep_tmp --keep-shared-cache
+          ./target/release/koval memory --db koval_memory.db
 
       - name: Upload Arena, Gate 2.5 PGO Sweep, Evolution Report, Champion & SQLite DB
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: redforge-setup1-artifacts
+          name: koval-setup1-artifacts
           path: |
             arena_report.md
             arena_report.json
             gate25_sweep.md
             gate25_sweep.json
-            redforge_report.json
-            redforge_memory.db
+            koval_report.json
+            koval_memory.db
             exported_champion.rs
