@@ -226,14 +226,25 @@ cargo run --release -p koval-cli -- evaluate \
   --candidate examples/kernels/blood_candidate/src/main.blood \
   --security-profile strict
 
-# 8. Reclaim build artifacts & orphaned Blood v1/ws stores safely
+# 8. Compare two builds of any program with its own arguments and files
+cargo run --release -p koval-cli -- program \
+  --before old/app --after new/app \
+  --files example/ --output result.txt --startup-arg=--version \
+  --goal memory --min-gain 30 --max-slower 5 \
+  -- --input example.txt
+
+# 9. Reclaim build artifacts & orphaned Blood v1/ws stores safely
 cargo run --release -p koval-cli -- clean --workdir .koval_tmp --keep-shared-cache
 
-# 9. Launch native egui GPU interface
+# 10. Launch native egui GPU interface
 cargo run --release -p koval-ui
 ```
 
-It prints a short summary. Add `--json` for the full result.
+`evaluate` and `program` print a short summary. Add `--json` for the full result.
+
+`program` runs both builds as they are, without the sandbox, so only use it with programs you trust. They get a clean environment (`--pass-env NAME` adds a variable) and a new copy of `--files` on every run. Peak memory is that of the largest process on Linux and that of the program itself on Windows.
+
+`--goal` also works in `evolve`, `arena`, `evaluate` and `sweep`. With `speed`, `memory` or `size`, the other two may get at most 10% worse unless `--max-slower`, `--max-more-memory` or `--max-larger` say otherwise. No limit in time below 2% can be proven, so that is the smallest one that counts.
 
 ---
 

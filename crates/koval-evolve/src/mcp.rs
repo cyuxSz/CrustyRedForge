@@ -11,6 +11,7 @@ use koval_core::contract::{Backend, CandidateProposal, Language, validate_candid
 use koval_core::corpus::{Corpus, CorpusConfig, CorpusProfile};
 use koval_core::defaults;
 use koval_core::duel::DuelGround;
+use koval_core::goal::{Goal, Request};
 use koval_core::installer;
 use koval_core::oracle::{BaselineOracle, ScoreWeights, sha256_hex};
 use serde_json::{Value, json};
@@ -176,7 +177,7 @@ pub fn handle_jsonrpc_line(
 }
 
 static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
-    json!([
+    let mut tools = json!([
         {
             "name": "koval_doctor",
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
@@ -381,7 +382,9 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
                 "required": ["source_path"]
             }
         }
-    ])
+    ]);
+    add_goal_options(&mut tools);
+    tools
 });
 
 fn valid_argument(value: &Value, schema: &Value) -> bool {
@@ -559,6 +562,46 @@ fn count(args: &Value, key: &str, default: usize) -> usize {
 
 fn timeout_ms(args: &Value) -> u64 {
     args["timeout_ms"].as_u64().unwrap_or(defaults::TIMEOUT_MS)
+}
+
+fn score_weights(args: &Value) -> Result<ScoreWeights, String> {
+    Request {
+        goal: Goal::parse(args["goal"].as_str().unwrap_or("balanced"))?,
+        max_slower: args["max_slower"].as_f64(),
+        max_more_memory: args["max_more_memory"].as_f64(),
+        max_larger: args["max_larger"].as_f64(),
+        min_gain: args["min_gain"].as_f64(),
+    }
+    .weights()
+}
+
+/// The options of [`score_weights`], the same in every tool that names a winner.
+fn add_goal_options(tools: &mut Value) {
+    let percent = |text: &str| json!({ "type": "number", "minimum": 0, "description": text });
+    let options = json!({
+        "goal": { "type": "string", "enum": Goal::NAMES, "default": "balanced", "description": "What to improve. With speed, memory or size, the other two may get at most 10% worse unless a limit says otherwise." },
+        "max_slower": percent("Most time a winner may add, in percent."),
+        "max_more_memory": percent("Most memory a winner may add, in percent."),
+        "max_larger": percent("Most size a winner may add, in percent."),
+        "min_gain": percent("Least reduction of the goal a winner needs, in percent.")
+    });
+    for tool in tools.as_array_mut().into_iter().flatten() {
+        let named = tool["name"].as_str().unwrap_or_default();
+        if [
+            "koval_evaluate_candidate",
+            "koval_run_evolve",
+            "koval_run_arena",
+            "koval_gate25_sweep",
+        ]
+        .contains(&named)
+            && let (Some(properties), Some(options)) = (
+                tool["inputSchema"]["properties"].as_object_mut(),
+                options.as_object(),
+            )
+        {
+            properties.extend(options.clone());
+        }
+    }
 }
 
 fn corpus_config(args: &Value) -> CorpusConfig {
@@ -742,7 +785,7 @@ fn dispatch_tool(
                 gc_keep_window,
                 timeout_ms: timeout_ms(args),
                 corpus: corpus_config(args),
-                weights: ScoreWeights::default(),
+                weights: score_weights(args)?,
             };
             let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
             let outcome = run_evolution_with_policy(
@@ -821,7 +864,7 @@ fn dispatch_tool(
                 bench_scale,
                 timeout_ms: timeout_ms(args),
                 corpus: corpus_config(args),
-                weights: ScoreWeights::default(),
+                weights: score_weights(args)?,
             };
             let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
             let report = run_arena_with_policy(&arena_cfg, &ai_cfg, &[], allow_unsandboxed)?;
@@ -923,7 +966,7 @@ fn dispatch_tool(
                 bench_runs: bench_runs.max(1),
                 bench_scale,
                 timeout_ms: timeout_ms(args),
-                weights: ScoreWeights::default(),
+                weights: score_weights(args)?,
                 enable_pgo,
             };
             let report = koval_core::gate25::run_gate25_sweep(&cfg)?;
@@ -1005,6 +1048,7 @@ fn dispatch_tool(
             // Two evaluations at once would also spoil each other's times.
             let _lock = koval_core::compiler::wait_for_workspace(&ws)?;
             let base_hash = sha256_hex(base_src.as_bytes());
+            let weights = score_weights(args)?;
             let corpus_cfg = corpus_config(args);
             let bench_runs = count(args, "bench_runs", defaults::BENCH_RUNS);
             let timeout_ms = timeout_ms(args);
@@ -1117,7 +1161,7 @@ fn dispatch_tool(
                 &cached.corpus,
                 1,
                 bench_runs,
-                &ScoreWeights::default(),
+                &weights,
                 gate1,
                 cand_art.budget_warnings.clone(),
                 cand_art.warning_count,
@@ -1141,7 +1185,7 @@ fn dispatch_tool(
                         lang,
                         !allow_unsafe,
                         &cached.oracle.baseline_telemetry,
-                        &ScoreWeights::default(),
+                        &weights,
                     )
                 })
             } else {

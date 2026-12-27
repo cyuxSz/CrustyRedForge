@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 
 mod evaluate;
+mod goal;
+mod program;
 
+use crate::goal::GoalOptions;
 use clap::{Parser, Subcommand};
 use koval_core::adapters::adapter_for;
 use koval_core::arena::{ArenaConfig, ArenaReport, save_arena_json, save_arena_markdown};
@@ -10,7 +13,6 @@ use koval_core::contract::{Backend, Language, SecurityProfile};
 use koval_core::corpus::{CorpusConfig, CorpusProfile};
 use koval_core::defaults;
 use koval_core::installer;
-use koval_core::oracle::ScoreWeights;
 use koval_core::sandbox::sandbox_status;
 #[cfg(feature = "ai")]
 use koval_evolve::ai_client::AiConfig;
@@ -60,6 +62,8 @@ enum Commands {
     /// Run the evolutionary cross-language verification and optimization loop
     #[cfg(feature = "ai")]
     Evolve {
+        #[command(flatten)]
+        goal: GoalOptions,
         /// Source file of the program to improve
         #[arg(long)]
         target: PathBuf,
@@ -132,6 +136,8 @@ enum Commands {
     },
     /// Compare multiple languages (Rust, Blood, Zig, C, C++, Rattle) head-to-head against one immutable SHA-256 oracle
     Arena {
+        #[command(flatten)]
+        goal: GoalOptions,
         /// Source file of the program to improve
         #[arg(long)]
         target: PathBuf,
@@ -189,8 +195,15 @@ enum Commands {
     },
     /// Compare one candidate file with the original: same answers, then time, memory and size (Rust, Blood, Zig, C, C++, Rattle, Go)
     Evaluate(evaluate::Options),
+    /// Compare two builds of any program with its own arguments and files: same answers, then time, startup, memory and size
+    #[command(
+        long_about = "Compare two builds of any program with its own arguments and files: same answers, then time, startup, memory and size.\n\nBoth programs are yours, so they run without the sandbox. Exits with an error when the answers differ or a limit is broken."
+    )]
+    Program(program::Options),
     /// Gate 2.5: automated Rust compiler flag & PGO recompilation sweep (`target-cpu=native`, `lto=fat`, PGO) with SHA-256 verification
     Sweep {
+        #[command(flatten)]
+        goal: GoalOptions,
         /// Source file of the program to improve
         #[arg(long)]
         target: PathBuf,
@@ -734,6 +747,7 @@ fn run() -> Result<(), String> {
             );
         }
         Commands::Arena {
+            goal,
             target,
             name,
             langs: Languages(languages),
@@ -779,7 +793,7 @@ fn run() -> Result<(), String> {
                     profile: corpus_profile,
                     ..Default::default()
                 },
-                weights: ScoreWeights::default(),
+                weights: goal.weights()?,
             };
             match run_arena(
                 &arena_cfg,
@@ -812,6 +826,7 @@ fn run() -> Result<(), String> {
         }
         #[cfg(feature = "ai")]
         Commands::Evolve {
+            goal,
             target,
             name,
             lang,
@@ -868,7 +883,7 @@ fn run() -> Result<(), String> {
                 gc_keep_window: keep_gens,
                 timeout_ms,
                 corpus: corpus_cfg,
-                weights: ScoreWeights::default(),
+                weights: goal.weights()?,
             };
             let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
             let res = run_evolution_with_policy(
@@ -1051,6 +1066,7 @@ fn run() -> Result<(), String> {
             }
         }
         Commands::Evaluate(options) => evaluate::run(options)?,
+        Commands::Program(options) => program::run(options)?,
         #[cfg(feature = "ai")]
         Commands::IngestReviews {
             file,
@@ -1089,6 +1105,7 @@ fn run() -> Result<(), String> {
         #[cfg(feature = "ai")]
         Commands::Memory { db, limit } => show_memory(&db, limit)?,
         Commands::Sweep {
+            goal,
             target,
             name,
             security_profile,
@@ -1118,7 +1135,7 @@ fn run() -> Result<(), String> {
                 bench_runs: bench_runs.max(1),
                 bench_scale: bench_scale.max(1),
                 timeout_ms,
-                weights: ScoreWeights::default(),
+                weights: goal.weights()?,
                 enable_pgo: !no_pgo,
             };
             match koval_core::gate25::run_gate25_sweep(&cfg) {

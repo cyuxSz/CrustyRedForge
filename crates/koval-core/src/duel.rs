@@ -26,7 +26,7 @@ const LARGE_SCALE: usize = 4;
 /// Longest run of the big input when the caller asks for more than [`LARGE_SCALE`].
 const LARGE_RUN_MS: f64 = 2000.0;
 /// Memory is measured this many times on each side.
-const MEMORY_ROUNDS: usize = 3;
+pub(crate) const MEMORY_ROUNDS: usize = 3;
 /// Above this the startup of a process no longer matters and one size is enough.
 const LONG_RUN_MS: f64 = 250.0;
 /// Speed differences below this are not worth a rewrite even when they are real.
@@ -72,7 +72,7 @@ pub struct Spread {
 }
 
 impl Spread {
-    fn of(mut values: Vec<u64>) -> Option<Self> {
+    pub(crate) fn of(mut values: Vec<u64>) -> Option<Self> {
         values.sort_unstable();
         Some(Self {
             low: *values.first()?,
@@ -106,6 +106,9 @@ pub struct DuelDetails {
     /// Memory requests, when they can be counted. They explain a result and do not score.
     #[serde(default)]
     pub heap_requests: Option<Sides<u64>>,
+    /// The limit of the goal this candidate breaks, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_broken: Option<String>,
 }
 
 /// Speedup of a candidate from times taken in turns, one pair per round.
@@ -170,17 +173,17 @@ pub fn verdict(speedup: &Interval) -> Verdict {
 
 /// Times of both programs on one input, in the order they were paired.
 #[derive(Default)]
-struct Paired {
-    baseline: Vec<f64>,
-    candidate: Vec<f64>,
+pub(crate) struct Paired {
+    pub baseline: Vec<f64>,
+    pub candidate: Vec<f64>,
 }
 
 impl Paired {
-    fn speedup(&self) -> Interval {
+    pub(crate) fn speedup(&self) -> Interval {
         paired_speedup(&self.baseline, &self.candidate)
     }
 
-    fn medians(&self) -> (f64, f64) {
+    pub(crate) fn medians(&self) -> (f64, f64) {
         let of = |times: &[f64]| {
             let mut sorted = times.to_vec();
             sorted.sort_by(f64::total_cmp);
@@ -368,6 +371,7 @@ impl DuelGround {
             peak_memory_kb: self.compare_memory(release_bin, language),
             held_out_examples: self.corpus.held_out,
             heap_requests: None,
+            limit_broken: None,
         };
         let duel = Duel {
             seed: self.corpus.seed,
@@ -447,8 +451,9 @@ impl DuelGround {
     ) -> Option<(Duel, DuelDetails)> {
         let telemetry = report.telemetry.as_ref()?;
         match self.duel_with_details(checked_bin, release_bin, language, strict) {
-            Ok((duel, details)) => {
+            Ok((duel, mut details)) => {
                 let telemetry = with_duel_memory(baseline, telemetry, &details);
+                details.limit_broken = weights.limits.broken(baseline, &telemetry, &duel);
                 report.score_delta = proven_score(baseline, &telemetry, &duel, weights);
                 Some((duel, details))
             }
@@ -480,7 +485,8 @@ pub fn with_duel_memory(
     counted
 }
 
-/// Score that only counts differences larger than the noise. An unchanged program scores zero.
+/// Score that only counts differences larger than the noise. An unchanged program scores zero, and
+/// one that breaks a limit scores below it.
 pub fn proven_score(
     baseline: &Telemetry,
     candidate: &Telemetry,
@@ -495,7 +501,12 @@ pub fn proven_score(
     if !rss_differs(baseline.hw.peak_rss_kb, candidate.hw.peak_rss_kb) {
         counted.hw.peak_rss_kb = baseline.hw.peak_rss_kb;
     }
-    compute_score_delta_with_quality(baseline, &counted, weights, candidate.warning_count)
+    let score =
+        compute_score_delta_with_quality(baseline, &counted, weights, candidate.warning_count);
+    if weights.limits.broken(baseline, candidate, duel).is_some() {
+        return score.min(0.0) - 1.0;
+    }
+    score
 }
 
 /// Whether peak memory changed by more than two runs of one program differ.

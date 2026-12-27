@@ -53,10 +53,10 @@ koval-evolve ─► koval-lang-js (feature `js`, for the MCP tool)
 koval-lang-js ─► koval-core
 ```
 
-- `crates/koval-core`: everything that verifies and measures, without network, database or model: `adapters`, `arena`, `compiler`, `contract`, `corpus`, `duel` (paired timing and margins of error), `gate25`, `go`, `installer` (official sources, checked by SHA-256), `oracle`, `profiler`, `proposer` (the interface a model has to fulfil), `sandbox`, `source_guard`, `supervisor`.
+- `crates/koval-core`: everything that verifies and measures, without network, database or model: `adapters`, `arena`, `compiler`, `contract`, `corpus`, `duel` (paired timing and margins of error), `gate25`, `go`, `goal` (weights and limits), `installer` (official sources, checked by SHA-256), `oracle`, `profiler`, `program` (two builds of any program), `proposer` (the interface a model has to fulfil), `sandbox`, `source_guard`, `supervisor`.
 - `crates/koval-evolve`: the optional AI module: `ai_client`, `loop_engine`, `memory` (SQLite), `review_ingest`, `mcp`.
 - `crates/koval-lang-js`: the experimental JavaScript module.
-- `crates/koval-cli`: the `koval` binary. Without the `ai` and `js` features it still runs `doctor`, `modules`, `setup`, `arena`, `evaluate`, `sweep` and `clean`.
+- `crates/koval-cli`: the `koval` binary. Without the `ai` and `js` features it still runs `doctor`, `modules`, `setup`, `arena`, `evaluate`, `program`, `sweep` and `clean`.
 - `crates/koval-ui`: the `egui` window, with the cycle, the arena and its margins of error, the memory, the champion's code and the state of the compilers.
 
 ## What a Candidate Can Reach

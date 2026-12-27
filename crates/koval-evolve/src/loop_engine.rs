@@ -557,7 +557,7 @@ where
             .collect::<Vec<_>>()
             .join(", ");
 
-        let telemetry_summary = format!(
+        let mut telemetry_summary = format!(
             "{mode_note}\n\
 {out_lang_note}\n\
 Active exploration languages: [{explore_names}]\n\
@@ -577,6 +577,10 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
             champion.lang.as_str(),
             champion.hw_digest
         );
+        if let Some(goal) = cfg.weights.describe() {
+            telemetry_summary.push_str("\nGoal: ");
+            telemetry_summary.push_str(&goal);
+        }
 
         if is_cancelled() {
             break;
@@ -1093,9 +1097,10 @@ impl<'a> Confirmed<'a> {
         baseline: &Telemetry,
         entry: &'a BeamEntry,
         telemetry: &Telemetry,
-        (duel, details): (Duel, DuelDetails),
+        (duel, mut details): (Duel, DuelDetails),
     ) -> Self {
         let measured = with_duel_memory(baseline, telemetry, &details);
+        details.limit_broken = cfg.weights.limits.broken(baseline, &measured, &duel);
         Self {
             entry,
             score: proven_score(baseline, &measured, &duel, &cfg.weights),
@@ -1103,6 +1108,10 @@ impl<'a> Confirmed<'a> {
             duel,
             details: Some(details),
         }
+    }
+
+    fn limit_broken(&self) -> Option<&str> {
+        self.details.as_ref()?.limit_broken.as_deref()
     }
 }
 
@@ -1221,6 +1230,10 @@ fn duel_finalists<'a>(
                 fought += 1;
                 let baseline = &oracle.baseline_telemetry;
                 let result = Confirmed::new(cfg, baseline, finalist, &build.telemetry, measured);
+                if let Some(reason) = result.limit_broken() {
+                    discarded.push(format!("{label}: {reason}"));
+                    continue;
+                }
                 if result.score <= 0.0 && !translation {
                     let duel = &result.duel;
                     discarded.push(format!("{label}: no gain beyond the noise ({duel})"));
@@ -1301,7 +1314,8 @@ fn confirm_best(
             Ok(measured) => {
                 let baseline = &oracle.baseline_telemetry;
                 let again = Confirmed::new(cfg, baseline, best.entry, &build.telemetry, measured);
-                if again.score > 0.0 || translation {
+                let limit = again.limit_broken().map(str::to_owned);
+                if limit.is_none() && (again.score > 0.0 || translation) {
                     // Keeps its place: the others were not measured again.
                     *best = Confirmed {
                         rank: best.rank,
@@ -1309,7 +1323,9 @@ fn confirm_best(
                     };
                     return Ok(());
                 }
-                format!("the gain did not repeat in a second duel ({})", again.duel)
+                limit.unwrap_or_else(|| {
+                    format!("the gain did not repeat in a second duel ({})", again.duel)
+                })
             }
         };
         discarded.push(format!("{label}: {reason}"));
@@ -1487,6 +1503,7 @@ mod tests {
             memory: 0.,
             cpu_cycles: 0.,
             binary_size: 0.,
+            limits: Default::default(),
         };
         let rank = |weights: &ScoreWeights, warnings, low, median| {
             finalist_rank(

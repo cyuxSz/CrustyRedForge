@@ -139,6 +139,96 @@ fn reading_the_memory_creates_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Reads its input, a file and an argument, writes a file and ends with a code of its own.
+const PROGRAM: &str = r#"
+use std::io::Read;
+fn main() {
+    if std::env::args().any(|a| a == "--version") {
+        return println!("{}", if cfg!(after) { "2" } else { "1" });
+    }
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input).unwrap();
+    let file = std::fs::read_to_string("data/in.txt").unwrap();
+    let arg = std::env::args().nth(1).unwrap();
+    assert!(std::env::var_os("KOVAL_TEST_SECRET").is_none());
+    let x = if cfg!(after) { 1.0005 } else { 1.0 };
+    std::fs::write("out.txt", format!("x={x}\n")).unwrap();
+    println!("{input}{file}{arg}");
+    std::process::exit(3);
+}
+"#;
+
+#[test]
+fn two_builds_of_a_program_are_compared_with_their_own_files() {
+    let dir = work_dir("program");
+    std::fs::create_dir_all(dir.join("files/data")).expect("files");
+    std::fs::write(dir.join("files/data/in.txt"), "file\n").expect("file");
+    std::fs::write(dir.join("input"), "input\n").expect("input");
+    std::fs::write(dir.join("main.rs"), PROGRAM).expect("source");
+    let exe = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let (before, after) = (exe("before"), exe("after"));
+    for (out, cfg) in [(&before, "original"), (&after, "after")] {
+        let built = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .current_dir(&dir)
+            .args(["main.rs", "-A", "warnings", "--cfg", cfg, "-o", out])
+            .status()
+            .expect("run rustc");
+        assert!(built.success());
+    }
+    let run = |options: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_koval"))
+            .current_dir(&dir)
+            .env("KOVAL_TEST_SECRET", "secret")
+            .args(["program", "--before", &before, "--after", &after])
+            .args(["--stdin", "input", "--files", "files", "--rounds", "6"])
+            .args(options)
+            .args(["--", "two words"])
+            .output()
+            .expect("run koval");
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (out.status.success(), text(&out.stdout), text(&out.stderr))
+    };
+
+    let (ok, stdout, stderr) = run(&["--startup-arg=--version"]);
+    assert!(ok, "{stderr}");
+    for line in [
+        "identical on every run",
+        "Time ",
+        "Startup ",
+        "Memory ",
+        "Size ",
+    ] {
+        assert!(stdout.contains(line), "{line} is missing:\n{stdout}");
+    }
+
+    let (ok, stdout, stderr) = run(&["--output", "out.txt"]);
+    assert!(
+        !ok && stdout.contains("out.txt differs"),
+        "{stdout}{stderr}"
+    );
+
+    let (ok, stdout, stderr) = run(&["--output", "out.txt", "--tolerance", "0.001", "--json"]);
+    assert!(ok, "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("only JSON");
+    assert_eq!(json["exit_code"], 3);
+    assert_eq!(json["same_answers"], true);
+    assert_eq!(json["identical"], false);
+    if cfg!(windows) || Path::new("/usr/bin/time").exists() {
+        assert!(json["peak_memory_kb"]["candidate"]["median"].as_u64() > Some(0));
+    }
+
+    // Nothing that small makes a program half its size.
+    let (ok, stdout, stderr) = run(&["--goal", "size", "--min-gain", "50"]);
+    assert!(!ok && stdout.contains("not enough"), "{stdout}{stderr}");
+
+    let (ok, _, stderr) = run(&["--output", "missing.txt"]);
+    assert!(
+        !ok && stderr.contains("the original: it did not write"),
+        "{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_misspelled_option_is_refused_with_the_valid_values() {
     let dir = work_dir("typos");
