@@ -22,24 +22,30 @@ use std::process::Command;
 /// Fewest pairs whose interval holds the median 95% of the time.
 const MIN_ROUNDS: usize = 6;
 
+/// How to run a program: its arguments, its files and what it writes.
+#[derive(Debug, Clone, Default)]
+pub struct Case {
+    pub args: Vec<String>,
+    pub stdin: Option<PathBuf>,
+    /// Folder whose copy the program starts in. Without it, it starts in an empty one.
+    pub files: Option<PathBuf>,
+    /// Files the program writes that matter, relative to that folder.
+    pub outputs: Vec<PathBuf>,
+    /// Variables of this environment the program gets. Their values never reach a report.
+    pub pass_env: Vec<String>,
+    pub timeout_ms: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProgramConfig {
     pub before: PathBuf,
     pub after: PathBuf,
-    /// Arguments of both programs.
-    pub args: Vec<String>,
-    pub stdin: Option<PathBuf>,
-    /// Folder whose copy both start in. Without it they start in an empty one.
-    pub files: Option<PathBuf>,
-    /// Files the programs write that have to be the same, relative to that folder.
-    pub outputs: Vec<PathBuf>,
+    /// The same for both.
+    pub case: Case,
     /// Arguments of a run that only starts, for example `--version`.
     pub startup_args: Vec<String>,
-    /// Variables of this environment the programs get. Their values never reach a report.
-    pub pass_env: Vec<String>,
     pub tolerance: Tolerance,
     pub rounds: usize,
-    pub timeout_ms: u64,
     pub weights: ScoreWeights,
 }
 
@@ -79,9 +85,65 @@ pub struct ProgramReport {
     pub limit_broken: Option<String>,
 }
 
+/// A case that was checked, ready to run in other folders.
+pub(crate) struct Prepared<'a> {
+    pub case: &'a Case,
+    pub stdin: Option<PathBuf>,
+    pub files: Option<PathBuf>,
+    env: Vec<(String, OsString)>,
+}
+
+impl Case {
+    pub(crate) fn prepare(&self) -> Result<Prepared<'_>, String> {
+        let inside = |name: &Path| {
+            name.components()
+                .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+        };
+        if let Some(name) = self.outputs.iter().find(|name| !inside(name)) {
+            return Err(format!(
+                "{} has to be a path inside the folder the program starts in",
+                name.display()
+            ));
+        }
+        let absolute = |path: &Option<PathBuf>| {
+            path.as_ref()
+                .map(std::path::absolute)
+                .transpose()
+                .map_err(|e| e.to_string())
+        };
+        Ok(Prepared {
+            case: self,
+            stdin: absolute(&self.stdin)?,
+            files: absolute(&self.files)?,
+            env: environment(&self.pass_env)?,
+        })
+    }
+}
+
+impl Prepared<'_> {
+    pub(crate) fn invoke<'b>(&'b self, program: &'b Path, args: &'b [String]) -> Invocation<'b> {
+        Invocation {
+            program,
+            args,
+            stdin: self.stdin.as_deref(),
+            env: &self.env,
+            timeout_ms: self.case.timeout_ms,
+        }
+    }
+
+    pub(crate) fn run(&self, program: &Invocation) -> Result<(Answer, f64), String> {
+        run_once(program, self.files.as_deref(), &self.case.outputs)
+    }
+
+    pub(crate) fn peak_kb(&self, program: &Invocation, exit_code: i32) -> Option<u64> {
+        let dir = fresh_folder(self.files.as_deref()).ok()?;
+        measure_program_peak_kb(program, dir.path(), exit_code)
+    }
+}
+
 /// Everything a run leaves that the comparison looks at.
-struct Answer {
-    exit_code: i32,
+pub(crate) struct Answer {
+    pub exit_code: i32,
     /// Name and content: what it printed and the files it was asked to write.
     parts: Vec<(String, Vec<u8>)>,
 }
@@ -341,8 +403,8 @@ enum Stop {
 }
 
 struct Comparison<'a> {
-    cfg: &'a ProgramConfig,
-    files: Option<PathBuf>,
+    tolerance: Tolerance,
+    case: &'a Prepared<'a>,
     before: Invocation<'a>,
     after: Invocation<'a>,
     expected: Answer,
@@ -352,10 +414,8 @@ struct Comparison<'a> {
 impl Comparison<'_> {
     fn time_before(&self) -> Result<f64, Stop> {
         let broken = |e: String| Stop::Broken(format!("the original: {e}"));
-        let (answer, ms) =
-            run_once(&self.before, self.files.as_deref(), &self.cfg.outputs).map_err(broken)?;
-        self.cfg
-            .tolerance
+        let (answer, ms) = self.case.run(&self.before).map_err(broken)?;
+        self.tolerance
             .compare(&self.expected, &answer)
             .map_err(|e| {
                 Stop::Broken(format!(
@@ -366,8 +426,7 @@ impl Comparison<'_> {
     }
 
     fn time_after(&self) -> Result<f64, Stop> {
-        let (answer, ms) = run_once(&self.after, self.files.as_deref(), &self.cfg.outputs)
-            .map_err(Stop::Rejected)?;
+        let (answer, ms) = self.case.run(&self.after).map_err(Stop::Rejected)?;
         let identical = self
             .cfg
             .tolerance
@@ -378,10 +437,7 @@ impl Comparison<'_> {
     }
 
     fn memory(&self) -> Option<Sides<Spread>> {
-        let peak = |program: &Invocation| {
-            let dir = fresh_folder(self.files.as_deref()).ok()?;
-            measure_program_peak_kb(program, dir.path(), self.expected.exit_code)
-        };
+        let peak = |program: &Invocation| self.case.peak_kb(program, self.expected.exit_code);
         let (mut baseline, mut candidate) = (Vec::new(), Vec::new());
         for _ in 0..MEMORY_ROUNDS {
             baseline.push(peak(&self.before)?);
@@ -394,7 +450,7 @@ impl Comparison<'_> {
     }
 }
 
-fn program_path(path: &Path) -> Result<(PathBuf, u64), String> {
+pub(crate) fn program_path(path: &Path) -> Result<(PathBuf, u64), String> {
     let explain = |e| format!("{}: {e}", path.display());
     let size = fs::metadata(path).map_err(explain)?;
     if !size.is_file() {
@@ -427,16 +483,6 @@ pub fn compare_programs(
     cfg: &ProgramConfig,
     on_step: impl Fn(&str),
 ) -> Result<ProgramReport, String> {
-    if let Some(name) = cfg.outputs.iter().find(|name| {
-        !name
-            .components()
-            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
-    }) {
-        return Err(format!(
-            "{} has to be a path inside the folder the programs start in",
-            name.display()
-        ));
-    }
     if cfg
         .tolerance
         .numbers
@@ -446,21 +492,7 @@ pub fn compare_programs(
     }
     let (before, before_bytes) = program_path(&cfg.before)?;
     let (after, after_bytes) = program_path(&cfg.after)?;
-    let absolute = |path: &Option<PathBuf>| {
-        path.as_ref()
-            .map(std::path::absolute)
-            .transpose()
-            .map_err(|e| e.to_string())
-    };
-    let (stdin, files) = (absolute(&cfg.stdin)?, absolute(&cfg.files)?);
-    let env = environment(&cfg.pass_env)?;
-    let invoke = |program, args| Invocation {
-        program,
-        args,
-        stdin: stdin.as_deref(),
-        env: &env,
-        timeout_ms: cfg.timeout_ms,
-    };
+    let case = cfg.case.prepare()?;
 
     let mut report = ProgramReport {
         same_answers: false,
@@ -480,15 +512,16 @@ pub fn compare_programs(
     };
 
     on_step("Recording what the original answers");
-    let original = invoke(&before, &cfg.args);
-    let (expected, _) = run_once(&original, files.as_deref(), &cfg.outputs)
+    let original = case.invoke(&before, &cfg.case.args);
+    let (expected, _) = case
+        .run(&original)
         .map_err(|e| format!("the original: {e}"))?;
     report.exit_code = expected.exit_code;
     let comparison = Comparison {
-        cfg,
-        files,
+        tolerance: cfg.tolerance,
+        case: &case,
         before: original,
-        after: invoke(&after, &cfg.args),
+        after: case.invoke(&after, &cfg.case.args),
         expected,
         identical: std::cell::Cell::new(true),
     };
@@ -513,8 +546,8 @@ pub fn compare_programs(
     if !cfg.startup_args.is_empty() {
         on_step("Timing how long both take to start");
         let start = |program| {
-            let files = comparison.files.as_deref();
-            let program = invoke(program, &cfg.startup_args);
+            let program = case.invoke(program, &cfg.startup_args);
+            let files = case.files.as_deref();
             move || run_once(&program, files, &[]).map(|(_, ms)| ms)
         };
         let timing = in_turns(rounds, start(&before), start(&after));
@@ -648,11 +681,11 @@ mod tests {
     #[test]
     fn outputs_stay_inside_the_folder() {
         for name in ["../x", "/etc/passwd", "a/../../x"] {
-            let cfg = ProgramConfig {
+            let case = Case {
                 outputs: vec![name.into()],
                 ..Default::default()
             };
-            let error = compare_programs(&cfg, |_| {}).unwrap_err();
+            let error = case.prepare().err().expect("outside");
             assert!(error.contains("inside the folder"), "{error}");
         }
     }

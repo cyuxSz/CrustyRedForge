@@ -14,6 +14,7 @@ use koval_core::duel::DuelGround;
 use koval_core::goal::{Goal, Request};
 use koval_core::installer;
 use koval_core::oracle::{BaselineOracle, ScoreWeights, sha256_hex};
+use koval_core::program::{Case, ProgramConfig, Tolerance, compare_programs};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
@@ -285,6 +286,29 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
             }
         },
         {
+            "name": "koval_compare_programs",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
+            "description": "Compare two builds of any program: same output and files first, then time, startup, memory and size. Both run without a sandbox, so it needs allow_unsandboxed and programs the user trusts.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["before_path", "after_path", "allow_unsandboxed"],
+                "properties": {
+                    "before_path": { "type": "string", "description": "The program as it is today" },
+                    "after_path": { "type": "string", "description": "The version to compare with it" },
+                    "allow_unsandboxed": { "type": "boolean", "description": "Has to be true: both programs run as they are." },
+                    "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments of both" },
+                    "stdin_path": { "type": "string", "description": "File both get as their standard input" },
+                    "files_path": { "type": "string", "description": "Folder they need. Every run starts in a new copy of it" },
+                    "outputs": { "type": "array", "items": { "type": "string" }, "description": "Files they write that have to be the same, relative to that folder" },
+                    "startup_args": { "type": "array", "items": { "type": "string" }, "description": "Arguments of a run that only starts, for example --version" },
+                    "tolerance": { "type": "number", "minimum": 0, "description": "Largest difference between numbers in text: absolute up to 1, relative above" },
+                    "byte_tolerance": { "type": "integer", "minimum": 0, "description": "Largest difference between bytes, for uncompressed pictures" },
+                    "rounds": { "type": "integer", "minimum": 1, "default": defaults::PROGRAM_ROUNDS },
+                    "timeout_ms": { "type": "integer", "minimum": 1, "default": defaults::PROGRAM_TIMEOUT_MS }
+                }
+            }
+        },
+        {
             "name": "koval_compare_javascript",
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "description": "Experimental: check that JavaScript candidates answer like the original function, time them in pairs and reward the ones that stay readable. Needs Node 22.13 or newer.",
@@ -517,6 +541,61 @@ fn setup(args: &Value, state: &mut McpServerState) -> Result<Value, String> {
     }))
 }
 
+fn texts(args: &Value, key: &str) -> Vec<String> {
+    let list = args[key].as_array().into_iter().flatten();
+    list.filter_map(Value::as_str).map(str::to_owned).collect()
+}
+
+fn program_case(args: &Value) -> Case {
+    let path = |key: &str| args[key].as_str().map(PathBuf::from);
+    Case {
+        args: texts(args, "args"),
+        stdin: path("stdin_path"),
+        files: path("files_path"),
+        outputs: texts(args, "outputs")
+            .into_iter()
+            .map(PathBuf::from)
+            .collect(),
+        pass_env: Vec::new(),
+        timeout_ms: args["timeout_ms"]
+            .as_u64()
+            .unwrap_or(defaults::PROGRAM_TIMEOUT_MS),
+    }
+}
+
+fn compare_two_programs(args: &Value) -> Result<Value, String> {
+    if args["allow_unsandboxed"] != true {
+        return Err(
+            "both programs run without a sandbox: ask the user, then set allow_unsandboxed to true"
+                .into(),
+        );
+    }
+    let path = |key: &str| PathBuf::from(args[key].as_str().unwrap_or_default());
+    let bytes = args["byte_tolerance"].as_u64().map(u8::try_from);
+    let report = compare_programs(
+        &ProgramConfig {
+            before: path("before_path"),
+            after: path("after_path"),
+            case: program_case(args),
+            startup_args: texts(args, "startup_args"),
+            tolerance: Tolerance {
+                numbers: args["tolerance"].as_f64(),
+                bytes: bytes
+                    .transpose()
+                    .map_err(|_| "byte_tolerance goes up to 255")?,
+            },
+            rounds: count(args, "rounds", defaults::PROGRAM_ROUNDS),
+            weights: score_weights(args)?,
+        },
+        |_| {},
+    )?;
+    Ok(json!({
+        "accepted": report.accepted().is_ok(),
+        "summary": report.summary(),
+        "report": report
+    }))
+}
+
 #[cfg(feature = "js")]
 fn compare_javascript(args: &Value) -> Result<Value, String> {
     let text = |key: &str| {
@@ -588,6 +667,7 @@ fn add_goal_options(tools: &mut Value) {
     for tool in tools.as_array_mut().into_iter().flatten() {
         let named = tool["name"].as_str().unwrap_or_default();
         if [
+            "koval_compare_programs",
             "koval_evaluate_candidate",
             "koval_run_evolve",
             "koval_run_arena",
@@ -637,6 +717,7 @@ fn dispatch_tool(
         "koval_doctor" => serde_json::to_value(state.toolchain()).map_err(|e| e.to_string())?,
         "koval_modules" => list_modules(&state.toolchain()),
         "koval_setup" => setup(args, state)?,
+        "koval_compare_programs" => compare_two_programs(args)?,
         "koval_compare_javascript" => compare_javascript(args)?,
         "koval_query_memory" => {
             let db = resolve_db(args);

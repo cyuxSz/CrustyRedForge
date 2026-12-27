@@ -256,7 +256,7 @@ KOVAL exposes a strict **JSON-RPC 2.0 MCP** server over `stdin`/`stdout` with ca
 cargo run --release -p koval-cli -- mcp --db koval_memory.db
 ```
 
-- **MCP Tools (12):** `koval_doctor`, `koval_evaluate_candidate`, `koval_run_evolve`, `koval_run_arena`, `koval_gate25_sweep`, `koval_record_rule`, `koval_ingest_reviews`, `koval_query_memory`, `koval_clean_workspace`, `koval_modules`, `koval_setup` (shows the plan first and installs only what was shown and confirmed), `koval_compare_javascript`.
+- **MCP Tools (13):** `koval_doctor`, `koval_compare_programs`, `koval_evaluate_candidate`, `koval_run_evolve`, `koval_run_arena`, `koval_gate25_sweep`, `koval_record_rule`, `koval_ingest_reviews`, `koval_query_memory`, `koval_clean_workspace`, `koval_modules`, `koval_setup` (shows the plan first and installs only what was shown and confirmed), `koval_compare_javascript`.
 - **Agent Contract:** Read [`AGENTS.md`](AGENTS.md) for the verified multi-language rules (`Rust`, `Blood v0.0.24` with `caps: [.Stdio]`, `Zig 0.14`, `C17/C++20 ASan+UBSan`, `Rattle`, 12-category Gate 1.5 invariants, Gate 2.5 PGO sweep, branchless digital-logic/SWAR patterns, and framed ABI [`contracts/abi_spec.md`](contracts/abi_spec.md)).
 
 ### Cloud & Devcontainers
