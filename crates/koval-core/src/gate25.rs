@@ -8,7 +8,7 @@
 //! is skipped without `llvm-profdata`. The options that win on their own are then built together
 //! as `combined`. Every build must give the exact answers of the default one.
 
-use crate::compiler::{compiler_command, count_compiler_warnings, run_compiler};
+use crate::compiler::{compiler_command, count_compiler_warnings, long_path_hint, run_compiler};
 use crate::contract::{Backend, CandidateProposal, Language, SecurityProfile, validate_candidate};
 use crate::corpus::{Corpus, CorpusConfig};
 use crate::duel::{Duel, DuelDetails, DuelGround, MIN_RUNS_FOR_P95, Verdict};
@@ -319,6 +319,13 @@ struct FlagBuildSpec<'a> {
     allow_unsafe: bool,
 }
 
+/// The first letter of each word. The linker of Windows takes paths of up to 260 characters, and the
+/// name of the crate is in them twice.
+fn short_crate_name(id: &str) -> String {
+    let initials: String = id.split('_').filter_map(|w| w.chars().next()).collect();
+    format!("rf_g25_{initials}")
+}
+
 fn compile_rust_with_flags(
     work_dir: &Path,
     shared_target: &Path,
@@ -358,7 +365,11 @@ fn compile_rust_with_flags(
     let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let diag = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), out.stderr);
     if !out.status.success() {
-        return Err(format!("cargo build failed:\n{}", diag.trim()));
+        return Err(format!(
+            "cargo build failed:\n{}{}",
+            long_path_hint(&diag),
+            diag.trim()
+        ));
     }
     let exe_name = if cfg!(windows) {
         format!("{}.exe", spec.crate_name)
@@ -589,7 +600,7 @@ impl Sweep<'_> {
             self.shared_target,
             self.source_code,
             &FlagBuildSpec {
-                crate_name: &format!("rf_g25_{id}"),
+                crate_name: &short_crate_name(id),
                 lto: options.lto(),
                 panic_mode: options.panic_mode(),
                 extra_rustflags: &format!("{native}{profile_flags}"),
@@ -846,6 +857,17 @@ mod tests {
         .expect("Gate 2.5 sweep must succeed");
 
         assert!(report.variants.len() >= 3);
+        let names: std::collections::HashSet<_> = ["default_release", "pgo", "pgo_gen", "combined"]
+            .into_iter()
+            .chain([
+                "combined_gen",
+                "target_cpu_native",
+                "lto_fat",
+                "panic_abort",
+            ])
+            .map(short_crate_name)
+            .collect();
+        assert_eq!(names.len(), 8, "every build needs a name of its own");
         let failed: Vec<_> = report
             .variants
             .iter()
