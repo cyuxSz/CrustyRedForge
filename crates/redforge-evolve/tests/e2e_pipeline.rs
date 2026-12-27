@@ -570,6 +570,34 @@ fn mcp_validates_security_ignores_notifications_and_caches_oracle() {
         "second call must hit cache: {t2}"
     );
     assert_eq!(state.cache_hits, 1);
+    let answer: serde_json::Value = serde_json::from_str(t2).unwrap();
+    assert_eq!(
+        answer["duel"]["verdict"], "tie",
+        "a copy is not faster: {t2}"
+    );
+    assert_eq!(answer["duel_details"]["decided_by"], "whole_process_time");
+
+    let mut relaxed = good_req(4);
+    relaxed["params"]["arguments"]["security_profile"] = "relaxed".into();
+    let text = |reply: serde_json::Value| {
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let r3 = text(handle_jsonrpc_line(&relaxed.to_string(), &db, &mut state).unwrap());
+    assert!(
+        r3.contains("\"oracle_cached\": false"),
+        "another mode measures the original again: {r3}"
+    );
+    let clean = json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": {"name": "redforge_clean_workspace"}});
+    handle_jsonrpc_line(&clean.to_string(), &db, &mut state).unwrap();
+    let r4 = text(handle_jsonrpc_line(&good_req(6).to_string(), &db, &mut state).unwrap());
+    assert!(
+        r4.contains("\"oracle_cached\": false") && r4.contains("\"passed\": true"),
+        "cleaning forgets the deleted build: {r4}"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(".redforge_mcp_tmp");
@@ -1503,6 +1531,22 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
 
 #[test]
 fn candidate_runtime_and_compile_env_never_inherit_host_secrets() {
+    // Without secrets in the environment there is nothing to leak, so it runs again with some.
+    if std::env::var_os("REDFORGE_API_KEY").is_none_or(|key| key != "planted") {
+        let again = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "candidate_runtime_and_compile_env_never_inherit_host_secrets",
+            ])
+            .env("REDFORGE_API_KEY", "planted")
+            .env("GH_TOKEN", "planted")
+            .env("USER", "planted")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&again.stdout);
+        assert!(again.status.success() && out.contains("1 passed"), "{out}");
+        return;
+    }
     use redforge_core::compiler::{ToolchainStatus, compile_candidate_with_toolchain};
     use redforge_core::oracle::{RunPolicy, run_binary_once_with_policy};
 

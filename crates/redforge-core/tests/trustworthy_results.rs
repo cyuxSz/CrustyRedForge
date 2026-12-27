@@ -522,6 +522,29 @@ pub fn main() !void {
     }
 }
 
+/// Tests that need a missing tool return early. CI sets this variable so that none of them can.
+#[test]
+fn required_tools_are_installed() {
+    if std::env::var_os("REDFORGE_REQUIRE_TOOLS").is_none() {
+        return;
+    }
+    let tc = ToolchainStatus::detect();
+    let missing: Vec<_> = [
+        ("blood", tc.blood_available),
+        ("forge", tc.forge_available),
+        ("zig", tc.zig_available),
+        ("clang", tc.clang_available),
+        ("gcc", tc.gcc_available),
+        ("go", tc.go_available),
+        ("GNU time", tc.gnu_time_available),
+        ("bubblewrap", sandbox_status().label == "bwrap+prlimit"),
+    ]
+    .into_iter()
+    .filter_map(|(name, found)| (!found).then_some(name))
+    .collect();
+    assert!(missing.is_empty(), "missing: {missing:?}");
+}
+
 #[test]
 fn stateful_counterexamples_replay_in_order() {
     let Some(bench) = EchoBench::new("shrink_state") else {

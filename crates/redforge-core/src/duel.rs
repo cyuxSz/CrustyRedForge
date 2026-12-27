@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// With fewer runs the 95th percentile is just the slowest one.
+pub(crate) const MIN_RUNS_FOR_P95: usize = 20;
 /// Fewest pairs that still give an interval worth reading.
 const MIN_ROUNDS: usize = 9;
 /// How much larger the big input is, to tell startup from work.
@@ -146,7 +148,7 @@ fn median_interval(mut ratios: Vec<f64>) -> Interval {
 }
 
 /// Median of an already sorted, non-empty slice.
-fn median(sorted: &[f64]) -> f64 {
+pub(crate) fn median(sorted: &[f64]) -> f64 {
     let mid = sorted.len() / 2;
     if sorted.len() % 2 == 1 {
         sorted[mid]

@@ -768,6 +768,16 @@ fn path_is_inside_git_checkout(dir: &Path) -> bool {
     canonical.ancestors().any(|anc| anc.join(".git").exists())
 }
 
+fn account_cache_dir() -> Option<PathBuf> {
+    let var = |name| std::env::var_os(name).map(PathBuf::from);
+    let dir = if cfg!(windows) {
+        var("LOCALAPPDATA")
+    } else {
+        var("XDG_CACHE_HOME").or_else(|| Some(var("HOME")?.join(".cache")))
+    };
+    dir.filter(|dir| dir.is_absolute() && !path_is_inside_git_checkout(dir))
+}
+
 fn fnv1a_64_str(s: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in s.as_bytes() {
@@ -779,7 +789,8 @@ fn fnv1a_64_str(s: &str) -> u64 {
 
 /// Computes the isolated Blood v0.0.23+ cache directory for a workspace root.
 /// Blood v0.0.24 rejects `BLOOD_CACHE_DIR` inside any git checkout, so workspaces inside a repo
-/// automatically map to a workspace-hashed directory under `std::env::temp_dir()`.
+/// automatically map to a workspace-hashed directory in the cache of this account. The shared
+/// temporary directory is the last resort: other users could create that folder first.
 pub(crate) fn blood_cache_dir_for_workspace(workspace_dir: &Path) -> PathBuf {
     let abs = if workspace_dir.is_absolute() {
         workspace_dir.to_path_buf()
@@ -791,7 +802,9 @@ pub(crate) fn blood_cache_dir_for_workspace(workspace_dir: &Path) -> PathBuf {
     let canonical = fs::canonicalize(&abs).unwrap_or(abs);
     if path_is_inside_git_checkout(&canonical) {
         let key = fnv1a_64_str(&canonical.to_string_lossy());
-        std::env::temp_dir().join(format!("redforge_blood_cache_{key:016x}"))
+        account_cache_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("redforge_blood_cache_{key:016x}"))
     } else {
         canonical.join(".blood_cache")
     }

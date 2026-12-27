@@ -156,7 +156,10 @@ pub struct LoopOutcome {
     pub status: LoopStatus,
     pub target_name: String,
     pub toolchain: ToolchainStatus,
+    /// Of the answers of the original, not of its code.
     pub baseline_sha256: String,
+    #[serde(default)]
+    pub baseline_source_sha256: String,
     pub baseline_ms: f64,
     pub baseline_rss_kb: u64,
     pub baseline_bytes: u64,
@@ -1061,6 +1064,7 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
         &mut outcome.discarded_finalists,
     )?;
     outcome.baseline_sha256 = oracle.expected_sha256;
+    outcome.baseline_source_sha256 = sha256_hex(baseline_code.as_bytes());
     outcome.baseline_ms = oracle.baseline_telemetry.median_ms;
     outcome.baseline_rss_kb = oracle.baseline_telemetry.hw.peak_rss_kb;
     outcome.baseline_bytes = oracle.baseline_telemetry.binary_bytes;
@@ -1106,6 +1110,7 @@ impl LoopOutcome {
             target_name: cfg.target_name.clone(),
             toolchain: ToolchainStatus::default(),
             baseline_sha256: String::new(),
+            baseline_source_sha256: String::new(),
             baseline_ms: 0.0,
             baseline_rss_kb: 0,
             baseline_bytes: 0,
@@ -1370,6 +1375,7 @@ mod tests {
                 target_name: String::new(),
                 toolchain: ToolchainStatus::default(),
                 baseline_sha256: String::new(),
+                baseline_source_sha256: String::new(),
                 baseline_ms: 0.,
                 baseline_rss_kb: 0,
                 baseline_bytes: 0,

@@ -350,7 +350,7 @@ fn benchmark_binary_with_file(
 
     samples.sort_by(|a, b| a.total_cmp(b));
     let min_ms = samples[0];
-    let median_ms = samples[samples.len() / 2];
+    let median_ms = crate::duel::median(&samples);
     let p95_idx = ((samples.len() as f64 * 0.95).floor() as usize).min(samples.len() - 1);
     let p95_ms = samples[p95_idx];
     let mean = samples.iter().sum::<f64>() / (samples.len() as f64);
@@ -1010,35 +1010,25 @@ pub fn compute_score_delta_with_quality(
         return 0.0;
     }
 
-    let mut available_weight = w.memory;
+    // What could not be measured counts as unchanged, so its weight never goes to the rest.
+    let mut available_weight = w.memory + w.cpu_cycles;
     let mut weighted_sum = 0.0;
 
-    let d_time = if base.median_ms > 0.0 {
+    if base.median_ms > 0.0 {
         let d = pct_improve(base.median_ms, cand.median_ms);
         available_weight += w.latency;
         weighted_sum += w.latency * d;
-        Some(d)
-    } else {
-        None
-    };
+    }
 
     if base.hw.peak_rss_kb > 0 && cand.hw.peak_rss_kb > 0 {
         let d_mem = pct_improve(base.hw.peak_rss_kb as f64, cand.hw.peak_rss_kb as f64);
         weighted_sum += w.memory * d_mem;
     }
 
-    match (base.hw.instructions, cand.hw.instructions) {
-        (Some(b), Some(c)) if b > 0 => {
-            let d_cpu = pct_improve(b as f64, c as f64);
-            available_weight += w.cpu_cycles;
-            weighted_sum += w.cpu_cycles * d_cpu;
-        }
-        _ => {
-            if let Some(dt) = d_time {
-                available_weight += w.cpu_cycles;
-                weighted_sum += w.cpu_cycles * dt;
-            }
-        }
+    if let (Some(b), Some(c)) = (base.hw.instructions, cand.hw.instructions)
+        && b > 0
+    {
+        weighted_sum += w.cpu_cycles * pct_improve(b as f64, c as f64);
     }
 
     if base.binary_bytes > 0 {
@@ -1174,7 +1164,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_rss_scores_like_unchanged_memory() {
+    fn missing_measurements_score_like_unchanged_ones() {
         let base = Telemetry {
             min_ms: 9.0,
             median_ms: 10.0,
@@ -1206,7 +1196,7 @@ mod tests {
             },
         };
         let score = compute_score_delta(&base, &cand, &ScoreWeights::default());
-        assert_eq!(score, 32.5);
+        assert_eq!(score, 27.5);
         let mut measured_base = base.clone();
         let mut measured_cand = cand.clone();
         measured_base.hw.peak_rss_kb = 1024;
@@ -1218,6 +1208,10 @@ mod tests {
         ] {
             assert_eq!(score, compute_score_delta(b, c, &ScoreWeights::default()));
         }
+        measured_base.hw.instructions = Some(1000);
+        measured_cand.hw.instructions = Some(1000);
+        let counted = compute_score_delta(&measured_base, &measured_cand, &Default::default());
+        assert_eq!(score, counted);
     }
 
     #[test]

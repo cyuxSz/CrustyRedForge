@@ -11,7 +11,7 @@
 use crate::compiler::{compiler_command, count_compiler_warnings, run_compiler};
 use crate::contract::{Backend, CandidateProposal, Language, SecurityProfile, validate_candidate};
 use crate::corpus::{Corpus, CorpusConfig};
-use crate::duel::{Duel, DuelDetails, DuelGround, Verdict};
+use crate::duel::{Duel, DuelDetails, DuelGround, MIN_RUNS_FOR_P95, Verdict};
 use crate::oracle::{BaselineOracle, ScoreWeights};
 use crate::sandbox::{RunPolicy, SandboxedRun, sandbox_status};
 use crate::supervisor::{Limits, StdinSource, run_supervised};
@@ -452,7 +452,8 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
         gate1_passed: true,
         compile_ms: ref_compile_ms,
         median_ms: Some(oracle.baseline_telemetry.median_ms),
-        p95_ms: Some(oracle.baseline_telemetry.p95_ms),
+        p95_ms: Some(oracle.baseline_telemetry.p95_ms)
+            .filter(|_| cfg.bench_runs >= MIN_RUNS_FOR_P95),
         speedup_vs_default: Some(1.0),
         peak_rss_kb: Some(oracle.baseline_telemetry.hw.peak_rss_kb).filter(|&rss| rss > 0),
         binary_bytes: Some(ref_bytes),
@@ -712,7 +713,9 @@ impl Sweep<'_> {
             gate1_passed: report.gate1.passed,
             compile_ms: built.compile_ms,
             median_ms: telemetry.map(|t| t.median_ms),
-            p95_ms: telemetry.map(|t| t.p95_ms),
+            p95_ms: telemetry
+                .map(|t| t.p95_ms)
+                .filter(|_| self.cfg.bench_runs >= MIN_RUNS_FOR_P95),
             speedup_vs_default: duel.as_ref().map(|d: &Duel| d.speedup.median),
             peak_rss_kb: telemetry.map(|t| t.hw.peak_rss_kb).filter(|&rss| rss > 0),
             binary_bytes: Some(built.bytes),

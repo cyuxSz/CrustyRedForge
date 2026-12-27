@@ -9,6 +9,8 @@ use redforge_core::arena::ArenaConfig;
 use redforge_core::compiler::{ToolchainStatus, clean_workspace, compile_candidate_with_toolchain};
 use redforge_core::contract::{Backend, CandidateProposal, Language, validate_candidate};
 use redforge_core::corpus::{Corpus, CorpusConfig, CorpusProfile};
+use redforge_core::defaults;
+use redforge_core::duel::DuelGround;
 use redforge_core::installer;
 use redforge_core::oracle::{BaselineOracle, ScoreWeights, sha256_hex};
 use serde_json::{Value, json};
@@ -27,7 +29,8 @@ struct CachedOracle {
 
 #[derive(Default)]
 pub struct McpServerState {
-    oracle_cache: HashMap<(String, String, usize, bool), CachedOracle>,
+    /// Keyed by everything that changes how the original is built or measured.
+    oracle_cache: HashMap<String, CachedOracle>,
     toolchain: Option<ToolchainStatus>,
     /// Installations already described to the caller, the only ones it can confirm.
     shown_plans: Vec<&'static str>,
@@ -184,6 +187,9 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
                 "required": ["baseline_path", "candidate_code", "language", "backend"],
                 "properties": {
                     "corpus_dir": { "type": "string" },
+                    "corpus_profile": { "type": "string", "enum": ["standard", "security", "stress"], "default": "standard" },
+                    "bench_runs": { "type": "integer", "minimum": 1, "default": defaults::BENCH_RUNS },
+                    "timeout_ms": { "type": "integer", "minimum": 1, "default": defaults::TIMEOUT_MS },
                     "baseline_path": { "type": "string" },
                     "allow_unsandboxed": { "type": "boolean", "default": false, "description": "Allow trusted code to run without bubblewrap." },
                     "candidate_code": { "type": "string" },
@@ -193,7 +199,7 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
                     "strategy": { "type": "string", "default": "mcp_candidate" },
                     "hypothesis": { "type": "string", "default": "Agent-proposed optimization via MCP" },
                     "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
-                    "bench_scale": { "type": "integer", "minimum": 1, "default": 1 },
+                    "bench_scale": { "type": "integer", "minimum": 1, "default": defaults::BENCH_SCALE },
                     "db_path": { "type": "string" },
                     "record_memory": { "type": "boolean", "default": true }
                 }
@@ -210,7 +216,10 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
                     "target_path": { "type": "string" },
                     "target_name": { "type": "string", "default": "mcp_evolve" },
                     "allow_unsandboxed": { "type": "boolean", "default": false, "description": "Allow trusted code to run without bubblewrap." },
-                    "generations": { "type": "integer", "minimum": 1, "default": 2 },
+                    "generations": { "type": "integer", "minimum": 1, "default": defaults::GENERATIONS },
+                    "beam_width": { "type": "integer", "minimum": 1, "default": defaults::BEAM_WIDTH },
+                    "bench_runs": { "type": "integer", "minimum": 1, "default": defaults::BENCH_RUNS },
+                    "timeout_ms": { "type": "integer", "minimum": 1, "default": defaults::TIMEOUT_MS },
                     "dry_run": { "type": "boolean", "default": true, "description": "Use the built-in example candidates instead of calling a model." },
                     "persistent": { "type": "boolean", "default": false },
                     "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
@@ -218,9 +227,9 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
                     "explore_languages": { "type": "array", "items": { "type": "string", "enum": ["rust", "blood", "zig", "c", "cpp", "rattle", "go"] } },
                     "corpus_dir": { "type": "string" },
                     "corpus_profile": { "type": "string", "enum": ["standard", "security", "stress"], "default": "standard" },
-                    "gc_keep_window": { "type": "integer", "minimum": 1, "default": 2 },
-                    "bench_scale": { "type": "integer", "minimum": 1, "default": 1 },
-                    "max_repairs": { "type": "integer", "minimum": 0, "default": 2 },
+                    "gc_keep_window": { "type": "integer", "minimum": 1, "default": defaults::KEEP_GENERATIONS },
+                    "bench_scale": { "type": "integer", "minimum": 1, "default": defaults::BENCH_SCALE },
+                    "max_repairs": { "type": "integer", "minimum": 0, "default": defaults::MAX_REPAIRS },
                     "candidates_file": { "type": "string" },
                     "db_path": { "type": "string" }
                 }
@@ -237,12 +246,14 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
                     "target_path": { "type": "string" },
                     "target_name": { "type": "string", "default": "mcp_arena" },
                     "allow_unsandboxed": { "type": "boolean", "default": false, "description": "Allow trusted code to run without bubblewrap." },
+                    "max_repairs": { "type": "integer", "minimum": 0, "default": defaults::MAX_REPAIRS },
                     "languages": { "type": "array", "items": { "type": "string", "enum": ["rust", "blood", "zig", "c", "cpp", "rattle", "go"] } },
                     "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
                     "corpus_dir": { "type": "string" },
                     "corpus_profile": { "type": "string", "enum": ["standard", "security", "stress"], "default": "standard" },
-                    "bench_runs": { "type": "integer", "minimum": 1, "default": 5 },
-                    "bench_scale": { "type": "integer", "minimum": 1, "default": 1 },
+                    "bench_runs": { "type": "integer", "minimum": 1, "default": defaults::BENCH_RUNS },
+                    "timeout_ms": { "type": "integer", "minimum": 1, "default": defaults::TIMEOUT_MS },
+                    "bench_scale": { "type": "integer", "minimum": 1, "default": defaults::BENCH_SCALE },
                     "candidates_file": { "type": "string" },
                     "dry_run": { "type": "boolean", "default": true, "description": "Use the built-in example candidates instead of calling a model." }
                 }
@@ -278,8 +289,8 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
                     "original_path": { "type": "string", "description": "File whose default export is the function as it is today" },
                     "candidate_paths": { "type": "array", "minItems": 1, "items": { "type": "string" } },
                     "cases_path": { "type": "string", "description": "JSON file with the arguments of each call" },
-                    "rounds": { "type": "integer", "minimum": 1, "default": 11 },
-                    "timeout_ms": { "type": "integer", "minimum": 1, "default": 60000 },
+                    "rounds": { "type": "integer", "minimum": 1, "default": defaults::JS_ROUNDS },
+                    "timeout_ms": { "type": "integer", "minimum": 1, "default": defaults::JS_TIMEOUT_MS },
                     "seed": { "type": "integer", "minimum": 0, "default": 1 }
                 }
             }
@@ -356,9 +367,10 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
                     "target_name": { "type": "string", "default": "gate25_target" },
                     "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
                     "corpus_dir": { "type": "string" },
-                    "corpus_profile": { "type": "string", "enum": ["standard", "security", "stress"], "default": "security" },
-                    "bench_runs": { "type": "integer", "minimum": 1, "default": 5 },
-                    "bench_scale": { "type": "integer", "minimum": 1, "default": 1 },
+                    "corpus_profile": { "type": "string", "enum": ["standard", "security", "stress"], "default": "standard" },
+                    "bench_runs": { "type": "integer", "minimum": 1, "default": defaults::BENCH_RUNS },
+                    "timeout_ms": { "type": "integer", "minimum": 1, "default": defaults::TIMEOUT_MS },
+                    "bench_scale": { "type": "integer", "minimum": 1, "default": defaults::BENCH_SCALE },
                     "enable_pgo": { "type": "boolean", "default": true }
                 },
                 "required": ["source_path"]
@@ -523,8 +535,8 @@ fn compare_javascript(args: &Value) -> Result<Value, String> {
         original: text("original_path")?,
         candidates,
         cases: text("cases_path")?,
-        rounds: number("rounds", 11) as usize,
-        timeout_ms: number("timeout_ms", 60_000),
+        rounds: number("rounds", defaults::JS_ROUNDS as u64) as usize,
+        timeout_ms: number("timeout_ms", defaults::JS_TIMEOUT_MS),
         seed: number("seed", 1),
     })?;
     let markdown = report.to_markdown();
@@ -534,6 +546,26 @@ fn compare_javascript(args: &Value) -> Result<Value, String> {
 #[cfg(not(feature = "js"))]
 fn compare_javascript(_: &Value) -> Result<Value, String> {
     Err("this build has no `js` module (cargo feature `js`)".into())
+}
+
+fn count(args: &Value, key: &str, default: usize) -> usize {
+    args[key].as_u64().map_or(default, |v| v as usize)
+}
+
+fn timeout_ms(args: &Value) -> u64 {
+    args["timeout_ms"].as_u64().unwrap_or(defaults::TIMEOUT_MS)
+}
+
+fn corpus_config(args: &Value) -> CorpusConfig {
+    CorpusConfig {
+        custom_corpus_dir: args["corpus_dir"].as_str().map(PathBuf::from),
+        profile: match args["corpus_profile"].as_str() {
+            Some("security") => CorpusProfile::Security,
+            Some("stress") => CorpusProfile::Stress,
+            _ => CorpusProfile::Standard,
+        },
+        ..Default::default()
+    }
 }
 
 fn dispatch_tool(
@@ -630,7 +662,9 @@ fn dispatch_tool(
                 .and_then(Value::as_str)
                 .unwrap_or("mcp_evolve")
                 .to_string();
-            let generations = args.get("generations").and_then(Value::as_u64).unwrap_or(2) as u32;
+            let generations = args["generations"]
+                .as_u64()
+                .map_or(defaults::GENERATIONS, |v| v as u32);
             let candidates_file = args
                 .get("candidates_file")
                 .and_then(Value::as_str)
@@ -646,23 +680,12 @@ fn dispatch_tool(
             let bench_scale = args
                 .get("bench_scale")
                 .and_then(Value::as_u64)
-                .unwrap_or(1)
+                .unwrap_or(defaults::BENCH_SCALE as u64)
                 .max(1) as usize;
             let max_repair_attempts =
-                args.get("max_repairs").and_then(Value::as_u64).unwrap_or(2) as u32;
-            let gc_keep_window = args
-                .get("gc_keep_window")
-                .and_then(Value::as_u64)
-                .unwrap_or(2) as u32;
-            let corpus_profile = match args
-                .get("corpus_profile")
-                .and_then(Value::as_str)
-                .unwrap_or("standard")
-            {
-                "security" => CorpusProfile::Security,
-                "stress" => CorpusProfile::Stress,
-                _ => CorpusProfile::Standard,
-            };
+                count(args, "max_repairs", defaults::MAX_REPAIRS as usize) as u32;
+            let gc_keep_window =
+                count(args, "gc_keep_window", defaults::KEEP_GENERATIONS as usize) as u32;
 
             let explore_languages: Vec<Language> = args
                 .get("explore_languages")
@@ -687,11 +710,11 @@ fn dispatch_tool(
                 )),
                 memory_db: db,
                 generations,
-                beam_width: 2,
+                beam_width: count(args, "beam_width", defaults::BEAM_WIDTH),
                 max_repair_attempts,
                 convergence_min_delta: 1.5,
                 warmup_runs: 1,
-                bench_runs: 5,
+                bench_runs: count(args, "bench_runs", defaults::BENCH_RUNS),
                 bench_scale,
                 persistent: args
                     .get("persistent")
@@ -712,15 +735,8 @@ fn dispatch_tool(
                 )
                 .unwrap_or(crate::loop_engine::OutputLanguage::Auto),
                 gc_keep_window,
-                timeout_ms: 15_000,
-                corpus: CorpusConfig {
-                    custom_corpus_dir: args
-                        .get("corpus_dir")
-                        .and_then(Value::as_str)
-                        .map(PathBuf::from),
-                    profile: corpus_profile,
-                    ..Default::default()
-                },
+                timeout_ms: timeout_ms(args),
+                corpus: corpus_config(args),
                 weights: ScoreWeights::default(),
             };
             let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
@@ -766,24 +782,11 @@ fn dispatch_tool(
                 "relaxed" => redforge_core::contract::SecurityProfile::Relaxed,
                 _ => redforge_core::contract::SecurityProfile::Strict,
             };
-            let corpus_profile = match args
-                .get("corpus_profile")
-                .and_then(Value::as_str)
-                .unwrap_or("standard")
-            {
-                "security" => CorpusProfile::Security,
-                "stress" => CorpusProfile::Stress,
-                _ => CorpusProfile::Standard,
-            };
-            let bench_runs = args
-                .get("bench_runs")
-                .and_then(Value::as_u64)
-                .unwrap_or(5)
-                .max(1) as usize;
+            let bench_runs = count(args, "bench_runs", defaults::BENCH_RUNS).max(1);
             let bench_scale = args
                 .get("bench_scale")
                 .and_then(Value::as_u64)
-                .unwrap_or(1)
+                .unwrap_or(defaults::BENCH_SCALE as u64)
                 .max(1) as usize;
             let candidates_file = args
                 .get("candidates_file")
@@ -806,19 +809,13 @@ fn dispatch_tool(
                     seq
                 )),
                 security_profile: sec_profile,
-                max_repair_attempts: 2,
+                max_repair_attempts: count(args, "max_repairs", defaults::MAX_REPAIRS as usize)
+                    as u32,
                 warmup_runs: 1,
                 bench_runs,
                 bench_scale,
-                timeout_ms: 15_000,
-                corpus: CorpusConfig {
-                    custom_corpus_dir: args
-                        .get("corpus_dir")
-                        .and_then(Value::as_str)
-                        .map(PathBuf::from),
-                    profile: corpus_profile,
-                    ..Default::default()
-                },
+                timeout_ms: timeout_ms(args),
+                corpus: corpus_config(args),
                 weights: ScoreWeights::default(),
             };
             let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
@@ -837,6 +834,8 @@ fn dispatch_tool(
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             let rep = clean_workspace(&workdir, keep_shared_cache);
+            // The builds it points to may be gone, also after a partial clean.
+            state.oracle_cache.clear();
             if let Some(warning) = rep.warning {
                 return Err(warning);
             }
@@ -894,20 +893,11 @@ fn dispatch_tool(
                 "relaxed" => redforge_core::contract::SecurityProfile::Relaxed,
                 _ => redforge_core::contract::SecurityProfile::Strict,
             };
-            let corpus_profile = match args
-                .get("corpus_profile")
-                .and_then(Value::as_str)
-                .unwrap_or("security")
-            {
-                "security" => CorpusProfile::Security,
-                "stress" => CorpusProfile::Stress,
-                _ => CorpusProfile::Standard,
-            };
-            let bench_runs = args.get("bench_runs").and_then(Value::as_u64).unwrap_or(5) as usize;
+            let bench_runs = count(args, "bench_runs", defaults::BENCH_RUNS);
             let bench_scale = args
                 .get("bench_scale")
                 .and_then(Value::as_u64)
-                .unwrap_or(1)
+                .unwrap_or(defaults::BENCH_SCALE as u64)
                 .max(1) as usize;
             let enable_pgo = args
                 .get("enable_pgo")
@@ -923,18 +913,11 @@ fn dispatch_tool(
                     seq
                 )),
                 security_profile: sec_profile,
-                corpus: CorpusConfig {
-                    custom_corpus_dir: args
-                        .get("corpus_dir")
-                        .and_then(Value::as_str)
-                        .map(PathBuf::from),
-                    profile: corpus_profile,
-                    ..Default::default()
-                },
+                corpus: corpus_config(args),
                 warmup_runs: 1,
                 bench_runs: bench_runs.max(1),
                 bench_scale,
-                timeout_ms: 15_000,
+                timeout_ms: timeout_ms(args),
                 weights: ScoreWeights::default(),
                 enable_pgo,
             };
@@ -980,7 +963,7 @@ fn dispatch_tool(
             let bench_scale = args
                 .get("bench_scale")
                 .and_then(Value::as_u64)
-                .unwrap_or(1)
+                .unwrap_or(defaults::BENCH_SCALE as u64)
                 .max(1) as usize;
             let record_memory = args
                 .get("record_memory")
@@ -1017,62 +1000,66 @@ fn dispatch_tool(
             redforge_core::compiler::init_workspace(&ws)
                 .map_err(|err| format!("workspace error: {err}"))?;
             let base_hash = sha256_hex(base_src.as_bytes());
-            let custom_corpus_dir = args
-                .get("corpus_dir")
-                .and_then(Value::as_str)
-                .map(PathBuf::from);
-            let cache_key = (
-                base_path.to_string(),
-                base_hash.clone(),
-                bench_scale,
-                custom_corpus_dir.is_some(),
+            let corpus_cfg = corpus_config(args);
+            let bench_runs = count(args, "bench_runs", defaults::BENCH_RUNS);
+            let timeout_ms = timeout_ms(args);
+            let base_lang = Language::from_path(Path::new(base_path));
+            let base_backend = adapter_for(base_lang).default_backend(&tc);
+            let custom_examples = corpus_cfg.custom_corpus_dir.is_some();
+            let mode = if allow_unsafe { "relaxed" } else { "strict" };
+            let cache_key = format!(
+                "{base_path}\n{base_hash} {mode} {base_backend:?} {bench_runs}x{bench_scale} {timeout_ms} {:?} {custom_examples}",
+                corpus_cfg.profile
             );
             // A directory can change between calls, even at the same path.
-            let oracle_cached =
-                if custom_corpus_dir.is_none() && state.oracle_cache.contains_key(&cache_key) {
-                    state.cache_hits += 1;
-                    true
-                } else {
-                    let corpus = Corpus::generate(&CorpusConfig {
-                        custom_corpus_dir,
-                        ..Default::default()
-                    })?;
-                    let base_lang = Language::from_path(Path::new(base_path));
-                    let base_backend = adapter_for(base_lang).default_backend(&tc);
-                    let base_dir = ws.join(format!("baseline_{}", &base_hash[..12]));
-                    let base_art = compile_candidate_with_toolchain(
-                        &base_dir,
-                        "mcp_baseline",
-                        base_lang,
-                        base_backend,
-                        &base_src,
-                        &tc,
-                        allow_unsafe,
-                    )
-                    .map_err(|e| format!("baseline compile failed: {e}"))?;
+            let oracle_cached = if !custom_examples
+                && state
+                    .oracle_cache
+                    .get(&cache_key)
+                    .is_some_and(|cached| cached.oracle.binary_path.is_file())
+            {
+                state.cache_hits += 1;
+                true
+            } else {
+                let corpus = Corpus::generate(&corpus_cfg)?;
+                let base_dir = ws.join(format!(
+                    "baseline_{}_{}_{mode}",
+                    std::process::id(),
+                    &base_hash[..12]
+                ));
+                let base_art = compile_candidate_with_toolchain(
+                    &base_dir,
+                    "mcp_baseline",
+                    base_lang,
+                    base_backend,
+                    &base_src,
+                    &tc,
+                    allow_unsafe,
+                )
+                .map_err(|e| format!("baseline compile failed: {e}"))?;
 
-                    let oracle = BaselineOracle::establish_with_scale(
-                        &base_art.binary_path,
-                        Some(&base_art.work_dir),
+                let oracle = BaselineOracle::establish_with_scale(
+                    &base_art.binary_path,
+                    Some(&base_art.work_dir),
+                    base_lang,
+                    base_art.binary_bytes,
+                    &corpus,
+                    1,
+                    bench_runs,
+                    timeout_ms,
+                    bench_scale,
+                )
+                .map_err(|e| format!("oracle failed: {e}"))?;
+                state.oracle_cache.insert(
+                    cache_key.clone(),
+                    CachedOracle {
                         base_lang,
-                        base_art.binary_bytes,
-                        &corpus,
-                        1,
-                        5,
-                        15_000,
-                        bench_scale,
-                    )
-                    .map_err(|e| format!("oracle failed: {e}"))?;
-                    state.oracle_cache.insert(
-                        cache_key.clone(),
-                        CachedOracle {
-                            base_lang,
-                            corpus,
-                            oracle,
-                        },
-                    );
-                    false
-                };
+                        corpus,
+                        oracle,
+                    },
+                );
+                false
+            };
 
             let Some(cached) = state.oracle_cache.get(&cache_key) else {
                 return Err("internal oracle cache error".into());
@@ -1117,20 +1104,46 @@ fn dispatch_tool(
                 lang,
                 !allow_unsafe,
             );
-            let report = cached.oracle.benchmark_gate2_with_quality(
+            let mut report = cached.oracle.benchmark_gate2_with_quality(
                 &cand_art.binary_path,
                 Some(&cand_art.work_dir),
                 lang,
                 cand_art.binary_bytes,
                 &cached.corpus,
                 1,
-                5,
+                bench_runs,
                 &ScoreWeights::default(),
                 gate1,
                 cand_art.budget_warnings.clone(),
                 cand_art.warning_count,
             );
+            // The original may have been timed hours ago. The duel times both again in turns, on
+            // inputs the caller has not seen.
+            let settled = if report.gate1.passed {
+                DuelGround::prepare_scaled(
+                    &cached.oracle.binary_path,
+                    base_lang,
+                    &corpus_cfg,
+                    bench_runs,
+                    timeout_ms,
+                    bench_scale,
+                )
+                .map(|ground| {
+                    ground.settle_with_details(
+                        &mut report,
+                        cand_art.gate1_binary(),
+                        &cand_art.binary_path,
+                        lang,
+                        !allow_unsafe,
+                        &cached.oracle.baseline_telemetry,
+                        &ScoreWeights::default(),
+                    )
+                })
+            } else {
+                Ok(None)
+            };
             let _ = std::fs::remove_dir_all(&cand_dir);
+            let (duel, duel_details) = settled?.unzip();
 
             let mut persisted = false;
             if let Some(mem) = &mem_opt {
@@ -1201,6 +1214,9 @@ fn dispatch_tool(
                 "safety_guarantee": cand_art.safety_guarantee,
                 "compile_ms": cand_art.compile_ms,
                 "baseline_sha256": cached.oracle.expected_sha256,
+                "baseline_source_sha256": base_hash,
+                "duel": duel,
+                "duel_details": duel_details,
                 "baseline_ms": cached.oracle.baseline_telemetry.median_ms,
                 "oracle_cached": oracle_cached,
                 "custom_examples": cached.corpus.custom_count,

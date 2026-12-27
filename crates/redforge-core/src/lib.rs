@@ -5,6 +5,7 @@ pub mod arena;
 pub mod compiler;
 pub mod contract;
 pub mod corpus;
+pub mod defaults;
 pub mod duel;
 pub mod gate25;
 mod go;

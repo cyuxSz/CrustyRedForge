@@ -14,7 +14,7 @@ use crate::contract::{
     validate_candidate, validate_repair_identity,
 };
 use crate::corpus::{Corpus, CorpusConfig};
-use crate::duel::{Duel, DuelGround, Verdict, rss_differs};
+use crate::duel::{Duel, DuelGround, MIN_RUNS_FOR_P95, Verdict, rss_differs};
 use crate::oracle::{BaselineOracle, ScoreWeights, Telemetry};
 use crate::proposer::{Challenge, Proposer, Repair, RunTokenTracker, TokenUsage};
 use serde::{Deserialize, Serialize};
@@ -78,6 +78,7 @@ pub struct ArenaReport {
     pub corpus_frames: usize,
     pub bench_scale: usize,
     pub baseline_language: Language,
+    /// Of the answers of the original, not of its code.
     pub baseline_sha256: String,
     pub baseline_ms: f64,
     pub baseline_rss_kb: u64,
@@ -801,7 +802,11 @@ pub fn run_arena_live(
                     repair_attempts: repairs,
                     compile_ms: art.compile_ms,
                     median_ms: report.telemetry.as_ref().map(|t| t.median_ms),
-                    p95_ms: report.telemetry.as_ref().map(|t| t.p95_ms),
+                    p95_ms: report
+                        .telemetry
+                        .as_ref()
+                        .map(|t| t.p95_ms)
+                        .filter(|_| cfg.bench_runs >= MIN_RUNS_FOR_P95),
                     jitter_pct: report.telemetry.as_ref().map(|t| t.jitter_pct),
                     speedup,
                     peak_rss_kb: report

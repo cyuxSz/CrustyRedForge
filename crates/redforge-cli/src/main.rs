@@ -8,8 +8,10 @@ use redforge_core::compiler::{
 };
 use redforge_core::contract::{Backend, Language, SecurityProfile, validate_source};
 use redforge_core::corpus::{Corpus, CorpusConfig, CorpusProfile};
+use redforge_core::defaults;
+use redforge_core::duel::DuelGround;
 use redforge_core::installer;
-use redforge_core::oracle::{BaselineOracle, ScoreWeights};
+use redforge_core::oracle::{BaselineOracle, ScoreWeights, sha256_hex};
 use redforge_core::sandbox::sandbox_status;
 #[cfg(feature = "ai")]
 use redforge_evolve::ai_client::AiConfig;
@@ -72,15 +74,15 @@ enum Commands {
         workdir: PathBuf,
         #[arg(long, default_value = "redforge_memory.db")]
         db: PathBuf,
-        #[arg(long, default_value_t = 3)]
+        #[arg(long, default_value_t = defaults::GENERATIONS)]
         generations: u32,
-        #[arg(long, default_value_t = 2)]
+        #[arg(long, default_value_t = defaults::BEAM_WIDTH)]
         beam_width: usize,
-        #[arg(long, default_value_t = 2)]
+        #[arg(long, default_value_t = defaults::MAX_REPAIRS)]
         max_repairs: u32,
-        #[arg(long, default_value_t = 7)]
+        #[arg(long, default_value_t = defaults::BENCH_RUNS)]
         bench_runs: usize,
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = defaults::BENCH_SCALE)]
         bench_scale: usize,
         /// Relentless optimization mode: raises patience (8), lowers convergence delta (0.25), and runs up to max(generations, 25) rounds until convergence or Ctrl+C
         #[arg(long)]
@@ -95,9 +97,9 @@ enum Commands {
         #[arg(long, default_value = "standard", value_parser = parse_corpus_profile)]
         corpus_profile: CorpusProfile,
         /// Rolling GC window: automatically reclaim candidate build artifacts older than N generations behind (default: 2; original baseline is never touched)
-        #[arg(long, default_value_t = 2)]
+        #[arg(long, default_value_t = defaults::KEEP_GENERATIONS)]
         keep_gens: u32,
-        #[arg(long, default_value_t = 15000)]
+        #[arg(long, default_value_t = defaults::TIMEOUT_MS)]
         timeout_ms: u64,
         #[arg(long)]
         corpus_dir: Option<PathBuf>,
@@ -131,13 +133,13 @@ enum Commands {
         corpus_profile: CorpusProfile,
         #[arg(long)]
         corpus_dir: Option<PathBuf>,
-        #[arg(long, default_value_t = 7)]
+        #[arg(long, default_value_t = defaults::BENCH_RUNS)]
         bench_runs: usize,
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = defaults::BENCH_SCALE)]
         bench_scale: usize,
-        #[arg(long, default_value_t = 2)]
+        #[arg(long, default_value_t = defaults::MAX_REPAIRS)]
         max_repairs: u32,
-        #[arg(long, default_value_t = 15000)]
+        #[arg(long, default_value_t = defaults::TIMEOUT_MS)]
         timeout_ms: u64,
         #[arg(long)]
         candidates_file: Option<PathBuf>,
@@ -166,9 +168,9 @@ enum Commands {
         backend: Option<String>,
         #[arg(long, alias = "workspace", default_value = ".redforge_eval_tmp")]
         workdir: PathBuf,
-        #[arg(long, default_value_t = 7)]
+        #[arg(long, default_value_t = defaults::BENCH_RUNS)]
         bench_runs: usize,
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = defaults::BENCH_SCALE)]
         bench_scale: usize,
         #[arg(long, default_value = "strict", value_parser = parse_security_profile)]
         security_profile: SecurityProfile,
@@ -189,11 +191,11 @@ enum Commands {
         corpus_profile: CorpusProfile,
         #[arg(long)]
         corpus_dir: Option<PathBuf>,
-        #[arg(long, default_value_t = 7)]
+        #[arg(long, default_value_t = defaults::BENCH_RUNS)]
         bench_runs: usize,
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = defaults::BENCH_SCALE)]
         bench_scale: usize,
-        #[arg(long, default_value_t = 15000)]
+        #[arg(long, default_value_t = defaults::TIMEOUT_MS)]
         timeout_ms: u64,
         /// Skip 2-stage Profile-Guided Optimization even if `llvm-profdata` is installed
         #[arg(long)]
@@ -221,9 +223,9 @@ enum Commands {
         #[arg(long)]
         cases: PathBuf,
         /// Pairs of processes to time
-        #[arg(long, default_value_t = 11)]
+        #[arg(long, default_value_t = defaults::JS_ROUNDS)]
         rounds: usize,
-        #[arg(long, default_value_t = 60000)]
+        #[arg(long, default_value_t = defaults::JS_TIMEOUT_MS)]
         timeout_ms: u64,
         #[arg(long, default_value_t = 1)]
         seed: u64,
@@ -999,12 +1001,12 @@ fn run() -> Result<(), String> {
                 .map(|s| parse_backend(s, cand_lang))
                 .transpose()?;
             warn_about_isolation();
-            let corpus = Corpus::generate(&CorpusConfig {
+            let corpus_cfg = CorpusConfig {
                 custom_corpus_dir: corpus_dir,
                 profile: corpus_profile,
                 ..Default::default()
-            })
-            .unwrap_or_else(|e| {
+            };
+            let corpus = Corpus::generate(&corpus_cfg).unwrap_or_else(|e| {
                 eprintln!("corpus error: {e}");
                 std::process::exit(1);
             });
@@ -1051,7 +1053,7 @@ fn run() -> Result<(), String> {
                 &corpus,
                 1,
                 bench_runs,
-                15_000,
+                defaults::TIMEOUT_MS,
                 bench_scale.max(1),
             )
             .unwrap_or_else(|e| {
@@ -1079,7 +1081,7 @@ fn run() -> Result<(), String> {
                 cand_lang,
                 !allow_unsafe,
             );
-            let report = oracle.benchmark_gate2_with_quality(
+            let mut report = oracle.benchmark_gate2_with_quality(
                 &cand_art.binary_path,
                 Some(&cand_art.work_dir),
                 cand_lang,
@@ -1092,7 +1094,33 @@ fn run() -> Result<(), String> {
                 cand_art.budget_warnings.clone(),
                 cand_art.warning_count,
             );
+            // Only the duel uses new inputs and takes turns, so its score replaces the first one.
+            let duel = if report.gate1.passed {
+                DuelGround::prepare_scaled(
+                    &base_art.binary_path,
+                    base_lang,
+                    &corpus_cfg,
+                    bench_runs,
+                    defaults::TIMEOUT_MS,
+                    bench_scale,
+                )?
+                .settle_with_details(
+                    &mut report,
+                    cand_art.gate1_binary(),
+                    &cand_art.binary_path,
+                    cand_lang,
+                    !allow_unsafe,
+                    &oracle.baseline_telemetry,
+                    &ScoreWeights::default(),
+                )
+            } else {
+                None
+            };
+            let (duel, duel_details) = duel.unzip();
             let out = serde_json::json!({
+                "duel": duel,
+                "duel_details": duel_details,
+                "baseline_source_sha256": sha256_hex(base_code.as_bytes()),
                 "language": cand_lang.as_str(),
                 "backend": cand_backend.as_str(),
                 "compiler_used": cand_art.compiler_used,
