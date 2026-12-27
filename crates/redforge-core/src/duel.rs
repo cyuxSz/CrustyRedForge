@@ -21,6 +21,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MIN_ROUNDS: usize = 9;
 /// How much larger the big input is, to tell startup from work.
 const LARGE_SCALE: usize = 4;
+/// Longest run of the big input when the caller asks for more than [`LARGE_SCALE`].
+const LARGE_RUN_MS: f64 = 2000.0;
+/// Memory is measured this many times on each side.
+const MEMORY_ROUNDS: usize = 3;
 /// Above this the startup of a process no longer matters and one size is enough.
 const LONG_RUN_MS: f64 = 250.0;
 /// Speed differences below this are not worth a rewrite even when they are real.
@@ -55,6 +59,51 @@ pub struct Duel {
     /// The same ratio without the time each process takes to start. Missing in a tie, and when the
     /// work is too short to tell them apart.
     pub compute_speedup: Option<f64>,
+}
+
+/// Smallest, middle and largest of several measurements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Spread {
+    pub median: u64,
+    pub low: u64,
+    pub high: u64,
+}
+
+impl Spread {
+    fn of(mut values: Vec<u64>) -> Option<Self> {
+        values.sort_unstable();
+        Some(Self {
+            low: *values.first()?,
+            median: values[values.len() / 2],
+            high: *values.last()?,
+        })
+    }
+}
+
+/// The same figure for the original and the candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sides<T> {
+    pub baseline: T,
+    pub candidate: T,
+}
+
+/// What a duel measured besides its verdict.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DuelDetails {
+    /// What the verdict compares. The time without startup is only informative.
+    pub decided_by: String,
+    /// How many times larger than one pass over the inputs the timed run was.
+    pub scale: usize,
+    /// Median times of the runs that decided.
+    pub baseline_ms: f64,
+    pub candidate_ms: f64,
+    /// Peak memory in KB on one pass over the inputs.
+    pub peak_memory_kb: Option<Sides<Spread>>,
+    /// User examples the search never saw. Zero when there were too few to set some apart.
+    pub held_out_examples: usize,
+    /// Memory requests, when they can be counted. They explain a result and do not score.
+    #[serde(default)]
+    pub heap_requests: Option<Sides<u64>>,
 }
 
 /// Speedup of a candidate from times taken in turns, one pair per round.
@@ -150,12 +199,17 @@ fn compute_speedup(small: &Paired, large: &Paired) -> Option<f64> {
 /// The original program and its expected answers on inputs nobody optimized for.
 pub struct DuelGround {
     oracle: BaselineOracle,
+    language: Language,
     corpus: Corpus,
     rounds: usize,
 }
 
-fn fits_large_run(small_ms: f64, timeout_ms: u64) -> bool {
-    small_ms < LONG_RUN_MS && small_ms * (LARGE_SCALE as f64) < timeout_ms as f64
+/// Size of the big input, as close to the requested one as time allows.
+fn large_scale(requested: usize, small_ms: f64, timeout_ms: u64) -> Option<usize> {
+    let limit = timeout_ms as f64;
+    let room = (limit.min(LARGE_RUN_MS) / small_ms.max(0.001)) as usize;
+    let scale = requested.clamp(LARGE_SCALE, room.max(LARGE_SCALE));
+    (small_ms < LONG_RUN_MS && small_ms * (scale as f64) < limit).then_some(scale)
 }
 
 impl DuelGround {
@@ -167,15 +221,28 @@ impl DuelGround {
         rounds: usize,
         timeout_ms: u64,
     ) -> Result<Self, String> {
+        Self::prepare_scaled(baseline_bin, language, cfg, rounds, timeout_ms, LARGE_SCALE)
+    }
+
+    /// Like [`Self::prepare`], timing an input `scale` times larger if there is time for it.
+    pub fn prepare_scaled(
+        baseline_bin: &Path,
+        language: Language,
+        cfg: &CorpusConfig,
+        rounds: usize,
+        timeout_ms: u64,
+        scale: usize,
+    ) -> Result<Self, String> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos() as u64);
-        Self::prepare_with_seed(
+        Self::build(
             baseline_bin,
             language,
             cfg,
             rounds,
             timeout_ms,
+            scale,
             SplitMix64::new(now ^ cfg.seed).next_u64(),
         )
     }
@@ -188,14 +255,35 @@ impl DuelGround {
         timeout_ms: u64,
         seed: u64,
     ) -> Result<Self, String> {
+        Self::build(
+            baseline_bin,
+            language,
+            cfg,
+            rounds,
+            timeout_ms,
+            LARGE_SCALE,
+            seed,
+        )
+    }
+
+    fn build(
+        baseline_bin: &Path,
+        language: Language,
+        cfg: &CorpusConfig,
+        rounds: usize,
+        timeout_ms: u64,
+        scale: usize,
+        seed: u64,
+    ) -> Result<Self, String> {
         let corpus = Corpus::for_duel(cfg, seed)?;
         let mut oracle =
             BaselineOracle::establish(baseline_bin, None, language, 0, &corpus, 0, 1, timeout_ms)?;
-        if fits_large_run(oracle.baseline_telemetry.median_ms, timeout_ms) {
-            oracle.prepare_large_duel(&corpus, LARGE_SCALE)?;
+        if let Some(scale) = large_scale(scale, oracle.baseline_telemetry.median_ms, timeout_ms) {
+            oracle.prepare_large_duel(&corpus, scale)?;
         }
         Ok(Self {
             oracle,
+            language,
             corpus,
             rounds: rounds.max(MIN_ROUNDS),
         })
@@ -212,6 +300,17 @@ impl DuelGround {
         language: Language,
         strict: bool,
     ) -> Result<Duel, String> {
+        self.duel_with_details(checked_bin, release_bin, language, strict)
+            .map(|(duel, _)| duel)
+    }
+
+    pub fn duel_with_details(
+        &self,
+        checked_bin: &Path,
+        release_bin: &Path,
+        language: Language,
+        strict: bool,
+    ) -> Result<(Duel, DuelDetails), String> {
         let gate =
             self.oracle
                 .verify_gate1_with_policy(checked_bin, &self.corpus, language, strict);
@@ -232,8 +331,10 @@ impl DuelGround {
         let candidate = |big| self.oracle.time_side(release_bin, Some(language), big);
         let warm_up = original(false)?;
         candidate(false)?;
-        let two_sizes =
-            self.oracle.bench_scale > 1 && fits_large_run(warm_up, self.oracle.timeout_ms);
+        let scale = self.oracle.bench_scale;
+        let two_sizes = scale > 1
+            && warm_up < LONG_RUN_MS
+            && warm_up * (scale as f64) < self.oracle.timeout_ms as f64;
 
         for round in 0..self.rounds {
             for big in [false, true] {
@@ -254,8 +355,19 @@ impl DuelGround {
             }
         }
 
-        let speedup = if two_sizes { &large } else { &small }.speedup();
-        Ok(Duel {
+        let decisive = if two_sizes { &large } else { &small };
+        let speedup = decisive.speedup();
+        let (baseline_ms, candidate_ms) = decisive.medians();
+        let details = DuelDetails {
+            decided_by: "whole_process_time".into(),
+            scale: if two_sizes { scale } else { 1 },
+            baseline_ms,
+            candidate_ms,
+            peak_memory_kb: self.compare_memory(release_bin, language),
+            held_out_examples: self.corpus.held_out,
+            heap_requests: None,
+        };
+        let duel = Duel {
             seed: self.corpus.seed,
             rounds: self.rounds,
             verdict: verdict(&speedup),
@@ -265,6 +377,31 @@ impl DuelGround {
                 _ if two_sizes => compute_speedup(&small, &large),
                 _ => Some(speedup.median),
             },
+        };
+        Ok((duel, details))
+    }
+
+    fn compare_memory(&self, release_bin: &Path, language: Language) -> Option<Sides<Spread>> {
+        let (mut baseline, mut candidate) = (Vec::new(), Vec::new());
+        for _ in 0..MEMORY_ROUNDS {
+            baseline.push(self.oracle.peak_memory_kb(&self.oracle.binary_path, None)?);
+            candidate.push(self.oracle.peak_memory_kb(release_bin, Some(language))?);
+        }
+        Some(Sides {
+            baseline: Spread::of(baseline)?,
+            candidate: Spread::of(candidate)?,
+        })
+    }
+
+    /// Slow, so only worth it for the program that won.
+    pub fn heap_requests(&self, release_bin: &Path, language: Language) -> Option<Sides<u64>> {
+        let candidate = self.oracle.heap_requests(release_bin, language)?;
+        let baseline = self
+            .oracle
+            .heap_requests(&self.oracle.binary_path, self.language)?;
+        Some(Sides {
+            baseline,
+            candidate,
         })
     }
 }
@@ -283,11 +420,35 @@ impl DuelGround {
         baseline: &Telemetry,
         weights: &ScoreWeights,
     ) -> Option<Duel> {
+        self.settle_with_details(
+            report,
+            checked_bin,
+            release_bin,
+            language,
+            strict,
+            baseline,
+            weights,
+        )
+        .map(|(duel, _)| duel)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn settle_with_details(
+        &self,
+        report: &mut EvalReport,
+        checked_bin: &Path,
+        release_bin: &Path,
+        language: Language,
+        strict: bool,
+        baseline: &Telemetry,
+        weights: &ScoreWeights,
+    ) -> Option<(Duel, DuelDetails)> {
         let telemetry = report.telemetry.as_ref()?;
-        match self.duel(checked_bin, release_bin, language, strict) {
-            Ok(duel) => {
-                report.score_delta = proven_score(baseline, telemetry, &duel, weights);
-                Some(duel)
+        match self.duel_with_details(checked_bin, release_bin, language, strict) {
+            Ok((duel, details)) => {
+                let telemetry = with_duel_memory(baseline, telemetry, &details);
+                report.score_delta = proven_score(baseline, &telemetry, &duel, weights);
+                Some((duel, details))
             }
             Err(reason) => {
                 report.gate1.passed = false;
@@ -297,6 +458,24 @@ impl DuelGround {
             }
         }
     }
+}
+
+/// The candidate with the memory change its duel measured several times, instead of the single
+/// measurement of the search. The inputs differ, so what carries over is the ratio.
+pub fn with_duel_memory(
+    baseline: &Telemetry,
+    candidate: &Telemetry,
+    details: &DuelDetails,
+) -> Telemetry {
+    let mut counted = candidate.clone();
+    if let Some(memory) = &details.peak_memory_kb
+        && baseline.hw.peak_rss_kb > 0
+        && memory.baseline.median > 0
+    {
+        let ratio = memory.candidate.median as f64 / memory.baseline.median as f64;
+        counted.hw.peak_rss_kb = (baseline.hw.peak_rss_kb as f64 * ratio).round() as u64;
+    }
+    counted
 }
 
 /// Score that only counts differences larger than the noise. An unchanged program scores zero.
@@ -388,9 +567,23 @@ mod tests {
 
     #[test]
     fn large_duels_need_time_for_all_four_repetitions() {
-        assert!(fits_large_run(99.0, 400));
-        assert!(!fits_large_run(101.0, 400));
-        assert!(!fits_large_run(LONG_RUN_MS, 5000));
+        assert_eq!(large_scale(LARGE_SCALE, 99.0, 400), Some(4));
+        assert_eq!(large_scale(LARGE_SCALE, 101.0, 400), None);
+        assert_eq!(large_scale(LARGE_SCALE, LONG_RUN_MS, 5000), None);
+    }
+
+    #[test]
+    fn duels_use_the_requested_scale_when_it_fits() {
+        assert_eq!(large_scale(1, 10.0, 5000), Some(4));
+        assert_eq!(large_scale(100, 10.0, 5000), Some(100));
+        assert_eq!(large_scale(100, 50.0, 5000), Some(40));
+    }
+
+    #[test]
+    fn one_odd_memory_reading_does_not_decide() {
+        let spread = Spread::of(vec![9000, 1500, 1510]).unwrap();
+        assert_eq!((spread.low, spread.median, spread.high), (1500, 1510, 9000));
+        assert!(Spread::of(vec![]).is_none());
     }
 
     #[test]

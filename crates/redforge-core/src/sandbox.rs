@@ -92,11 +92,16 @@ pub(crate) fn canonical(path: &Path) -> std::io::Result<PathBuf> {
 /// when this value is dropped.
 pub struct PrivateDir(PathBuf);
 
+/// Text nobody can predict, new on every call.
+pub(crate) fn random_tag() -> String {
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    format!("{:016x}", hasher.finish())
+}
+
 impl PrivateDir {
     pub fn new(prefix: &str) -> std::io::Result<Self> {
-        let mut hasher = RandomState::new().build_hasher();
-        hasher.write_u32(std::process::id());
-        let dir = std::env::temp_dir().join(format!("{prefix}_{:016x}", hasher.finish()));
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}", random_tag()));
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);

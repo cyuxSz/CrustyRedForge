@@ -398,7 +398,7 @@ pub fn run_arena_live(
     };
     let cancelled = || cancel.load(Ordering::Relaxed);
     let _lock = crate::compiler::lock_workspace(&cfg.workspace_dir)?;
-    let corpus = Corpus::generate(&cfg.corpus)?;
+    let corpus = Corpus::for_search(&cfg.corpus)?;
     let tc = ToolchainStatus::detect();
     let baseline_code = fs::read_to_string(&cfg.baseline_source).map_err(|e| {
         format!(
@@ -444,12 +444,13 @@ pub fn run_arena_live(
         cfg.bench_scale,
     )?;
 
-    let duel_ground = DuelGround::prepare(
+    let duel_ground = DuelGround::prepare_scaled(
         &base_art.binary_path,
         cfg.baseline_language,
         &cfg.corpus,
         cfg.bench_runs,
         cfg.timeout_ms,
+        cfg.bench_scale,
     )?;
 
     let tracker = RunTokenTracker::new();

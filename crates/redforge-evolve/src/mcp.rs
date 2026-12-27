@@ -348,7 +348,7 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
         {
             "name": "redforge_gate25_sweep",
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false },
-            "description": "Gate 2.5: Run automated Rust compiler flag & 2-stage PGO recompilation sweep (default_release, target_cpu_native, lto_fat_native, pgo_native) with strict bit-exact SHA-256 re-verification.",
+            "description": "Gate 2.5: Run automated Rust compiler flag & 2-stage PGO recompilation sweep (default_release, one option at a time: target_cpu_native, lto_fat, panic_abort, pgo; then the winners combined) with strict bit-exact SHA-256 re-verification.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -4,6 +4,7 @@ use crate::contract::Language;
 use crate::corpus::{Corpus, decode_frame_slices, decode_frames, shrink_chunks};
 use crate::profiler::{
     HardwareProfile, TempInputFile, collect_hardware_profile, collect_hardware_profile_with_file,
+    count_heap_requests, measure_peak_rss_kb,
 };
 pub use crate::sandbox::RunPolicy;
 use crate::sandbox::SandboxedRun;
@@ -648,6 +649,22 @@ impl BaselineOracle {
             Some(tf) => run_binary_once_from_file_with_policy(binary, tf, self.timeout_ms, policy),
             None => run_binary_once_with_policy(binary, wire, self.timeout_ms, policy),
         }
+    }
+
+    /// Peak memory of one side of a duel on the exact corpus.
+    pub(crate) fn peak_memory_kb(&self, binary: &Path, language: Option<Language>) -> Option<u64> {
+        let policy = language.map_or(self.baseline_policy, RunPolicy::for_gate2);
+        let input = self.shared_gate1_in.as_ref()?;
+        measure_peak_rss_kb(binary, input, self.timeout_ms, policy)
+    }
+
+    pub(crate) fn heap_requests(&self, binary: &Path, language: Language) -> Option<u64> {
+        count_heap_requests(
+            binary,
+            language,
+            self.shared_gate1_in.as_ref()?,
+            self.timeout_ms,
+        )
     }
 
     pub(crate) fn expected_bench_digest(&self) -> &str {

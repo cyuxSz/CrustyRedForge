@@ -16,6 +16,11 @@
 - Inside bubblewrap, a fork probe controls whether a 512-task limit applies.
 - `clean` and MCP check workspace ownership before removing builds, including `g25_*` directories. A folder that already held files is never marked as ours.
 - `setup blood` installs Blood 0.0.24.
+- Memory and counters come from lines with a random tag, so a candidate cannot print its own, and both kinds of cores are added on hybrid processors.
+- Duels time the requested scale when it fits, measure memory three times on each side and report both absolute times.
+- With eight or more user examples, one of every four is kept for the duel.
+- When several candidates compete, the best repeats its duel on other inputs before it wins.
+- `sweep` tries one build option at a time and then combines the ones that win alone. The profiles are now `target_cpu_native`, `lto_fat`, `panic_abort`, `pgo` and `combined`.
 - Misspelled options are refused with the valid values, and `--entry` accepts Windows drive letters.
 - `evaluate` exits with an error when the candidate fails, and so does any report that cannot be written.
 - An evolution says how it ended: improved, no improvement, output language not met or cancelled. The original is never exported as a champion.

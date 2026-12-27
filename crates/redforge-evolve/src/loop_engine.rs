@@ -12,7 +12,7 @@ use redforge_core::compiler::{
 pub use redforge_core::contract::SecurityProfile;
 use redforge_core::contract::{Backend, CandidateProposal, Language, validate_repair_identity};
 use redforge_core::corpus::{Corpus, CorpusConfig};
-use redforge_core::duel::{Duel, DuelGround, Verdict, proven_score};
+use redforge_core::duel::{Duel, DuelDetails, DuelGround, Verdict, proven_score, with_duel_memory};
 use redforge_core::oracle::{
     BaselineOracle, EvalReport, Gate1Result, ScoreWeights, Telemetry, sha256_hex,
 };
@@ -167,6 +167,9 @@ pub struct LoopOutcome {
     /// Missing when there is no champion.
     #[serde(default)]
     pub confirmation: Option<Duel>,
+    /// Times, memory and scale behind that confirmation.
+    #[serde(default)]
+    pub confirmation_details: Option<DuelDetails>,
     /// Finalists that did not hold up in their duel, and why.
     #[serde(default)]
     pub discarded_finalists: Vec<String>,
@@ -323,7 +326,7 @@ where
     }
     ai_cfg.validate_generation()?;
     let _lock = redforge_core::compiler::lock_workspace(&cfg.workspace_dir)?;
-    let corpus = Corpus::generate(&cfg.corpus)?;
+    let corpus = Corpus::for_search(&cfg.corpus)?;
     outcome.toolchain = ToolchainStatus::detect();
     if is_cancelled() {
         return finish(outcome);
@@ -1072,8 +1075,28 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
 struct Confirmed<'a> {
     entry: &'a BeamEntry,
     duel: Duel,
+    details: Option<DuelDetails>,
     rank: f64,
     score: f64,
+}
+
+impl<'a> Confirmed<'a> {
+    fn new(
+        cfg: &LoopConfig,
+        baseline: &Telemetry,
+        entry: &'a BeamEntry,
+        telemetry: &Telemetry,
+        (duel, details): (Duel, DuelDetails),
+    ) -> Self {
+        let measured = with_duel_memory(baseline, telemetry, &details);
+        Self {
+            entry,
+            score: proven_score(baseline, &measured, &duel, &cfg.weights),
+            rank: finalist_rank(&cfg.weights, baseline, &measured, &duel),
+            duel,
+            details: Some(details),
+        }
+    }
 }
 
 impl LoopOutcome {
@@ -1090,6 +1113,7 @@ impl LoopOutcome {
             generations: Vec::new(),
             best_score: 0.0,
             confirmation: None,
+            confirmation_details: None,
             discarded_finalists: Vec::new(),
             best_language: cfg.baseline_language,
             best_source_path: None,
@@ -1117,6 +1141,7 @@ impl LoopOutcome {
         if let Some(best) = best {
             self.best_score = best.score;
             self.confirmation = Some(best.duel);
+            self.confirmation_details = best.details;
             self.best_language = best.entry.lang;
             self.best_source_path = best.entry.source_path.clone();
             self.best_source_code = Some(best.entry.code.clone());
@@ -1156,6 +1181,7 @@ fn duel_finalists<'a>(
         .target_lang()
         .is_some_and(|wanted| wanted != cfg.baseline_language);
     let mut ground = None;
+    let mut fought = 0;
     let mut results = Vec::new();
     for &finalist in finalists {
         if is_cancelled() {
@@ -1166,13 +1192,7 @@ fn duel_finalists<'a>(
         };
         let ground = match &mut ground {
             Some(ground) => ground,
-            empty => match DuelGround::prepare(
-                &oracle.binary_path,
-                cfg.baseline_language,
-                &cfg.corpus,
-                cfg.bench_runs,
-                cfg.timeout_ms,
-            ) {
+            empty => match prepare_ground(cfg, oracle) {
                 Ok(ready) => empty.insert(ready),
                 Err(_) if is_cancelled() => break,
                 Err(error) => return Err(error),
@@ -1181,7 +1201,7 @@ fn duel_finalists<'a>(
         if is_cancelled() {
             break;
         }
-        let result = ground.duel(
+        let result = ground.duel_with_details(
             &build.checked_bin,
             &build.release_bin,
             finalist.lang,
@@ -1189,56 +1209,138 @@ fn duel_finalists<'a>(
         );
         let label = finalist.lang.as_str();
         match result {
-            Ok(duel) => {
-                let score = proven_score(
-                    &oracle.baseline_telemetry,
-                    &build.telemetry,
-                    &duel,
-                    &cfg.weights,
-                );
-                if score <= 0.0 && !translation {
+            Ok(measured) => {
+                fought += 1;
+                let baseline = &oracle.baseline_telemetry;
+                let result = Confirmed::new(cfg, baseline, finalist, &build.telemetry, measured);
+                if result.score <= 0.0 && !translation {
+                    let duel = &result.duel;
                     discarded.push(format!("{label}: no gain beyond the noise ({duel})"));
                     continue;
                 }
-                if score > 0.0 && duel.verdict == Verdict::Faster {
-                    let base = oracle.baseline_telemetry.hw.peak_rss_kb;
-                    let rss = build.telemetry.hw.peak_rss_kb;
-                    let rss_pct = if base > 0 && rss > 0 {
-                        100.0 * (1.0 - rss as f64 / base as f64)
-                    } else {
-                        0.0
-                    };
-                    memory
-                        .record_verified_rule(
-                            &cfg.target_name,
-                            build.from_lang.as_str(),
-                            label,
-                            &build.strategy,
-                            &build.hypothesis,
-                            score,
-                            100.0 * (1.0 - 1.0 / duel.speedup.median),
-                            rss_pct,
-                        )
-                        .map_err(|e| e.to_string())?;
-                }
-                let rank = finalist_rank(
-                    &cfg.weights,
-                    &oracle.baseline_telemetry,
-                    &build.telemetry,
-                    &duel,
-                );
-                results.push(Confirmed {
-                    rank,
-                    entry: finalist,
-                    score,
-                    duel,
-                });
+                results.push(result);
             }
             Err(_) if is_cancelled() => break,
-            Err(reason) => discarded.push(format!("{label}: {reason}")),
+            Err(reason) => {
+                fought += 1;
+                discarded.push(format!("{label}: {reason}"));
+            }
         }
     }
+    results.sort_by(|a, b| b.rank.total_cmp(&a.rank));
+    if fought > 1 && !results.is_empty() && !is_cancelled() {
+        confirm_best(
+            cfg,
+            oracle,
+            &mut results,
+            translation,
+            &is_cancelled,
+            discarded,
+        )?;
+    }
+    for result in &results {
+        record_rule(cfg, oracle, memory, result)?;
+    }
+    if let (Some(ground), Some(best)) = (&ground, results.first_mut())
+        && !is_cancelled()
+        && let (Some(build), Some(details)) = (&best.entry.build, &mut best.details)
+    {
+        details.heap_requests = ground.heap_requests(&build.release_bin, best.entry.lang);
+    }
     Ok(results)
+}
+
+fn prepare_ground(cfg: &LoopConfig, oracle: &BaselineOracle) -> Result<DuelGround, String> {
+    DuelGround::prepare_scaled(
+        &oracle.binary_path,
+        cfg.baseline_language,
+        &cfg.corpus,
+        cfg.bench_runs,
+        cfg.timeout_ms,
+        cfg.bench_scale,
+    )
+}
+
+/// The best of several may have been lucky in its duel, so it repeats it on other inputs. When the
+/// gain does not hold, the next one gets the chance.
+fn confirm_best(
+    cfg: &LoopConfig,
+    oracle: &BaselineOracle,
+    results: &mut Vec<Confirmed<'_>>,
+    translation: bool,
+    is_cancelled: impl Fn() -> bool,
+    discarded: &mut Vec<String>,
+) -> Result<(), String> {
+    let ground = match prepare_ground(cfg, oracle) {
+        Ok(ground) => ground,
+        Err(_) if is_cancelled() => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    while let Some(best) = results.first_mut() {
+        let Some(build) = &best.entry.build else {
+            return Ok(());
+        };
+        let label = best.entry.lang.as_str();
+        let again = ground.duel_with_details(
+            &build.checked_bin,
+            &build.release_bin,
+            best.entry.lang,
+            !cfg.security_profile.allow_unsafe_rust(),
+        );
+        let reason = match again {
+            Err(_) if is_cancelled() => return Ok(()),
+            Err(reason) => reason,
+            Ok(measured) => {
+                let baseline = &oracle.baseline_telemetry;
+                let again = Confirmed::new(cfg, baseline, best.entry, &build.telemetry, measured);
+                if again.score > 0.0 || translation {
+                    // Keeps its place: the others were not measured again.
+                    *best = Confirmed {
+                        rank: best.rank,
+                        ..again
+                    };
+                    return Ok(());
+                }
+                format!("the gain did not repeat in a second duel ({})", again.duel)
+            }
+        };
+        discarded.push(format!("{label}: {reason}"));
+        results.remove(0);
+    }
+    Ok(())
+}
+
+fn record_rule(
+    cfg: &LoopConfig,
+    oracle: &BaselineOracle,
+    memory: &EvolutionaryMemory,
+    result: &Confirmed<'_>,
+) -> Result<(), String> {
+    let Some(build) = &result.entry.build else {
+        return Ok(());
+    };
+    if result.score <= 0.0 || result.duel.verdict != Verdict::Faster {
+        return Ok(());
+    }
+    let base = oracle.baseline_telemetry.hw.peak_rss_kb;
+    let rss = build.telemetry.hw.peak_rss_kb;
+    let rss_pct = if base > 0 && rss > 0 {
+        100.0 * (1.0 - rss as f64 / base as f64)
+    } else {
+        0.0
+    };
+    memory
+        .record_verified_rule(
+            &cfg.target_name,
+            build.from_lang.as_str(),
+            result.entry.lang.as_str(),
+            &build.strategy,
+            &build.hypothesis,
+            result.score,
+            100.0 * (1.0 - 1.0 / result.duel.speedup.median),
+            rss_pct,
+        )
+        .map_err(|e| e.to_string())
 }
 
 pub fn save_outcome_json(outcome: &LoopOutcome, out_path: &Path) -> Result<(), String> {
@@ -1258,6 +1360,7 @@ mod tests {
         let confirmed = |entry, score| Confirmed {
             entry,
             duel: duel(1.1, 1.2),
+            details: None,
             rank: score,
             score,
         };
@@ -1274,6 +1377,7 @@ mod tests {
                 generations: Vec::new(),
                 best_score: 0.,
                 confirmation: None,
+                confirmation_details: None,
                 discarded_finalists: Vec::new(),
                 best_language: Language::Rust,
                 best_source_path: None,

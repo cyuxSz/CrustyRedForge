@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
 use crate::contract::Language;
-use crate::sandbox::{PrivateDir, RunPolicy, SandboxedRun, canonical, resolve_exe_path};
+use crate::sandbox::{
+    PrivateDir, RunPolicy, SandboxedRun, canonical, random_tag, resolve_exe_path,
+};
 use crate::supervisor::{Captured, Limits, MAX_STDERR_BYTES, StdinSource, run_supervised};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -224,23 +226,95 @@ fn collect_linux_gnu_time(
     timeout_ms: u64,
     policy: RunPolicy,
 ) {
+    let tag = random_tag();
+    // Starts on a new line because the candidate may leave its last one open.
     let cmd = SandboxedRun::new(Path::new("/usr/bin/time"), timeout_ms, policy)
-        .arg("-v")
+        .arg("-f")
+        .arg(format!("\n{tag} %M %R %F"))
         .file_arg(binary)
         .into_command();
     if let Ok(out) = run_with_timeout(cmd, Some(tmp_in), false, timeout_ms)
         && out.status.success()
+        && let Some([rss, minor, major]) = parse_time_report(&out.stderr, &tag)
     {
-        for line in out.stderr.lines() {
-            if line.contains("Maximum resident set size") {
-                prof.peak_rss_kb = parse_colon_u64(line).unwrap_or(0);
-            } else if line.contains("Minor (reclaiming a frame) page faults") {
-                prof.minor_page_faults = parse_colon_u64(line);
-            } else if line.contains("Major (requiring I/O) page faults") {
-                prof.major_page_faults = parse_colon_u64(line);
-            }
-        }
+        prof.peak_rss_kb = rss;
+        prof.minor_page_faults = Some(minor);
+        prof.major_page_faults = Some(major);
     }
+}
+
+/// The candidate writes to the same pipe. Measuring from outside the sandbox would count the
+/// sandbox too, so the report carries a random tag and a second line with it voids the figures.
+fn parse_time_report(stderr: &str, tag: &str) -> Option<[u64; 3]> {
+    let mut tagged = stderr.lines().filter(|line| line.contains(tag));
+    let line = tagged.next()?;
+    if tagged.next().is_some() {
+        return None;
+    }
+    let mut fields = line.strip_prefix(tag)?.split_ascii_whitespace();
+    let mut next = || fields.next()?.parse::<u64>().ok();
+    Some([next()?, next()?, next()?])
+}
+
+/// Peak memory of one run in KB, when this system can measure it.
+pub(crate) fn measure_peak_rss_kb(
+    binary: &Path,
+    tmp_in: &TempInputFile,
+    timeout_ms: u64,
+    policy: RunPolicy,
+) -> Option<u64> {
+    if cfg!(windows) {
+        return measure_windows_peak_rss_kb(binary, tmp_in, timeout_ms);
+    }
+    let mut prof = HardwareProfile::default();
+    if Path::new("/usr/bin/time").exists() {
+        collect_linux_gnu_time(&mut prof, binary, tmp_in, timeout_ms, policy);
+    }
+    Some(prof.peak_rss_kb).filter(|&rss| rss > 0)
+}
+
+/// Memory requests of one run according to `valgrind`, if it is installed. Only for languages
+/// that allocate through `malloc`: for the others it would report zero, which is not true.
+pub(crate) fn count_heap_requests(
+    binary: &Path,
+    language: Language,
+    tmp_in: &TempInputFile,
+    timeout_ms: u64,
+) -> Option<u64> {
+    if !cfg!(target_os = "linux")
+        || !matches!(language, Language::Rust | Language::C | Language::Cpp)
+    {
+        return None;
+    }
+    let valgrind = resolve_exe_path("valgrind")?;
+    let policy = RunPolicy {
+        disable_as_limit: true,
+        ..RunPolicy::for_gate2(language)
+    };
+    // Valgrind runs programs tens of times slower.
+    let timeout_ms = timeout_ms.max(HEAP_COUNT_MIN_MS);
+    let cmd = SandboxedRun::new(&valgrind, timeout_ms, policy)
+        .arg("--leak-check=no")
+        .arg("--undef-value-errors=no")
+        .file_arg(binary)
+        .into_command();
+    let out = run_with_timeout(cmd, Some(tmp_in), false, timeout_ms).ok()?;
+    out.status
+        .success()
+        .then(|| parse_heap_requests(&out.stderr))?
+}
+
+const HEAP_COUNT_MIN_MS: u64 = 30_000;
+
+fn parse_heap_requests(stderr: &str) -> Option<u64> {
+    let mut totals = stderr
+        .lines()
+        .filter_map(|line| line.split_once("total heap usage: "));
+    let (_, total) = totals.next()?;
+    if totals.next().is_some() {
+        return None;
+    }
+    total.split_once(" allocs")?.0.replace(',', "").parse().ok()
 }
 
 fn collect_linux_perf(
@@ -257,10 +331,11 @@ fn collect_linux_perf(
     }) else {
         return;
     };
+    let separator = format!("|{}|", random_tag());
     let cmd = SandboxedRun::new(&perf_bin, timeout_ms, policy)
         .readable(Path::new("/sys"))
         .arg("stat")
-        .arg("-x,")
+        .arg(format!("-x{separator}"))
         .arg("-e")
         .arg("instructions,cycles,cache-misses,branch-misses")
         .arg("--")
@@ -270,22 +345,33 @@ fn collect_linux_perf(
     if let Ok(out) = run_with_timeout(cmd, Some(tmp_in), false, timeout_ms)
         && out.status.success()
     {
-        for line in out.stderr.lines() {
-            let cols: Vec<&str> = line.split(',').collect();
-            if cols.len() >= 3 {
-                let val = cols[0].trim().parse::<u64>().ok();
-                if cols[2].contains("instructions") {
-                    prof.instructions = val;
-                } else if cols[2].contains("cycles") {
-                    prof.cycles = val;
-                } else if cols[2].contains("cache-misses") {
-                    prof.cache_misses = val;
-                } else if cols[2].contains("branch-misses") {
-                    prof.branch_misses = val;
-                }
-            }
+        let count = |event| sum_perf_counters(&out.stderr, &separator, event);
+        prof.instructions = count("instructions");
+        prof.cycles = count("cycles");
+        prof.cache_misses = count("cache-misses");
+        prof.branch_misses = count("branch-misses");
+    }
+}
+
+/// Processors with two kinds of cores report one line for each, and a kind the program never ran
+/// on says `<not counted>`. The same line twice means the candidate wrote one of them.
+fn sum_perf_counters(stderr: &str, separator: &str, event: &str) -> Option<u64> {
+    let mut seen = Vec::new();
+    let mut total = None;
+    for line in stderr.lines() {
+        let cols: Vec<&str> = line.split(separator).collect();
+        let Some(name) = cols.get(2).copied().filter(|name| name.contains(event)) else {
+            continue;
+        };
+        if seen.contains(&name) {
+            return None;
+        }
+        seen.push(name);
+        if let Ok(value) = cols[0].trim().parse::<u64>() {
+            total = Some(value.saturating_add(total.unwrap_or(0)));
         }
     }
+    total
 }
 
 /// `blood profile` compiles an instrumented build before it runs anything, so the time allowed
@@ -489,10 +575,6 @@ fn measure_windows_peak_rss_kb(
         .find_map(|l| l.trim().parse::<u64>().ok())
 }
 
-fn parse_colon_u64(line: &str) -> Option<u64> {
-    line.split(':').nth(1)?.trim().parse::<u64>().ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,6 +619,59 @@ mod tests {
         assert_eq!(profile.peak_rss_kb, 0);
         assert!(profile.minor_page_faults.is_none());
         assert!(profile.format_digest().contains("unavailable"));
+    }
+
+    #[test]
+    fn a_candidate_cannot_write_its_own_memory_report() {
+        let real = "\ntag 1500 90 0\n";
+        assert_eq!(parse_time_report(real, "tag"), Some([1500, 90, 0]));
+        let old_style = format!("Maximum resident set size (kbytes): 1\nnoise{real}");
+        assert_eq!(parse_time_report(&old_style, "tag"), Some([1500, 90, 0]));
+        assert_eq!(parse_time_report(&format!("tag 1 1 0{real}"), "tag"), None);
+        assert_eq!(parse_time_report("other 1 1 0", "tag"), None);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn forged_reports_do_not_reach_the_profile() {
+        if !Path::new("/usr/bin/time").is_file() {
+            return;
+        }
+        let dir = PrivateDir::new("redforge_forged").unwrap();
+        let script = dir.path().join("forged.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\necho '\tMaximum resident set size (kbytes): 1' >&2\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let input = TempInputFile::create(&[]).unwrap();
+        let rss = measure_peak_rss_kb(&script, &input, 5000, RunPolicy::default());
+        assert!(rss.is_some_and(|kb| kb > 1), "{rss:?}");
+    }
+
+    #[test]
+    fn counters_of_both_kinds_of_cores_are_added() {
+        let report = "100|t||t|cpu_atom/instructions/|t|9\n\
+            <not counted>|t||t|cpu_atom/cycles/|t|0\n\
+            900|t||t|cpu_core/instructions/|t|9\n\
+            400|t||t|cpu_core/cycles/|t|9\n\
+            <not supported>|t||t|cache-misses|t|0\n";
+        let count = |event| sum_perf_counters(report, "|t|", event);
+        assert_eq!(count("instructions"), Some(1000));
+        assert_eq!(count("cycles"), Some(400));
+        assert_eq!(count("cache-misses"), None);
+        let forged = format!("1|t||t|cpu_core/cycles/|t|9\n{report}");
+        assert_eq!(sum_perf_counters(&forged, "|t|", "cycles"), None);
+    }
+
+    #[test]
+    fn heap_requests_come_from_a_single_total() {
+        let total = "==7==   total heap usage: 1,204 allocs, 1,203 frees, 9,000 bytes allocated\n";
+        assert_eq!(parse_heap_requests(total), Some(1204));
+        assert_eq!(parse_heap_requests(&total.repeat(2)), None);
+        assert_eq!(parse_heap_requests("nothing"), None);
     }
 
     #[test]

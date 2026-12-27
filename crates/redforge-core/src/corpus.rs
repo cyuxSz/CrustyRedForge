@@ -90,6 +90,18 @@ pub struct Corpus {
     property_start: usize,
     excluded: HashSet<[u8; 32]>,
     fuzz_start: usize,
+    /// User examples in a duel that the search never saw.
+    pub(crate) held_out: usize,
+}
+
+/// Fewer user examples than this are used on both sides.
+const MIN_EXAMPLES_TO_SPLIT: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Examples {
+    All,
+    Search,
+    Duel,
 }
 
 impl Corpus {
@@ -103,6 +115,7 @@ impl Corpus {
             property_start: count,
             excluded: HashSet::new(),
             fuzz_start: count,
+            held_out: 0,
         }
     }
 
@@ -110,6 +123,16 @@ impl Corpus {
     /// optional domain-specific seed files from `custom_corpus_dir`, and optional `CorpusProfile`
     /// security/stress probes.
     pub fn generate(cfg: &CorpusConfig) -> Result<Self, String> {
+        Self::generate_with(cfg, Examples::All)
+    }
+
+    /// Like [`Self::generate`], without the user examples a duel keeps for itself: one of every
+    /// four when there are enough. Whatever wins here must still pass a duel.
+    pub fn for_search(cfg: &CorpusConfig) -> Result<Self, String> {
+        Self::generate_with(cfg, Examples::Search)
+    }
+
+    fn generate_with(cfg: &CorpusConfig, examples: Examples) -> Result<Self, String> {
         let mut rng = SplitMix64::new(cfg.seed);
         let mut frames = if let Some(dir) = &cfg.custom_corpus_dir {
             let frames = load_custom_frames(dir)?;
@@ -124,6 +147,15 @@ impl Corpus {
         };
         let mut seen = HashSet::new();
         frames.retain(|f| seen.insert(frame_key(f)));
+        let split = examples != Examples::All && frames.len() >= MIN_EXAMPLES_TO_SPLIT;
+        if split {
+            let mut index = 0;
+            frames.retain(|_| {
+                index += 1;
+                (index % 4 == 0) == (examples == Examples::Duel)
+            });
+            seen = frames.iter().map(|f| frame_key(f)).collect();
+        }
         let custom_count = frames.len();
 
         // 1. Optional adversarial security & stress probes (Unicode/bidi/ANSI, paths, sparse huge IDs)
@@ -250,6 +282,11 @@ impl Corpus {
             excluded: HashSet::new(),
             property_start,
             fuzz_start,
+            held_out: if split && examples == Examples::Duel {
+                custom_count
+            } else {
+                0
+            },
         })
     }
 
@@ -278,11 +315,14 @@ impl Corpus {
     }
 
     pub(crate) fn for_duel(cfg: &CorpusConfig, seed: u64) -> Result<Self, String> {
-        let search = Self::generate(cfg)?;
-        let mut duel = Self::generate(&CorpusConfig {
-            seed,
-            ..cfg.clone()
-        })?;
+        let search = Self::for_search(cfg)?;
+        let mut duel = Self::generate_with(
+            &CorpusConfig {
+                seed,
+                ..cfg.clone()
+            },
+            Examples::Duel,
+        )?;
         duel.excluded
             .extend(search.frames.iter().map(|f| frame_key(f)));
         if let Some(fallback) = search.without_boundaries() {
@@ -595,6 +635,31 @@ pub(crate) fn shrink_chunks<T: Copy>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quarter_of_the_examples_waits_for_the_duel() {
+        let dir = crate::sandbox::PrivateDir::new("redforge_split").unwrap();
+        let example = |i: usize| format!("example number {i}").into_bytes();
+        let cfg = CorpusConfig {
+            custom_corpus_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        for i in 0..7 {
+            fs::write(dir.path().join(i.to_string()), example(i)).unwrap();
+        }
+        assert_eq!(Corpus::for_search(&cfg).unwrap().custom_count, 7);
+        assert_eq!(Corpus::for_duel(&cfg, 9).unwrap().held_out, 0);
+        fs::write(dir.path().join("7"), example(7)).unwrap();
+        let search = Corpus::for_search(&cfg).unwrap();
+        let duel = Corpus::for_duel(&cfg, 9).unwrap();
+        assert_eq!((search.custom_count, duel.held_out), (6, 2));
+        for i in 0..8 {
+            let kept = i == 3 || i == 7;
+            assert_eq!(search.frames.contains(&example(i)), !kept);
+            assert_eq!(duel.frames.contains(&example(i)), kept);
+        }
+        assert_eq!(Corpus::generate(&cfg).unwrap().custom_count, 8);
+    }
 
     #[test]
     fn boundaries_fit_the_budget_and_duels_are_disjoint() {
