@@ -3,14 +3,16 @@
 //! Isolation for candidate binaries: every run of untrusted code is built here, whether it is a
 //! verification, a benchmark, a hardware profile or a PGO training run.
 //!
-//! On Linux a candidate gets `bwrap` (read-only filesystem, no network, its own process tree,
-//! empty environment) and `prlimit` (CPU time and memory). When `bwrap` is missing or cannot
+//! On Linux a candidate gets `bwrap` (no network, its own process tree, empty environment, and a
+//! read-only filesystem that holds the system libraries, the candidate and nothing else) and
+//! `prlimit` (CPU time and memory). When `bwrap` is missing or cannot
 //! start, [`sandbox_status`] says so instead of falling back silently.
 
 use crate::contract::Language;
 use crate::supervisor::DEFAULT_MAX_STDOUT_BYTES;
 use crate::supervisor::{Limits, StdinSource, run_supervised};
 use std::ffi::{OsStr, OsString};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -24,18 +26,99 @@ const UBSAN_OPTIONS: &str = "halt_on_error=1:print_stacktrace=1";
 const WRITABLE_FILE_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
 
 const BWRAP_BASE_ARGS: [&str; 11] = [
-    "--ro-bind",
-    "/",
-    "/",
     "--dev",
     "/dev",
     "--unshare-pid",
     "--proc",
     "/proc",
     "--unshare-net",
+    "--unshare-ipc",
     "--clearenv",
     "--die-with-parent",
+    "--chdir",
+    "/",
 ];
+
+/// The part of the host every candidate can read: programs, shared libraries and what the dynamic
+/// loader needs to find them. Homes, workspaces, `/etc` and temporary files are not in it.
+const SYSTEM_PATHS: [&str; 11] = [
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/etc/ld.so.cache",
+    "/etc/alternatives",
+    "/nix/store",
+    "/gnu/store",
+    "/home/linuxbrew/.linuxbrew",
+];
+
+/// Arguments that make `path` readable at the same place inside the sandbox, if it exists.
+fn read_only(path: &Path) -> [OsString; 3] {
+    ["--ro-bind-try".into(), path.into(), path.into()]
+}
+
+/// The root starts as an empty directory in memory, so what is not mounted does not exist.
+/// Making it read-only comes last, once every mount point has been created.
+fn bwrap_args(readable: &[PathBuf], writable: &[&Path]) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
+    for path in SYSTEM_PATHS {
+        args.extend(read_only(Path::new(path)));
+    }
+    args.extend(BWRAP_BASE_ARGS.iter().map(OsString::from));
+    for path in readable {
+        args.extend(read_only(path));
+    }
+    for dir in writable {
+        args.extend(["--bind".into(), dir.into(), dir.into()]);
+    }
+    args.extend(["--remount-ro".into(), "/".into()]);
+    args
+}
+
+/// `path` without links. Windows answers with a `\\?\` prefix that compilers and `cmd` reject as a
+/// working directory, so it is taken off.
+pub(crate) fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+    let full = path.canonicalize()?;
+    Ok(match full.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(plain) if plain.as_bytes().get(1) == Some(&b':') => PathBuf::from(plain),
+        _ => full,
+    })
+}
+
+/// New directory inside the shared temporary one that other users cannot guess or enter, removed
+/// when this value is dropped.
+pub struct PrivateDir(PathBuf);
+
+impl PrivateDir {
+    pub fn new(prefix: &str) -> std::io::Result<Self> {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u32(std::process::id());
+        let dir = std::env::temp_dir().join(format!("{prefix}_{:016x}", hasher.finish()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&dir)?;
+        canonical(&dir).map(Self)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Commands run from `/` inside the sandbox, so every path has to be absolute.
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
 
 /// Execution policy for untrusted candidate binaries.
 #[derive(Debug, Clone, Copy)]
@@ -114,7 +197,7 @@ pub fn resolve_exe_path(name: &str) -> Option<PathBuf> {
 }
 
 /// Runs `/bin/true` under the wrapper: being installed does not mean it is allowed to work.
-fn probe(wrapper: &Path, args: &[&str]) -> Result<(), String> {
+fn probe(wrapper: &Path, args: &[OsString]) -> Result<(), String> {
     match Command::new(wrapper)
         .args(args)
         .args(["--", "/bin/true"])
@@ -148,10 +231,10 @@ fn detect() -> Sandbox {
             },
         };
     }
-    let prlimit = resolve_exe_path("prlimit").filter(|p| probe(p, &["--cpu=5"]).is_ok());
+    let prlimit = resolve_exe_path("prlimit").filter(|p| probe(p, &["--cpu=5".into()]).is_ok());
     let (bwrap, problem) = match resolve_exe_path("bwrap") {
         None => (None, Some("bubblewrap is not installed".to_string())),
-        Some(path) => match probe(&path, &BWRAP_BASE_ARGS) {
+        Some(path) => match probe(&path, &bwrap_args(&[], &[])) {
             Ok(()) => (Some(path), None),
             Err(why) => (
                 None,
@@ -193,15 +276,18 @@ pub fn sandbox_status() -> &'static SandboxStatus {
 
 /// Runs `program` with `args` under the same isolation and limits as every candidate. For modules
 /// whose language needs an interpreter; a program that exits with an error is an `Err`.
+/// `readable` lists the files the program needs besides itself and the system libraries.
 pub fn run_isolated(
     program: &Path,
     args: &[OsString],
+    readable: &[&Path],
     stdin: Vec<u8>,
     timeout_ms: u64,
     policy: RunPolicy,
 ) -> Result<Vec<u8>, String> {
     let mut run = SandboxedRun::new(program, timeout_ms, policy);
     run.args = args.to_vec();
+    run.readable.extend(readable.iter().map(|p| absolute(p)));
     let limits = Limits {
         max_stdout_bytes: policy.max_stdout_bytes,
         ..Limits::with_timeout(timeout_ms)
@@ -217,22 +303,28 @@ pub fn run_isolated(
 /// A command line to run isolated. `program` may be a tool that runs the candidate for us
 /// (`/usr/bin/time`, `perf`): the tool goes inside the sandbox together with the candidate.
 pub(crate) struct SandboxedRun<'a> {
-    program: &'a Path,
+    program: PathBuf,
     args: Vec<OsString>,
     timeout_ms: u64,
     policy: RunPolicy,
+    /// Paths outside [`SYSTEM_PATHS`] the run may read; the program is always one of them.
+    readable: Vec<PathBuf>,
     writable_dir: Option<&'a Path>,
+    work_dir: Option<&'a Path>,
     extra_env: Vec<(&'static str, OsString)>,
 }
 
 impl<'a> SandboxedRun<'a> {
-    pub(crate) fn new(program: &'a Path, timeout_ms: u64, policy: RunPolicy) -> Self {
+    pub(crate) fn new(program: &Path, timeout_ms: u64, policy: RunPolicy) -> Self {
+        let program = absolute(program);
         Self {
+            readable: vec![program.clone()],
             program,
             args: Vec::new(),
             timeout_ms,
             policy,
             writable_dir: None,
+            work_dir: None,
             extra_env: Vec::new(),
         }
     }
@@ -242,9 +334,27 @@ impl<'a> SandboxedRun<'a> {
         self
     }
 
+    /// Lets the run read `path`, a file or a whole directory.
+    pub(crate) fn readable(mut self, path: &Path) -> Self {
+        self.readable.push(absolute(path));
+        self
+    }
+
+    /// Passes a file as an argument and lets the run read it.
+    pub(crate) fn file_arg(self, path: &Path) -> Self {
+        let path = absolute(path);
+        self.readable(&path).arg(path)
+    }
+
     /// Opens one directory for writing; the rest of the filesystem stays read-only.
     pub(crate) fn writable_dir(mut self, dir: &'a Path) -> Self {
         self.writable_dir = Some(dir);
+        self
+    }
+
+    /// Directory the program starts in. It must be readable or writable for the run.
+    pub(crate) fn current_dir(mut self, dir: &'a Path) -> Self {
+        self.work_dir = Some(dir);
         self
     }
 
@@ -253,7 +363,7 @@ impl<'a> SandboxedRun<'a> {
         self
     }
 
-    pub(crate) fn into_command(self) -> Command {
+    pub(crate) fn into_command(mut self) -> Command {
         let mut env: Vec<(&str, OsString)> = vec![
             ("LC_ALL", "C".into()),
             ("LANG", "C".into()),
@@ -269,9 +379,10 @@ impl<'a> SandboxedRun<'a> {
         let mut argv: Vec<OsString> = Vec::new();
         if let Some(bwrap) = &sandbox.bwrap {
             argv.push(bwrap.into());
-            argv.extend(BWRAP_BASE_ARGS.iter().map(OsString::from));
-            if let Some(dir) = self.writable_dir {
-                argv.extend(["--bind".into(), dir.into(), dir.into()]);
+            self.readable.extend(sandbox.prlimit.clone());
+            argv.extend(bwrap_args(&self.readable, self.writable_dir.as_slice()));
+            if let Some(dir) = self.work_dir {
+                argv.extend(["--chdir".into(), dir.into()]);
             }
             for (key, value) in &env {
                 argv.extend(["--setenv".into(), key.into(), value.clone()]);
@@ -298,6 +409,11 @@ impl<'a> SandboxedRun<'a> {
         let mut words = argv.into_iter();
         let mut cmd = Command::new(words.next().unwrap_or_default());
         cmd.args(words);
+        if let Some(dir) = self.work_dir
+            && sandbox.bwrap.is_none()
+        {
+            cmd.current_dir(dir);
+        }
         // The candidate must NEVER inherit host secrets (`REDFORGE_API_KEY`, `GH_TOKEN`, cloud
         // credentials, `HOME`), also when there is no bwrap to clear the environment.
         cmd.env_clear().envs(env);

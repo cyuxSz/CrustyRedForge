@@ -424,6 +424,57 @@ fn neither_a_run_nor_a_profile_can_write_to_the_host() {
 }
 
 #[test]
+fn a_run_sees_the_system_and_itself_and_nothing_else() {
+    if !sandbox_status().label.starts_with("bwrap") {
+        return;
+    }
+    let tc = ToolchainStatus::detect();
+    if !tc.clang_available && !tc.gcc_available {
+        return;
+    }
+    let dir = TempDir::new("visible");
+    let private = dir.0.join("private.txt");
+    std::fs::write(&private, "x").expect("write");
+    let home = std::env::var("HOME").expect("HOME");
+    let paths = [
+        private.display().to_string(),
+        dir.0.display().to_string(),
+        home,
+        "/etc/passwd".into(),
+        "/tmp".into(),
+    ];
+    let checks: String = paths
+        .iter()
+        .map(|p| format!("if (access(\"{p}\", R_OK) == 0) puts(\"{p}\");\n"))
+        .collect();
+    // The directory of the binary exists as a mount point, so listing it must show only the binary.
+    let source = format!(
+        r#"#include <dirent.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {{
+{checks}
+    char dir[4096]; strncpy(dir, argv[0], sizeof dir - 1); *strrchr(dir, '/') = 0;
+    DIR *d = opendir(dir); struct dirent *e;
+    while (d && (e = readdir(d))) if (e->d_name[0] != '.' && !strstr(argv[0], e->d_name)) puts(e->d_name);
+    FILE *f = fopen("/new", "w"); if (f) puts("the root can be written");
+    return argc - 1;
+}}
+"#
+    );
+    let art = compile(&dir.0, "looker", Language::C, &source, &tc, true);
+    let out = run_binary_once(&art.binary_path, b"", 10_000).expect("run");
+    let mount_points = [dir.0.display().to_string(), "/tmp".into()];
+    let seen: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| !mount_points.iter().any(|m| m == line))
+        .map(str::to_string)
+        .collect();
+    assert!(seen.is_empty(), "the candidate could read {seen:?}");
+}
+
+#[test]
 fn an_ordinary_run_is_unaffected_by_the_limits() {
     let Some(bench) = EchoBench::new("ordinary") else {
         return;

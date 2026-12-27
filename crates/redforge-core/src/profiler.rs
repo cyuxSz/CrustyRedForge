@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::contract::Language;
-use crate::sandbox::{RunPolicy, SandboxedRun};
+use crate::sandbox::{PrivateDir, RunPolicy, SandboxedRun, canonical, resolve_exe_path};
 use crate::supervisor::{Captured, Limits, MAX_STDERR_BYTES, StdinSource, run_supervised};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -212,7 +212,7 @@ fn collect_linux_gnu_time(
 ) {
     let cmd = SandboxedRun::new(Path::new("/usr/bin/time"), timeout_ms, policy)
         .arg("-v")
-        .arg(binary)
+        .file_arg(binary)
         .into_command();
     if let Ok(out) = run_with_timeout(cmd, Some(tmp_in), false, timeout_ms) {
         for line in out.stderr.lines() {
@@ -242,12 +242,13 @@ fn collect_linux_perf(
         return;
     };
     let cmd = SandboxedRun::new(&perf_bin, timeout_ms, policy)
+        .readable(Path::new("/sys"))
         .arg("stat")
         .arg("-x,")
         .arg("-e")
         .arg("instructions,cycles,cache-misses,branch-misses")
         .arg("--")
-        .arg(binary)
+        .file_arg(binary)
         .into_command();
 
     if let Ok(out) = run_with_timeout(cmd, Some(tmp_in), false, timeout_ms)
@@ -289,32 +290,66 @@ fn read_blood_package_entry(work_dir: &Path) -> Option<String> {
     None
 }
 
-/// Runs `blood profile <ENTRY>` in the candidate package dir (falling back to `--bin`)
-/// with scoped `BLOOD_CACHE_DIR` and stripped secrets, extracting static traps, runtime allocs,
-/// and live heap stats. Surfaces explicit diagnostics on error instead of silently hiding failures.
+/// Copy of a package for `blood profile`, with its own compiler cache. The profiler builds and runs
+/// the candidate, so neither the verified package nor the shared cache can be within its reach.
+fn copy_blood_package(work_dir: &Path) -> std::io::Result<PrivateDir> {
+    let copy = PrivateDir::new("redforge_blood_profile")?;
+    for dir in ["package/src", "cache", "tmp"] {
+        fs::create_dir_all(copy.path().join(dir))?;
+    }
+    for file in ["package.blood", "src/main.blood"] {
+        let from = work_dir.join(file);
+        if from.is_file() {
+            fs::copy(from, copy.path().join("package").join(file))?;
+        }
+    }
+    Ok(copy)
+}
+
+/// Runs `blood profile <ENTRY>` on a copy of the candidate package (falling back to `--bin`) under
+/// the same isolation as every other run, extracting static traps, runtime allocs, and live heap
+/// stats. Surfaces explicit diagnostics on error instead of silently hiding failures.
 fn collect_blood_profile_summary(
     work_dir: &Path,
     binary: &Path,
     tmp_in: &TempInputFile,
     timeout_ms: u64,
 ) -> Option<String> {
-    let blood_cache_dir = crate::compiler::resolve_blood_cache_dir(work_dir);
-    let mut cmd = Command::new("blood");
-    cmd.current_dir(work_dir)
+    let blood = resolve_exe_path(if cfg!(windows) { "blood.exe" } else { "blood" })?;
+    // `~/.blood/bin/blood` is a link: the compiler needs the directory it points into.
+    let toolchain = canonical(&blood).unwrap_or(blood);
+    let copy = match copy_blood_package(work_dir) {
+        Ok(copy) => copy,
+        Err(e) => return Some(format!("blood profile error: copying the package: {e}")),
+    };
+    let (package, cache, tmp) = (
+        copy.path().join("package"),
+        copy.path().join("cache"),
+        copy.path().join("tmp"),
+    );
+    let timeout_ms = timeout_ms.max(BLOOD_PROFILE_MIN_MS);
+    let policy = RunPolicy {
+        disable_as_limit: true,
+        ..RunPolicy::default()
+    };
+    // The compiler works on several threads, so its processor time can exceed the clock.
+    let mut run = SandboxedRun::new(&toolchain, timeout_ms.saturating_mul(4), policy)
+        .readable(toolchain.parent().unwrap_or(&toolchain))
+        .writable_dir(copy.path())
+        .current_dir(&package)
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("HOME", copy.path())
+        .env("TMPDIR", &tmp)
         .env("NO_COLOR", "1")
-        .env("BLOOD_CACHE_MAX_GB", "2");
-    if let Ok(cache_dir) = blood_cache_dir {
-        cmd.env("BLOOD_CACHE_DIR", cache_dir);
-    }
-    crate::compiler::strip_secret_env_vars(&mut cmd);
-
-    cmd.arg("--no-color").arg("profile");
-    if let Some(entry) = read_blood_package_entry(work_dir) {
-        cmd.arg(entry).arg("--release");
-    } else {
-        cmd.arg("--bin").arg(binary);
-    }
-    cmd.args([
+        .env("BLOOD_CACHE_DIR", &cache)
+        .env("BLOOD_CACHE_MAX_GB", "2")
+        .arg("--no-color")
+        .arg("profile");
+    run = match read_blood_package_entry(work_dir) {
+        Some(entry) => run.arg(entry).arg("--release"),
+        None => run.arg("--bin").file_arg(binary),
+    };
+    for arg in [
         "--alloc",
         "--heap-live",
         "--no-checksum",
@@ -322,14 +357,21 @@ fn collect_blood_profile_summary(
         "1",
         "--warmup",
         "0",
-    ]);
+    ] {
+        run = run.arg(arg);
+    }
+    let mut cmd = run.into_command();
+    if cfg!(windows) {
+        // Nothing isolates a run there, and the linker is found through the environment.
+        cmd.envs(std::env::vars_os().filter(|(key, _)| {
+            !["HOME", "TMPDIR", "NO_COLOR", "BLOOD_CACHE_DIR"]
+                .iter()
+                .any(|own| key.eq_ignore_ascii_case(own))
+        }));
+        crate::compiler::strip_secret_env_vars(&mut cmd);
+    }
 
-    let out = match run_with_timeout(
-        cmd,
-        Some(tmp_in),
-        true,
-        timeout_ms.max(BLOOD_PROFILE_MIN_MS),
-    ) {
+    let out = match run_with_timeout(cmd, Some(tmp_in), true, timeout_ms) {
         Ok(o) => o,
         Err(e) => return Some(format!("blood profile error: {e}")),
     };

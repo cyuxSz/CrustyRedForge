@@ -19,12 +19,10 @@ pub use source::Readability;
 
 use cases::Job;
 use redforge_core::duel::{Interval, Verdict, paired_speedup, verdict};
-use redforge_core::sandbox::{RunPolicy, resolve_exe_path, run_isolated};
+use redforge_core::sandbox::{PrivateDir, RunPolicy, resolve_exe_path, run_isolated};
 use serde::{Deserialize, Serialize};
-use std::collections::hash_map::RandomState;
 use std::ffi::OsString;
 use std::fs::OpenOptions;
-use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -133,35 +131,18 @@ impl Node {
     }
 }
 
-/// New directory in the shared temporary one that other users cannot guess or enter.
-fn private_dir() -> std::io::Result<PathBuf> {
-    let mut hasher = RandomState::new().build_hasher();
-    hasher.write_u32(std::process::id());
-    let dir = std::env::temp_dir().join(format!("redforge_js_{:016x}", hasher.finish()));
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(&dir)?;
-    dir.canonicalize()
-}
-
 /// Copies of the driver and the kernels, removed at the end.
 struct Lab {
-    dir: PathBuf,
+    dir: PrivateDir,
     node: Node,
     timeout_ms: u64,
-}
-
-impl Drop for Lab {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
 }
 
 impl Lab {
     fn open(timeout_ms: u64) -> Result<Self, String> {
         let node = Node::find()?;
-        let dir = private_dir().map_err(|e| format!("creating a private directory: {e}"))?;
+        let dir = PrivateDir::new("redforge_js")
+            .map_err(|e| format!("creating a private directory: {e}"))?;
         let lab = Self {
             dir,
             node,
@@ -172,7 +153,7 @@ impl Lab {
     }
 
     fn add(&self, name: &str, source: &str) -> Result<PathBuf, String> {
-        let path = self.dir.join(name);
+        let path = self.dir.path().join(name);
         // Fails on a file or a link that is already there instead of writing through it.
         OpenOptions::new()
             .write(true)
@@ -185,13 +166,14 @@ impl Lab {
 
     fn run(&self, kernel: &Path, job: &Job) -> Result<Vec<u8>, String> {
         let mut allow = OsString::from("--allow-fs-read=");
-        allow.push(&self.dir);
+        allow.push(self.dir.path());
+        let driver = self.dir.path().join("driver.mjs");
         let args = [
             "--permission".into(),
             allow,
             "--disallow-code-generation-from-strings".into(),
             "--expose-gc".into(),
-            self.dir.join("driver.mjs").into(),
+            driver.clone().into(),
             kernel.into(),
         ];
         let policy = RunPolicy {
@@ -199,7 +181,14 @@ impl Lab {
             ..RunPolicy::default()
         };
         let stdin = serde_json::to_vec(job).map_err(|e| e.to_string())?;
-        run_isolated(&self.node.program, &args, stdin, self.timeout_ms, policy)
+        run_isolated(
+            &self.node.program,
+            &args,
+            &[&driver, kernel],
+            stdin,
+            self.timeout_ms,
+            policy,
+        )
     }
 
     fn bench(&self, kernel: &Path, job: &Job) -> Result<Bench, String> {
@@ -507,6 +496,6 @@ mod tests {
         lab.add("one.mjs", "1").unwrap();
         assert!(lab.add("one.mjs", "2").is_err());
         assert!(lab.add("driver.mjs", "2").is_err());
-        assert_ne!(lab.dir, Lab::open(10_000).unwrap().dir);
+        assert_ne!(lab.dir.path(), Lab::open(10_000).unwrap().dir.path());
     }
 }
