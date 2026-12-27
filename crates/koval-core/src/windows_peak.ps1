@@ -1,5 +1,7 @@
 # Prints the peak working set of one run, in KB. The paths arrive in the environment, which the
 # measured program never sees.
+# Looking for a command reads every module installed, which can take longer than the measurement.
+$env:PSModulePath = "$PSHOME\Modules"
 $limit = [int]$env:KOVAL_PEAK_MS
 $clock = [System.Diagnostics.Stopwatch]::StartNew()
 function Get-TimeLeft { [math]::Max(0, $limit - $clock.ElapsedMilliseconds) }

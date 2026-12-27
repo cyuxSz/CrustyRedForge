@@ -206,7 +206,7 @@ pub(crate) fn collect_hardware_profile_with_file(
 
     if Path::new("/usr/bin/time").exists() {
         collect_linux_gnu_time(&mut prof, binary, tmp_in, timeout_ms, policy);
-    } else if cfg!(windows)
+    } else if windows_peak_works()
         && let Some(rss_kb) = measure_windows_peak_rss_kb(binary, tmp_in, timeout_ms)
     {
         prof.peak_rss_kb = rss_kb;
@@ -269,7 +269,10 @@ pub(crate) fn measure_peak_rss_kb(
     policy: RunPolicy,
 ) -> Option<u64> {
     if cfg!(windows) {
-        return measure_windows_peak_rss_kb(binary, tmp_in, timeout_ms);
+        // Where it cannot work, every run would wait for the whole limit.
+        return windows_peak_works()
+            .then(|| measure_windows_peak_rss_kb(binary, tmp_in, timeout_ms))
+            .flatten();
     }
     let mut prof = HardwareProfile::default();
     if Path::new("/usr/bin/time").exists() {
@@ -559,7 +562,7 @@ fn measure_windows_peak_rss_kb(
 
 fn peak_from_script(cmd: Command, timeout_ms: u64) -> Option<u64> {
     // The script keeps the limit of the program; the rest is for PowerShell to start.
-    let out = run_with_timeout(cmd, None, true, timeout_ms.saturating_add(15_000)).ok()?;
+    let out = run_with_timeout(cmd, None, true, timeout_ms.saturating_add(45_000)).ok()?;
     if !out.status.success() {
         return None;
     }
