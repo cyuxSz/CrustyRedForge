@@ -154,6 +154,23 @@ function outcome(value) {
   return value instanceof Thrown ? `throws ${value.kind}` : encode(value);
 }
 
+// Each variation comes from example i modulo the number of examples.
+function screen() {
+  const kind = (args) => {
+    const result = call(args);
+    return result instanceof Thrown ? result.kind : null;
+  };
+  const examples = resolve(job.cases.slice(0, job.originalCases)).map(kind);
+  const valid = [];
+  for (const group of [job.cases.slice(job.originalCases), job.warmUp, job.sample]) {
+    resolve(group).forEach((args, i) => {
+      const error = kind(args);
+      valid.push(error === null || error === examples[i % examples.length]);
+    });
+  }
+  return stringify(valid);
+}
+
 /** Edits the shared data the way a page would, to catch kernels that answer from a stale cache. */
 function editShared(value, position = 0) {
   if (Array.isArray(value)) {
@@ -197,21 +214,26 @@ function bench() {
   const sample = resolve(job.sample);
   const results = new Array(sample.length);
   let sink = 0;
-  const pass = (cases) => {
-    for (const args of cases) {
-      const r = call(args);
+  const firstErrors = new Array(original.length);
+  const warmErrors = new Array(warmUp.length);
+  const pass = (cases, errors, record) => {
+    for (let i = 0; i < cases.length; i += 1) {
+      const r = call(cases[i]);
+      const error = r instanceof Thrown ? r.kind : null;
+      if (record) errors[i] = error;
+      else if (error !== errors[i]) fail("inconsistent exception during warm-up");
       sink += typeof r === "string" || Array.isArray(r) ? r.length : 1;
     }
   };
 
   const firstStart = now();
-  pass(original);
+  pass(original, firstErrors, true);
   const firstMs = now() - firstStart;
 
   const warmStart = now();
   let passes = 0;
   while (passes < 3 || now() - warmStart < job.warmUpMs) {
-    pass(warmUp);
+    pass(warmUp, warmErrors, passes === 0);
     passes += 1;
   }
 
@@ -225,6 +247,7 @@ function bench() {
   checkBuiltIns();
 
   const hash = createHash("sha256");
+  hash.update(stringify([firstErrors, warmErrors]));
   for (const r of results) hash.update(`${outcome(r)}\n`);
   return `${stringify({
     load_ms: loadMs,
@@ -238,6 +261,6 @@ function bench() {
   })}\n`;
 }
 
-const output = job.mode === "bench" ? bench() : verify();
+const output = job.mode === "bench" ? bench() : job.mode === "screen" ? screen() : verify();
 checkBuiltIns();
 for (let rest = Buffer.from(output); rest.length > 0; ) rest = rest.subarray(writeSync(1, rest));

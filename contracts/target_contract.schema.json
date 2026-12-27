@@ -41,7 +41,8 @@
               "zig",
               "c",
               "cpp",
-              "rattle"
+              "rattle",
+              "go"
             ]
           },
           "backend": {
@@ -55,7 +56,8 @@
               "clang",
               "gcc",
               "rattle-proved",
-              "rattle-unproved"
+              "rattle-unproved",
+              "go"
             ]
           },
           "strategy": {
