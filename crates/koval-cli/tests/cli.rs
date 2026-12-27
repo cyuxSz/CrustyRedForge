@@ -219,8 +219,9 @@ fn two_builds_of_a_program_are_compared_with_their_own_files() {
         assert!(json["peak_memory_kb"]["candidate"]["median"].as_u64() > Some(0));
     }
 
-    // Nothing that small makes a program half its size.
-    let (ok, stdout, stderr) = run(&["--goal", "size", "--min-gain", "50"]);
+    // Nothing that small makes a program half its size. A busy machine must not give another reason.
+    let half = ["--goal", "size", "--min-gain", "50", "--max-slower", "1000"];
+    let (ok, stdout, stderr) = run(&half);
     assert!(!ok && stdout.contains("not enough"), "{stdout}{stderr}");
 
     let budget = |program: &str, options: &[&str]| {
