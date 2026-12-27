@@ -233,6 +233,8 @@ cargo run --release -p koval-cli -- clean --workdir .koval_tmp --keep-shared-cac
 cargo run --release -p koval-ui
 ```
 
+It prints a short summary. Add `--json` for the full result.
+
 ---
 
 ## MCP Server & AI Agents

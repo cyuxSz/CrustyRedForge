@@ -62,6 +62,7 @@ impl ToolchainStatus {
             rattle_version,
             go_version,
             perf_version,
+            windows_rss_fallback,
         ) = std::thread::scope(|s| {
             let blood = s.spawn(|| {
                 probe_version("blood", &["--no-color", "--version"])
@@ -75,6 +76,7 @@ impl ToolchainStatus {
             let rattle = s.spawn(|| probe_first_line(&rattle, &["--version"]));
             let go = s.spawn(|| probe_version("go", &["version"]));
             let perf = s.spawn(|| probe_version("perf", &["--version"]));
+            let peak = s.spawn(crate::profiler::windows_peak_works);
             let found = |probe: std::thread::ScopedJoinHandle<'_, Option<String>>| {
                 probe.join().unwrap_or_default()
             };
@@ -88,6 +90,7 @@ impl ToolchainStatus {
                 found(rattle),
                 found(go),
                 found(perf),
+                peak.join().unwrap_or_default(),
             )
         });
         let perf_available = perf_version.is_some();
@@ -113,7 +116,7 @@ impl ToolchainStatus {
             go_version,
             perf_available,
             gnu_time_available,
-            windows_rss_fallback: cfg!(windows),
+            windows_rss_fallback,
             sandbox: sandbox.label.into(),
             sandbox_warning: sandbox.warning.clone(),
         }
