@@ -1,0 +1,285 @@
+#![forbid(unsafe_code)]
+
+//! Remembers what a program needs today and tells when a later build needs more than the noise
+//! explains. Made for CI: the mark is a small file that lives with the code.
+
+use crate::duel::{Interval, MEMORY_ROUNDS, Spread, median_interval};
+use crate::oracle::sha256_hex;
+use crate::program::{Case, Prepared, change, program_path};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// Growth that is accepted when the caller says nothing, in percent.
+pub const DEFAULT_LARGER_PCT: f64 = 1.0;
+pub const DEFAULT_MORE_MEMORY_PCT: f64 = 5.0;
+/// Fewest runs whose interval holds the median 95% of the time.
+const MIN_ROUNDS: usize = 6;
+
+/// What a program needed when the mark was taken.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Mark {
+    /// System and processor. Marks of another one cannot be compared.
+    pub platform: String,
+    /// Fingerprint of the arguments, the input and the names of the outputs.
+    pub case_sha256: String,
+    pub exit_code: i32,
+    pub binary_bytes: u64,
+    /// Peak memory in KB, when this system can measure it.
+    pub peak_memory_kb: Option<Spread>,
+    /// Median time in milliseconds, with the interval that holds it.
+    pub time_ms: Interval,
+}
+
+/// Accepted growth in percent.
+#[derive(Debug, Clone, Copy)]
+pub struct Budget {
+    pub larger: f64,
+    pub more_memory: f64,
+    /// Time depends on the machine, so it only counts when somebody asks for it.
+    pub slower: Option<f64>,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            larger: DEFAULT_LARGER_PCT,
+            more_memory: DEFAULT_MORE_MEMORY_PCT,
+            slower: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BudgetReport {
+    pub mark: Mark,
+    pub now: Mark,
+    /// One line for each measure over its budget.
+    pub exceeded: Vec<String>,
+}
+
+fn fingerprint(case: &Prepared) -> Result<String, String> {
+    let input = case.stdin.as_deref().map(std::fs::read).transpose();
+    let input = input.map_err(|e| format!("reading the input: {e}"))?;
+    let outputs: Vec<_> = case.case.outputs.iter().map(|p| p.display()).collect();
+    let text = format!(
+        "{:?} {:?} {:?}",
+        case.case.args,
+        outputs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        input.as_deref().map(sha256_hex)
+    );
+    Ok(sha256_hex(text.as_bytes()))
+}
+
+impl Mark {
+    /// Measures a program. It has to end with the same code every time.
+    pub fn take(program: &Path, case: &Case, rounds: usize) -> Result<Self, String> {
+        let (program, binary_bytes) = program_path(program)?;
+        let case = case.prepare()?;
+        let run = case.invoke(&program, &case.case.args);
+        // The first run also reads the program from disk, so its time does not count.
+        let exit_code = case.run(&run)?.0.exit_code;
+        let mut times = Vec::new();
+        for _ in 0..rounds.max(MIN_ROUNDS) {
+            let (answer, ms) = case.run(&run)?;
+            if answer.exit_code != exit_code {
+                return Err(format!(
+                    "the program ended with code {exit_code} and then with {}",
+                    answer.exit_code
+                ));
+            }
+            times.push(ms);
+        }
+        let peaks: Option<Vec<u64>> = (0..MEMORY_ROUNDS)
+            .map(|_| case.peak_kb(&run, exit_code))
+            .collect();
+        Ok(Self {
+            platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            case_sha256: fingerprint(&case)?,
+            exit_code,
+            binary_bytes,
+            peak_memory_kb: peaks.and_then(Spread::of),
+            time_ms: median_interval(times),
+        })
+    }
+
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("reading the mark {}: {e}", path.display()))?;
+        serde_json::from_str(&text)
+            .map_err(|e| format!("{} is not a mark of KOVAL: {e}", path.display()))
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(path, json + "\n")
+            .map_err(|e| format!("writing the mark {}: {e}", path.display()))
+    }
+
+    /// Compares a new measurement with this mark. `Err` when they cannot be compared, which must
+    /// never look like a pass.
+    pub fn check(&self, now: Self, budget: &Budget) -> Result<BudgetReport, String> {
+        let limits = [Some(budget.larger), Some(budget.more_memory), budget.slower];
+        if limits.iter().flatten().any(|p| !p.is_finite() || *p < 0.0) {
+            return Err("limits are percentages from 0 up".into());
+        }
+        if self.platform != now.platform {
+            return Err(format!(
+                "the mark was taken on {} and this is {}",
+                self.platform, now.platform
+            ));
+        }
+        if self.case_sha256 != now.case_sha256 {
+            return Err("the mark was taken with other arguments, input or outputs".into());
+        }
+        if self.exit_code != now.exit_code {
+            return Err(format!(
+                "the program ends with code {} and ended with {} when the mark was taken",
+                now.exit_code, self.exit_code
+            ));
+        }
+        let over = |before: f64, after: f64, limit: f64| after > before * (1.0 + limit / 100.0);
+        let mut exceeded = Vec::new();
+        let (before, after) = (self.binary_bytes, now.binary_bytes);
+        if over(before as f64, after as f64, budget.larger) {
+            exceeded.push(format!(
+                "size: {}, the limit is +{}%",
+                change(before, after, "bytes"),
+                budget.larger
+            ));
+        }
+        match (&self.peak_memory_kb, &now.peak_memory_kb) {
+            (Some(before), Some(after)) => {
+                // Every new run has to be above every old one, or it may be noise.
+                if after.low > before.high
+                    && over(
+                        before.median as f64,
+                        after.median as f64,
+                        budget.more_memory,
+                    )
+                {
+                    exceeded.push(format!(
+                        "memory: {}, the limit is +{}%",
+                        change(before.median, after.median, "KB"),
+                        budget.more_memory
+                    ));
+                }
+            }
+            (Some(_), None) => return Err("memory cannot be measured here any more".into()),
+            (None, _) => {}
+        }
+        if let Some(limit) = budget.slower
+            && now.time_ms.low > self.time_ms.high
+            && over(self.time_ms.median, now.time_ms.median, limit)
+        {
+            exceeded.push(format!(
+                "time: {:.2} -> {:.2} ms, the limit is +{limit}%",
+                self.time_ms.median, now.time_ms.median
+            ));
+        }
+        Ok(BudgetReport {
+            mark: self.clone(),
+            now,
+            exceeded,
+        })
+    }
+
+    fn lines(&self) -> [String; 3] {
+        [
+            format!("Size     {} bytes", self.binary_bytes),
+            self.peak_memory_kb.map_or_else(
+                || "Memory   could not be measured".into(),
+                |peak| format!("Memory   {} KB", peak.median),
+            ),
+            format!("Time     {:.2} ms", self.time_ms.median),
+        ]
+    }
+
+    pub fn summary(&self) -> String {
+        self.lines().join("\n")
+    }
+}
+
+impl BudgetReport {
+    pub fn summary(&self) -> String {
+        let (before, now) = (&self.mark, &self.now);
+        let mut lines = vec![format!(
+            "Size     {}",
+            change(before.binary_bytes, now.binary_bytes, "bytes")
+        )];
+        lines.push(match (&before.peak_memory_kb, &now.peak_memory_kb) {
+            (Some(a), Some(b)) => format!("Memory   {}", change(a.median, b.median, "KB")),
+            _ => "Memory   not in the mark".into(),
+        });
+        lines.push(format!(
+            "Time     {:.2} -> {:.2} ms",
+            before.time_ms.median, now.time_ms.median
+        ));
+        if self.exceeded.is_empty() {
+            lines.push("Within the budget".into());
+        }
+        lines.extend(self.exceeded.iter().map(|why| format!("Over     {why}")));
+        lines.join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mark(bytes: u64, memory: [u64; 3], time: [f64; 3]) -> Mark {
+        Mark {
+            platform: "test".into(),
+            case_sha256: "case".into(),
+            exit_code: 0,
+            binary_bytes: bytes,
+            peak_memory_kb: Spread::of(memory.to_vec()),
+            time_ms: Interval {
+                low: time[0],
+                median: time[1],
+                high: time[2],
+            },
+        }
+    }
+
+    #[test]
+    fn only_growth_beyond_the_noise_and_the_limit_is_reported() {
+        let old = mark(1000, [990, 1000, 1010], [9.0, 10.0, 11.0]);
+        let over = |now: Mark, budget: &Budget| old.check(now, budget).unwrap().exceeded.len();
+        let usual = Budget::default();
+        assert_eq!(over(old.clone(), &usual), 0);
+        assert_eq!(over(mark(1010, [990, 1000, 1010], [9.0; 3]), &usual), 0);
+        assert_eq!(over(mark(1011, [990, 1000, 1010], [9.0; 3]), &usual), 1);
+        // One run as low as before may be noise, however large the median.
+        assert_eq!(over(mark(1000, [1005, 1200, 1300], [9.0; 3]), &usual), 0);
+        assert_eq!(over(mark(1000, [1100, 1200, 1300], [9.0; 3]), &usual), 1);
+        assert_eq!(over(mark(1000, [1020, 1030, 1040], [9.0; 3]), &usual), 0);
+        let slow = mark(1000, [1000; 3], [19.0, 20.0, 21.0]);
+        assert_eq!(over(slow.clone(), &usual), 0, "time was not asked for");
+        let timed = Budget {
+            slower: Some(20.0),
+            ..usual
+        };
+        assert_eq!(over(slow, &timed), 1);
+    }
+
+    #[test]
+    fn what_cannot_be_compared_is_an_error_and_not_a_pass() {
+        let old = mark(1000, [1000; 3], [10.0; 3]);
+        let budget = Budget::default();
+        for change in [
+            |m: &mut Mark| m.platform = "other".into(),
+            |m: &mut Mark| m.case_sha256 = "other".into(),
+            |m: &mut Mark| m.exit_code = 1,
+            |m: &mut Mark| m.peak_memory_kb = None,
+        ] {
+            let mut now = old.clone();
+            change(&mut now);
+            assert!(old.check(now, &budget).is_err());
+        }
+        let wrong = Budget {
+            larger: f64::NAN,
+            ..budget
+        };
+        assert!(old.check(old.clone(), &wrong).is_err());
+    }
+}

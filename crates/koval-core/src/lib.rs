@@ -2,6 +2,7 @@
 
 pub mod adapters;
 pub mod arena;
+pub mod budget;
 pub mod compiler;
 pub mod contract;
 pub mod corpus;

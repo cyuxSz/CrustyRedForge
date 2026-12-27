@@ -6,6 +6,7 @@ use crate::loop_engine::{LoopConfig, run_evolution_with_policy};
 use crate::memory::EvolutionaryMemory;
 use koval_core::adapters::adapter_for;
 use koval_core::arena::ArenaConfig;
+use koval_core::budget::{Budget, DEFAULT_LARGER_PCT, DEFAULT_MORE_MEMORY_PCT, Mark};
 use koval_core::compiler::{ToolchainStatus, clean_workspace, compile_candidate_with_toolchain};
 use koval_core::contract::{Backend, CandidateProposal, Language, validate_candidate};
 use koval_core::corpus::{Corpus, CorpusConfig, CorpusProfile};
@@ -309,6 +310,30 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
             }
         },
         {
+            "name": "koval_budget",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
+            "description": "Save a mark of the size, memory and time of a program, or check a new build against it. It runs without a sandbox, so it needs allow_unsandboxed and a program the user trusts.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["program_path", "mark_path", "allow_unsandboxed"],
+                "properties": {
+                    "program_path": { "type": "string" },
+                    "mark_path": { "type": "string", "description": "File with the mark" },
+                    "save": { "type": "boolean", "default": false, "description": "Replace the mark with what the program needs now, instead of checking it" },
+                    "allow_unsandboxed": { "type": "boolean", "description": "Has to be true: the program runs as it is." },
+                    "max_larger": { "type": "number", "minimum": 0, "default": DEFAULT_LARGER_PCT, "description": "Most size it may add, in percent" },
+                    "max_more_memory": { "type": "number", "minimum": 0, "default": DEFAULT_MORE_MEMORY_PCT, "description": "Most memory it may add, in percent" },
+                    "max_slower": { "type": "number", "minimum": 0, "description": "Most time it may add, in percent. Without it time does not count" },
+                    "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments of the program" },
+                    "stdin_path": { "type": "string", "description": "File it gets as its standard input" },
+                    "files_path": { "type": "string", "description": "Folder it needs. Every run starts in a new copy of it" },
+                    "outputs": { "type": "array", "items": { "type": "string" }, "description": "Files it has to write, relative to that folder" },
+                    "rounds": { "type": "integer", "minimum": 1, "default": defaults::PROGRAM_ROUNDS },
+                    "timeout_ms": { "type": "integer", "minimum": 1, "default": defaults::PROGRAM_TIMEOUT_MS }
+                }
+            }
+        },
+        {
             "name": "koval_compare_javascript",
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "description": "Experimental: check that JavaScript candidates answer like the original function, time them in pairs and reward the ones that stay readable. Needs Node 22.13 or newer.",
@@ -563,13 +588,45 @@ fn program_case(args: &Value) -> Case {
     }
 }
 
-fn compare_two_programs(args: &Value) -> Result<Value, String> {
-    if args["allow_unsandboxed"] != true {
-        return Err(
-            "both programs run without a sandbox: ask the user, then set allow_unsandboxed to true"
-                .into(),
-        );
+fn require_unsandboxed(args: &Value) -> Result<(), String> {
+    if args["allow_unsandboxed"] == true {
+        return Ok(());
     }
+    Err(
+        "this runs programs without a sandbox: ask the user, then set allow_unsandboxed to true"
+            .into(),
+    )
+}
+
+fn program_budget(args: &Value) -> Result<Value, String> {
+    require_unsandboxed(args)?;
+    let path = |key: &str| PathBuf::from(args[key].as_str().unwrap_or_default());
+    let mark = path("mark_path");
+    let save = args["save"] == true;
+    let old = (!save).then(|| Mark::load(&mark)).transpose()?;
+    let rounds = count(args, "rounds", defaults::PROGRAM_ROUNDS);
+    let now = Mark::take(&path("program_path"), &program_case(args), rounds)?;
+    let Some(old) = old else {
+        now.save(&mark)?;
+        return Ok(json!({ "saved": now }));
+    };
+    let budget = Budget {
+        larger: args["max_larger"].as_f64().unwrap_or(DEFAULT_LARGER_PCT),
+        more_memory: args["max_more_memory"]
+            .as_f64()
+            .unwrap_or(DEFAULT_MORE_MEMORY_PCT),
+        slower: args["max_slower"].as_f64(),
+    };
+    let report = old.check(now, &budget)?;
+    Ok(json!({
+        "within_budget": report.exceeded.is_empty(),
+        "summary": report.summary(),
+        "report": report
+    }))
+}
+
+fn compare_two_programs(args: &Value) -> Result<Value, String> {
+    require_unsandboxed(args)?;
     let path = |key: &str| PathBuf::from(args[key].as_str().unwrap_or_default());
     let bytes = args["byte_tolerance"].as_u64().map(u8::try_from);
     let report = compare_programs(
@@ -718,6 +775,7 @@ fn dispatch_tool(
         "koval_modules" => list_modules(&state.toolchain()),
         "koval_setup" => setup(args, state)?,
         "koval_compare_programs" => compare_two_programs(args)?,
+        "koval_budget" => program_budget(args)?,
         "koval_compare_javascript" => compare_javascript(args)?,
         "koval_query_memory" => {
             let db = resolve_db(args);

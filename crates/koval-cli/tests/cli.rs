@@ -221,6 +221,33 @@ fn two_builds_of_a_program_are_compared_with_their_own_files() {
     let (ok, stdout, stderr) = run(&["--goal", "size", "--min-gain", "50"]);
     assert!(!ok && stdout.contains("not enough"), "{stdout}{stderr}");
 
+    let budget = |program: &str, options: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_koval"))
+            .current_dir(&dir)
+            .args(["budget", "--program", program, "--rounds", "6"])
+            .args(["--stdin", "input", "--files", "files"])
+            .args(options)
+            .args(["--", "two words"])
+            .output()
+            .expect("run koval");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), stderr)
+    };
+    let (ok, stderr) = budget(&before, &[]);
+    assert!(!ok && stderr.contains("reading the mark"), "{stderr}");
+    let (ok, stderr) = budget(&before, &["--save"]);
+    assert!(ok && dir.join("koval-mark.json").exists(), "{stderr}");
+    let (ok, stderr) = budget(&before, &[]);
+    assert!(ok, "{stderr}");
+    // Bytes after the end of a program do not change what it does.
+    let mut larger = std::fs::read(dir.join(&before)).expect("program");
+    larger.resize(larger.len() * 2, 0);
+    std::fs::write(dir.join(&after), larger).expect("larger program");
+    let (ok, stderr) = budget(&after, &[]);
+    assert!(!ok && stderr.contains("over the budget: size"), "{stderr}");
+    let (ok, stderr) = budget(&after, &["--max-larger", "150"]);
+    assert!(ok, "{stderr}");
+
     let (ok, _, stderr) = run(&["--output", "missing.txt"]);
     assert!(
         !ok && stderr.contains("the original: it did not write"),

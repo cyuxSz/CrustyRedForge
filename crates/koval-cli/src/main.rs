@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod budget;
 mod evaluate;
 mod goal;
 mod program;
@@ -200,6 +201,8 @@ enum Commands {
         long_about = "Compare two builds of any program with its own arguments and files: same answers, then time, startup, memory and size.\n\nBoth programs are yours, so they run without the sandbox. Exits with an error when the answers differ or a limit is broken."
     )]
     Program(program::Options),
+    /// Save what a program needs today, or fail when a new build needs more memory, size or time than that (for CI)
+    Budget(budget::Options),
     /// Gate 2.5: automated Rust compiler flag & PGO recompilation sweep (`target-cpu=native`, `lto=fat`, PGO) with SHA-256 verification
     Sweep {
         #[command(flatten)]
@@ -1067,6 +1070,7 @@ fn run() -> Result<(), String> {
         }
         Commands::Evaluate(options) => evaluate::run(options)?,
         Commands::Program(options) => program::run(options)?,
+        Commands::Budget(options) => budget::run(options)?,
         #[cfg(feature = "ai")]
         Commands::IngestReviews {
             file,
