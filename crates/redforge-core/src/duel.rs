@@ -231,8 +231,10 @@ impl DuelGround {
 
         let mut small = Paired::default();
         let mut large = Paired::default();
-        let warm_up = self.oracle.time_original(false)?;
-        self.oracle.time_candidate(release_bin, language, false)?;
+        let original = |big| self.oracle.time_side(&self.oracle.binary_path, None, big);
+        let candidate = |big| self.oracle.time_side(release_bin, Some(language), big);
+        let warm_up = original(false)?;
+        candidate(false)?;
         let two_sizes =
             self.oracle.bench_scale > 1 && fits_large_run(warm_up, self.oracle.timeout_ms);
 
@@ -243,14 +245,11 @@ impl DuelGround {
                 }
                 // Neither program always runs right after the other.
                 let (base, cand) = if round % 2 == 0 {
-                    let base = self.oracle.time_original(big)?;
-                    (
-                        base,
-                        self.oracle.time_candidate(release_bin, language, big)?,
-                    )
+                    let base = original(big)?;
+                    (base, candidate(big)?)
                 } else {
-                    let cand = self.oracle.time_candidate(release_bin, language, big)?;
-                    (self.oracle.time_original(big)?, cand)
+                    let cand = candidate(big)?;
+                    (original(big)?, cand)
                 };
                 let times = if big { &mut large } else { &mut small };
                 times.baseline.push(base);
@@ -338,15 +337,14 @@ impl std::fmt::Display for Duel {
 }
 
 impl BaselineOracle {
-    /// Runs the original once on the small or the large input and returns how long it took.
-    fn time_original(&self, big: bool) -> Result<f64, String> {
-        let run = self.run_paired(&self.binary_path, None, big)?;
-        Ok(run.elapsed_ms)
-    }
-
-    /// Runs the candidate once, checks its answer and returns how long it took.
-    fn time_candidate(&self, bin: &Path, language: Language, big: bool) -> Result<f64, String> {
-        let run = self.run_paired(bin, Some(language), big)?;
+    /// Runs one side of a duel once, checks its answer and returns how long it took: the original
+    /// without `language`, else a candidate.
+    ///
+    /// Both sides go through here on purpose. Whatever this program does after a run leaves the
+    /// next one with cold caches, so checking only the candidate made it look 6% faster than an
+    /// identical original, which always ran right after the check.
+    fn time_side(&self, bin: &Path, language: Option<Language>, big: bool) -> Result<f64, String> {
+        let run = self.run_paired(bin, language, big)?;
         let expected = if big {
             self.expected_bench_digest()
         } else {
@@ -354,8 +352,10 @@ impl BaselineOracle {
         };
         if sha256_hex(&run.stdout) == expected {
             Ok(run.elapsed_ms)
-        } else {
+        } else if language.is_some() {
             Err("the release build answered differently on inputs the search had not seen".into())
+        } else {
+            Err("the original answered differently to the same input".into())
         }
     }
 }
