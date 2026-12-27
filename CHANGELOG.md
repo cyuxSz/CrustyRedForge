@@ -1,6 +1,14 @@
 # Changelog
 
 ## Unreleased
+- Scaled benchmarks and duels generate distinct frames and preserve the size and share of custom examples.
+- JSON batches reject duplicate candidate IDs, and each build has its own directory and binary name.
+- Only duel winners can verify optimization rules. Earlier records, imported advice and manual MCP entries remain available as hints.
+- Custom corpora report the number of examples and stop before compilation on missing, empty or unreadable input. Evaluation and MCP accept a corpus directory.
+- Arena reports include failed requests and their reasons so `--require-all` catches missing results.
+- Missing peak RSS contributes zero gain and is marked unavailable. Failed runs supply no memory measurement.
+- Evolution compares all distinct finalists by confirmed score, using the lower confidence bound for time-only searches.
+- Model generation requires a nonblank `REDFORGE_API_KEY`. Use `--dry-run` for offline examples. MCP keeps them as its default and now says so in every result.
 - **Results you can trust:** a finalist has to beat the original in a duel, in turns and on fresh inputs, and every speedup comes with its 95% interval. The compiler flag sweep is settled the same way. A program does not win against itself.
 - **Isolation by need:** inside `bwrap` a candidate starts from an empty root and sees only the system libraries, its program and its input. `blood profile` runs under the same rules on a private copy of the package. A run can no longer read home folders, the project or `/etc`.
 - **Modules:** the core has no network, database or model. `ai` and `js` are optional features of the CLI.

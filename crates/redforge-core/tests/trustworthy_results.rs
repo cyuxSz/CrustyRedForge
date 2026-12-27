@@ -105,19 +105,14 @@ impl EchoBench {
             &tc,
             true,
         );
-        let mut corpus = Corpus::generate(&CorpusConfig {
-            seed: 7,
-            property_cases: 4,
-            fuzz_cases: 4,
-            max_payload_bytes: 64,
-            custom_corpus_dir: None,
-            profile: Default::default(),
-        });
-        corpus.frames = vec![
-            b"plain".to_vec(),
-            b"has a Z inside".to_vec(),
-            b"tail".to_vec(),
-        ];
+        let corpus = Corpus::from_frames(
+            7,
+            vec![
+                b"plain".to_vec(),
+                b"has a Z inside".to_vec(),
+                b"tail".to_vec(),
+            ],
+        );
         let oracle = BaselineOracle::establish(
             &art.binary_path,
             Some(&art.work_dir),
@@ -218,6 +213,51 @@ fn arena_with_a_relative_workspace_verifies_every_installed_language() {
 }
 
 #[test]
+fn arena_keeps_failed_requests_without_substituting_the_baseline() {
+    use redforge_core::contract::CandidateProposal;
+    use redforge_core::proposer::{Challenge, Proposer, Repair, RunTokenTracker};
+    struct Fails;
+    impl Proposer for Fails {
+        fn rewrite(
+            &self,
+            _: &Challenge<'_>,
+            _: &RunTokenTracker,
+        ) -> Result<CandidateProposal, String> {
+            Err("generation unavailable".into())
+        }
+        fn repair(&self, _: &Repair<'_>, _: &RunTokenTracker) -> Result<CandidateProposal, String> {
+            unreachable!()
+        }
+    }
+    let dir = TempDir::new("arena_requests");
+    let cfg = ArenaConfig {
+        target_name: "requests".into(),
+        baseline_source: kernels().join("rust_baseline/src/main.rs"),
+        baseline_language: Language::Rust,
+        languages: vec![Language::Rust, Language::Zig],
+        workspace_dir: dir.0.join("ws"),
+        security_profile: SecurityProfile::Strict,
+        max_repair_attempts: 0,
+        warmup_runs: 0,
+        bench_runs: 1,
+        bench_scale: 1,
+        timeout_ms: 60_000,
+        corpus: CorpusConfig::default(),
+        weights: ScoreWeights::default(),
+    };
+    let report = run_arena(&cfg, &[], None, Some(&Fails)).unwrap();
+    assert_eq!(report.entries.len(), 2);
+    assert_eq!(report.failures().len(), 2);
+    assert!(report.failures()[0].contains("generation unavailable"));
+    assert_eq!(report.entries[1].language, Language::Zig);
+    assert!(report.winner_id.is_none());
+    let missing = dir.0.join("missing.rs");
+    let report = run_arena(&cfg, &[(Language::Rust, None, missing)], None, None).unwrap();
+    assert_eq!(report.entries.len(), 1);
+    assert!(report.failures()[0].contains("missing.rs"));
+}
+
+#[test]
 fn arena_report_says_why_an_entry_was_not_verified() {
     let dir = TempDir::new("arena_failures");
     let broken = dir.0.join("broken.rs");
@@ -297,6 +337,53 @@ fn a_program_does_not_win_against_itself() {
 }
 
 #[test]
+fn caching_the_same_work_does_not_win_the_duel() {
+    let dir = TempDir::new("duel_cache");
+    let program = |cache: bool| {
+        let body = r#"
+            fn solve(frame: &[u8]) -> u64 {
+                let mut sum = 0u64;
+                for _ in 0..4 {
+                    for &byte in frame {
+                        sum = sum.wrapping_mul(31).wrapping_add(u64::from(byte));
+                    }
+                }
+                sum
+            }
+            @MAP@
+            let mut input = data.as_slice();
+            let mut output = Vec::new();
+            while !input.is_empty() {
+                let n = u32::from_le_bytes(input[..4].try_into().unwrap()) as usize;
+                let frame = &input[4..4+n];
+                let answer = @ANSWER@;
+                output.extend_from_slice(&8u32.to_le_bytes());
+                output.extend_from_slice(&answer.to_le_bytes());
+                input = &input[4+n..];
+            }
+            data = output;
+        "#;
+        let (map, answer) = if cache {
+            (
+                "let mut saved = std::collections::HashMap::new();",
+                "*saved.entry(frame.to_vec()).or_insert_with(|| solve(frame))",
+            )
+        } else {
+            ("", "solve(frame)")
+        };
+        echo_program(&body.replace("@MAP@", map).replace("@ANSWER@", answer))
+    };
+    let report = arena_between(&dir, &program(false), &program(true));
+    assert!(report.failures().is_empty(), "{}", report.to_markdown());
+    assert!(
+        report.best_by_goal.time.is_none(),
+        "{}",
+        report.to_markdown()
+    );
+    assert!(report.winner_id.is_none(), "{}", report.to_markdown());
+}
+
+#[test]
 fn a_steady_gain_wins_and_says_by_how_much() {
     let dir = TempDir::new("duel_gain");
     let slow = echo_program(
@@ -313,6 +400,7 @@ fn a_steady_gain_wins_and_says_by_how_much() {
 fn a_candidate_that_only_knows_the_search_inputs_is_caught() {
     let dir = TempDir::new("duel_memorized");
     let seen = Corpus::generate(&CorpusConfig::default())
+        .unwrap()
         .encode_wire()
         .len();
     let cheat = echo_program(&format!(

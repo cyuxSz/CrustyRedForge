@@ -93,7 +93,7 @@ fn e2e_dry_run_evolution_and_shrinker_rejection() {
 
     // Now verify Gate 1 rejects a deliberately corrupted candidate and shrinks a counterexample!
     let base_code = std::fs::read_to_string(&baseline).expect("read baseline");
-    let corpus = Corpus::generate(&cfg.corpus);
+    let corpus = Corpus::generate(&cfg.corpus).unwrap();
     let base_art = compile_candidate(
         &tmp.join("shrink_base"),
         "e2e_shrink_base",
@@ -339,10 +339,10 @@ fn main() -> io::Result<()> {
     )
     .expect("compile trunc");
 
-    let corpus = Corpus {
-        seed: 1,
-        frames: vec![b"frame_one".to_vec(), b"frame_two_dropped".to_vec()],
-    };
+    let corpus = Corpus::from_frames(
+        1,
+        vec![b"frame_one".to_vec(), b"frame_two_dropped".to_vec()],
+    );
     let oracle = BaselineOracle::establish(
         &base_art.binary_path,
         Some(&base_art.work_dir),
@@ -494,6 +494,26 @@ fn call_mcp_tool(state: &mut McpServerState, name: &str, arguments: serde_json::
         .as_str()
         .expect("text")
         .to_string()
+}
+
+#[test]
+fn manual_mcp_rules_never_become_verified() {
+    let db = std::env::temp_dir().join(format!("rf_manual_{}.db", std::process::id()));
+    let mut state = McpServerState::default();
+    let reply = call_mcp_tool(
+        &mut state,
+        "redforge_record_rule",
+        json!({
+            "db_path": db, "strategy": "manual", "hypothesis": "skip copies",
+            "score_delta": 999, "status": "verified"
+        }),
+    );
+    let result: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(result["status"], "hint");
+    let reply = call_mcp_tool(&mut state, "redforge_query_memory", json!({"db_path":db}));
+    let memory: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(memory["verified_rules"], json!([]));
+    std::fs::remove_file(db).unwrap();
 }
 
 #[test]
@@ -917,7 +937,8 @@ fn c_asan_catches_buffer_overflow_while_clean_c_and_cpp_pass_bit_exact() {
         max_payload_bytes: 512,
         custom_corpus_dir: None,
         profile: Default::default(),
-    });
+    })
+    .unwrap();
     let oracle = BaselineOracle::establish(
         &base_art.binary_path,
         Some(&base_art.work_dir),
@@ -1062,7 +1083,8 @@ fn zig_releasesafe_catches_overflow_while_clean_zig_passes_bit_exact() {
         max_payload_bytes: 512,
         custom_corpus_dir: None,
         profile: Default::default(),
-    });
+    })
+    .unwrap();
     let oracle = BaselineOracle::establish(
         &base_art.binary_path,
         Some(&base_art.work_dir),

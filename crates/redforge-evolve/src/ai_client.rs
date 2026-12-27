@@ -33,10 +33,16 @@ pub struct AiConfig {
     pub candidates_file: Option<PathBuf>,
 }
 
+fn setting(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
 impl AiConfig {
     pub fn from_env(dry_run: bool, candidates_file: Option<PathBuf>) -> Self {
-        let provider = match std::env::var("REDFORGE_PROVIDER")
-            .unwrap_or_else(|_| "openai".into())
+        let provider = match setting("REDFORGE_PROVIDER")
+            .unwrap_or_else(|| "openai".into())
             .to_lowercase()
             .as_str()
         {
@@ -53,16 +59,31 @@ impl AiConfig {
 
         Self {
             provider,
-            api_url: std::env::var("REDFORGE_API_URL").ok(),
-            api_key: std::env::var("REDFORGE_API_KEY").ok(),
-            model: std::env::var("REDFORGE_MODEL").unwrap_or_else(|_| default_model.into()),
+            api_url: setting("REDFORGE_API_URL"),
+            api_key: setting("REDFORGE_API_KEY"),
+            model: setting("REDFORGE_MODEL").unwrap_or_else(|| default_model.into()),
             dry_run,
             candidates_file,
         }
     }
 
     pub fn has_live_llm(&self) -> bool {
-        !self.dry_run && self.candidates_file.is_none() && self.api_key.is_some()
+        !self.dry_run
+            && self.candidates_file.is_none()
+            && self
+                .api_key
+                .as_ref()
+                .is_some_and(|key| !key.trim().is_empty())
+    }
+
+    pub(crate) fn validate_generation(&self) -> Result<(), String> {
+        if !self.dry_run && self.candidates_file.is_none() && !self.has_live_llm() {
+            return Err(format!(
+                "Missing REDFORGE_API_KEY for {:?}. Set it or request --dry-run (MCP: dry_run=true) for offline examples.",
+                self.provider
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -179,7 +200,8 @@ pub fn generate_candidates_tracked(
     }
 
     let blood_available = explore_languages.contains(&Language::Blood);
-    if cfg.dry_run || cfg.api_key.is_none() {
+    cfg.validate_generation()?;
+    if cfg.dry_run {
         return Ok(deterministic_dry_run_batch(generation, blood_available));
     }
 
@@ -294,6 +316,7 @@ pub fn generate_single_for_language(
     allow_unsafe: bool,
     tracker: Option<&RunTokenTracker>,
 ) -> Result<CandidateProposal, String> {
+    cfg.validate_generation()?;
     if !cfg.has_live_llm() {
         return Err("single-language arena generation requires live LLM credentials".into());
     }
@@ -795,6 +818,35 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_or_blank_keys_require_explicit_dry_run() {
+        let mut cfg = AiConfig::from_env(false, None);
+        let generate = |cfg: &AiConfig| {
+            generate_candidates(
+                cfg,
+                1,
+                Language::Rust,
+                "",
+                None,
+                "",
+                &[],
+                &[],
+                false,
+                false,
+                0,
+                false,
+            )
+        };
+        for key in [None, Some(String::new()), Some("   ".into())] {
+            cfg.api_key = key;
+            assert!(!cfg.has_live_llm());
+            let err = generate(&cfg).unwrap_err();
+            assert!(err.contains("REDFORGE_API_KEY") && err.contains("--dry-run"));
+        }
+        cfg.dry_run = true;
+        assert!(generate(&cfg).is_ok());
+    }
 
     #[test]
     fn adaptive_temperature_escalates_on_stagnation() {

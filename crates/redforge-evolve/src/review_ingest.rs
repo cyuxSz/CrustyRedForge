@@ -4,7 +4,7 @@
 //!
 //! Converts raw GitHub / CodeRabbit review comment JSON (exported via `gh api repos/<o>/<r>/pulls/<n>/comments`
 //! or fetched directly with `--repo owner/repo --pr N`) into structured, deduplicated, anonymized
-//! `dead_ends` and `verified_rules` inside `redforge_memory.db` across 12 systems-security categories.
+//! `dead_ends` and optimization hints inside `redforge_memory.db` across 12 systems-security categories.
 
 use crate::memory::EvolutionaryMemory;
 use serde::{Deserialize, Serialize};
@@ -582,9 +582,8 @@ pub fn ingest_reviews_json(
             .map_err(|e| e.to_string())?;
         dead_ends_recorded += 1;
 
-        // Higher score weight for recurring review findings so they surface early in future prompts
         let priority_score = (5.0 + (hits.min(20) as f64) * 0.5).min(15.0);
-        mem.record_verified_rule(
+        mem.record_hint(
             target_name,
             lang,
             lang,

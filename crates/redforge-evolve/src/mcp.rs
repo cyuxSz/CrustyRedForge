@@ -27,7 +27,7 @@ struct CachedOracle {
 
 #[derive(Default)]
 pub struct McpServerState {
-    oracle_cache: HashMap<(String, String, usize), CachedOracle>,
+    oracle_cache: HashMap<(String, String, usize, bool), CachedOracle>,
     toolchain: Option<ToolchainStatus>,
     /// Installations already described to the caller, the only ones it can confirm.
     shown_plans: Vec<&'static str>,
@@ -112,6 +112,7 @@ pub fn handle_jsonrpc_line(
                             "type": "object",
                             "required": ["baseline_path", "candidate_code", "language", "backend"],
                             "properties": {
+                                "corpus_dir": { "type": "string" },
                                 "baseline_path": { "type": "string" },
                                 "candidate_code": { "type": "string" },
                                 "language": { "type": "string", "enum": ["rust", "blood", "zig", "c", "cpp", "rattle", "go"] },
@@ -136,11 +137,12 @@ pub fn handle_jsonrpc_line(
                                 "target_path": { "type": "string" },
                                 "target_name": { "type": "string", "default": "mcp_evolve" },
                                 "generations": { "type": "integer", "default": 2 },
-                                "dry_run": { "type": "boolean", "default": true },
+                                "dry_run": { "type": "boolean", "default": true, "description": "Use the built-in example candidates instead of calling a model." },
                                 "persistent": { "type": "boolean", "default": false },
                                 "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
                                 "output_lang": { "type": "string", "enum": ["auto", "rust", "blood", "zig", "c", "cpp", "rattle", "go"], "default": "auto" },
                                 "explore_languages": { "type": "array", "items": { "type": "string", "enum": ["rust", "blood", "zig", "c", "cpp", "rattle", "go"] } },
+                                "corpus_dir": { "type": "string" },
                                 "corpus_profile": { "type": "string", "enum": ["standard", "security", "stress"], "default": "standard" },
                                 "gc_keep_window": { "type": "integer", "minimum": 1, "default": 2 },
                                 "bench_scale": { "type": "integer", "minimum": 1, "default": 1 },
@@ -161,11 +163,12 @@ pub fn handle_jsonrpc_line(
                                 "target_name": { "type": "string", "default": "mcp_arena" },
                                 "languages": { "type": "array", "items": { "type": "string", "enum": ["rust", "blood", "zig", "c", "cpp", "rattle", "go"] } },
                                 "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
+                                "corpus_dir": { "type": "string" },
                                 "corpus_profile": { "type": "string", "enum": ["standard", "security", "stress"], "default": "standard" },
                                 "bench_runs": { "type": "integer", "minimum": 1, "default": 5 },
                                 "bench_scale": { "type": "integer", "minimum": 1, "default": 1 },
                                 "candidates_file": { "type": "string" },
-                                "dry_run": { "type": "boolean", "default": true }
+                                "dry_run": { "type": "boolean", "default": true, "description": "Use the built-in example candidates instead of calling a model." }
                             }
                         }
                     },
@@ -215,7 +218,7 @@ pub fn handle_jsonrpc_line(
                     },
                     {
                         "name": "redforge_record_rule",
-                        "description": "Explicitly record a verified cross-language optimization rule into SQLite evolutionary memory.",
+                        "description": "Save an unverified optimization hint in SQLite.",
                         "inputSchema": {
                             "type": "object",
                             "required": ["target_name", "from_lang", "to_lang", "strategy", "hypothesis", "score_delta"],
@@ -245,7 +248,7 @@ pub fn handle_jsonrpc_line(
                     },
                     {
                         "name": "redforge_ingest_reviews",
-                        "description": "Ingest PR / CodeRabbit review comments (from JSON string, file path, or GitHub PR via `gh`) into SQLite dead_ends & verified_rules across 12 security/systems categories (anonymized by default).",
+                        "description": "Ingest PR / CodeRabbit review comments (from JSON string, file path, or GitHub PR via `gh`) into SQLite dead ends and hints across 12 security/systems categories (anonymized by default).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -268,6 +271,7 @@ pub fn handle_jsonrpc_line(
                                 "source_path": { "type": "string", "description": "Path to Rust champion source file" },
                                 "target_name": { "type": "string", "default": "gate25_target" },
                                 "security_profile": { "type": "string", "enum": ["strict", "relaxed"], "default": "strict" },
+                                "corpus_dir": { "type": "string" },
                                 "corpus_profile": { "type": "string", "enum": ["standard", "security", "stress"], "default": "security" },
                                 "bench_runs": { "type": "integer", "default": 5 },
                                 "bench_scale": { "type": "integer", "default": 1 },
@@ -488,7 +492,7 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 .unwrap_or(0.0);
 
             match EvolutionaryMemory::open(&db).and_then(|m| {
-                m.record_verified_rule(
+                m.record_hint(
                     target_name,
                     from_lang,
                     to_lang,
@@ -499,7 +503,7 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                     rss_pct,
                 )
             }) {
-                Ok(()) => json!({ "ok": true, "db_path": db }),
+                Ok(()) => json!({ "ok": true, "status": "hint", "db_path": db }),
                 Err(e) => json!({ "error": e.to_string() }),
             }
         }
@@ -514,6 +518,7 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 .unwrap_or("mcp_evolve")
                 .to_string();
             let generations = args.get("generations").and_then(Value::as_u64).unwrap_or(2) as u32;
+            // A model costs money, so it is only called when the client says so.
             let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
             let candidates_file = args
                 .get("candidates_file")
@@ -593,6 +598,10 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 gc_keep_window,
                 timeout_ms: 15_000,
                 corpus: CorpusConfig {
+                    custom_corpus_dir: args
+                        .get("corpus_dir")
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from),
                     profile: corpus_profile,
                     ..Default::default()
                 },
@@ -600,7 +609,11 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
             };
             let ai_cfg = AiConfig::from_env(dry_run, candidates_file);
             match run_evolution_loop(&cfg, &ai_cfg) {
-                Ok(outcome) => serde_json::to_value(outcome).unwrap_or(json!({})),
+                Ok(outcome) => {
+                    let mut result = serde_json::to_value(outcome).unwrap_or(json!({}));
+                    result["dry_run"] = dry_run.into();
+                    result
+                }
                 Err(e) => json!({ "error": e }),
             }
         }
@@ -654,6 +667,7 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
                 .max(1) as usize;
+            // A model costs money, so it is only called when the client says so.
             let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
             let candidates_file = args
                 .get("candidates_file")
@@ -677,6 +691,10 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 bench_scale,
                 timeout_ms: 15_000,
                 corpus: CorpusConfig {
+                    custom_corpus_dir: args
+                        .get("corpus_dir")
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from),
                     profile: corpus_profile,
                     ..Default::default()
                 },
@@ -688,7 +706,8 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                     let markdown = report.to_markdown();
                     json!({
                         "report": report,
-                        "markdown": markdown
+                        "markdown": markdown,
+                        "dry_run": dry_run
                     })
                 }
                 Err(e) => json!({ "error": e }),
@@ -792,6 +811,10 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 )),
                 security_profile: sec_profile,
                 corpus: CorpusConfig {
+                    custom_corpus_dir: args
+                        .get("corpus_dir")
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from),
                     profile: corpus_profile,
                     ..Default::default()
                 },
@@ -879,11 +902,30 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 Err(e) => return json!({ "error": format!("read baseline failed: {e}") }),
             };
             let base_hash = sha256_hex(base_src.as_bytes());
-            let cache_key = (base_path.to_string(), base_hash.clone(), bench_scale);
-            let oracle_cached = if state.oracle_cache.contains_key(&cache_key) {
+            let custom_corpus_dir = args
+                .get("corpus_dir")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+            let cache_key = (
+                base_path.to_string(),
+                base_hash.clone(),
+                bench_scale,
+                custom_corpus_dir.is_some(),
+            );
+            // A directory can change between calls, even at the same path.
+            let oracle_cached = if custom_corpus_dir.is_none()
+                && state.oracle_cache.contains_key(&cache_key)
+            {
                 state.cache_hits += 1;
                 true
             } else {
+                let corpus = match Corpus::generate(&CorpusConfig {
+                    custom_corpus_dir,
+                    ..Default::default()
+                }) {
+                    Ok(corpus) => corpus,
+                    Err(error) => return json!({ "error": error }),
+                };
                 let base_lang = Language::from_path(Path::new(base_path));
                 let base_backend = adapter_for(base_lang).default_backend(&tc);
                 let base_dir = ws.join(format!("baseline_{}", &base_hash[..12]));
@@ -900,7 +942,6 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                     Err(e) => return json!({ "error": format!("baseline compile failed: {e}") }),
                 };
 
-                let corpus = Corpus::generate(&CorpusConfig::default());
                 let oracle = match BaselineOracle::establish_with_scale(
                     &base_art.binary_path,
                     Some(&base_art.work_dir),
@@ -1027,7 +1068,9 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                     } else {
                         0.0
                     };
-                    let rss_pct = if cached.oracle.baseline_telemetry.hw.peak_rss_kb > 0 {
+                    let rss_pct = if cached.oracle.baseline_telemetry.hw.peak_rss_kb > 0
+                        && tel.hw.peak_rss_kb > 0
+                    {
                         (cached.oracle.baseline_telemetry.hw.peak_rss_kb as f64
                             - tel.hw.peak_rss_kb as f64)
                             / cached.oracle.baseline_telemetry.hw.peak_rss_kb as f64
@@ -1035,7 +1078,7 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                     } else {
                         0.0
                     };
-                    let _ = mem.record_verified_rule(
+                    let _ = mem.record_hint(
                         target_name,
                         cached.base_lang.as_str(),
                         lang.as_str(),
@@ -1056,6 +1099,7 @@ fn dispatch_tool(name: &str, args: &Value, default_db: &Path, state: &mut McpSer
                 "baseline_sha256": cached.oracle.expected_sha256,
                 "baseline_ms": cached.oracle.baseline_telemetry.median_ms,
                 "oracle_cached": oracle_cached,
+                "custom_examples": cached.corpus.custom_count,
                 "persisted_to_memory": persisted,
                 "report": report
             })

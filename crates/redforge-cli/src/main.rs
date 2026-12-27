@@ -165,6 +165,8 @@ enum Commands {
         security_profile: String,
         #[arg(long, default_value = "standard")]
         corpus_profile: String,
+        #[arg(long)]
+        corpus_dir: Option<PathBuf>,
     },
     /// Gate 2.5: automated Rust compiler flag & PGO recompilation sweep (`target-cpu=native`, `lto=fat`, PGO) with SHA-256 verification
     Sweep {
@@ -779,7 +781,8 @@ fn main() {
                             .telemetry
                             .as_ref()
                             .map(|t| t.hw.peak_rss_kb)
-                            .unwrap_or(0);
+                            .filter(|&rss| rss > 0)
+                            .map_or_else(|| "unavailable".into(), |rss| format!("{rss}KB"));
                         let warns = c
                             .report
                             .telemetry
@@ -792,7 +795,7 @@ fn main() {
                             String::new()
                         };
                         println!(
-                            "  {} [{}/{} · {}] {:<28} | {:<12} | repairs={} | score={:+.1} | {:.3}ms | {}KB RSS{}",
+                            "  {} [{}/{} · {}] {:<28} | {:<12} | repairs={} | score={:+.1} | {:.3}ms | {} RSS{}",
                             c.proposal.id,
                             c.proposal.language.as_str(),
                             c.compiler_used,
@@ -811,7 +814,7 @@ fn main() {
                             .as_ref()
                             .and_then(|t| t.rss_regression_warning.as_deref())
                         {
-                            println!("    └─ [ANTI-DOS] {rss_warn}");
+                            println!("    └─ [RSS] {rss_warn}");
                         }
                         if let Some(hex) = &c.report.gate1.shrunk_counterexample_hex {
                             println!("    └─ shrunk counterexample hex: {hex}");
@@ -907,8 +910,18 @@ fn main() {
             bench_scale,
             security_profile,
             corpus_profile,
+            corpus_dir,
         } => {
             warn_about_isolation();
+            let corpus = Corpus::generate(&CorpusConfig {
+                custom_corpus_dir: corpus_dir,
+                profile: parse_corpus_profile(&corpus_profile),
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| {
+                eprintln!("corpus error: {e}");
+                std::process::exit(1);
+            });
             let tc = ToolchainStatus::detect();
             let base_lang = Language::from_path(&baseline);
             let cand_lang = Language::from_path(&candidate);
@@ -947,10 +960,6 @@ fn main() {
                 std::process::exit(1);
             });
 
-            let corpus = Corpus::generate(&CorpusConfig {
-                profile: parse_corpus_profile(&corpus_profile),
-                ..Default::default()
-            });
             let oracle = BaselineOracle::establish_with_scale(
                 &base_art.binary_path,
                 Some(&base_art.work_dir),
@@ -1007,6 +1016,7 @@ fn main() {
                 "safety_guarantee": cand_art.safety_guarantee,
                 "compile_ms": cand_art.compile_ms,
                 "baseline_sha256": oracle.expected_sha256,
+                "custom_examples": corpus.custom_count,
                 "report": report,
             });
             println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());

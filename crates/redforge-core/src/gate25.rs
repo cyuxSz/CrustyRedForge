@@ -144,7 +144,7 @@ impl Gate25SweepReport {
             let rss = v
                 .peak_rss_kb
                 .map(|r| format!("{r} KB"))
-                .unwrap_or_else(|| "—".into());
+                .unwrap_or_else(|| "unavailable".into());
             let bin = v
                 .binary_bytes
                 .map(|b| format!("{b} B"))
@@ -289,6 +289,7 @@ fn compile_rust_with_flags(
 /// Executes the full Gate 2.5 recompilation & PGO sweep on a Rust champion source file,
 /// re-verifying the immutable SHA-256 oracle after every compiler flag permutation.
 pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String> {
+    let corpus = Corpus::generate(&cfg.corpus)?;
     let source_code = fs::read_to_string(&cfg.source_path).map_err(|e| {
         format!(
             "failed reading Gate 2.5 target {}: {e}",
@@ -316,7 +317,6 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
     fs::create_dir_all(&shared_target).map_err(|e| e.to_string())?;
     let shared_target = fs::canonicalize(&shared_target).unwrap_or(shared_target);
 
-    let corpus = Corpus::generate(&cfg.corpus);
     let profdata_bin = if cfg.enable_pgo {
         find_llvm_profdata()
     } else {
@@ -385,7 +385,7 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
         median_ms: Some(oracle.baseline_telemetry.median_ms),
         p95_ms: Some(oracle.baseline_telemetry.p95_ms),
         speedup_vs_default: Some(1.0),
-        peak_rss_kb: Some(oracle.baseline_telemetry.hw.peak_rss_kb),
+        peak_rss_kb: Some(oracle.baseline_telemetry.hw.peak_rss_kb).filter(|&rss| rss > 0),
         binary_bytes: Some(ref_bytes),
         warning_count: ref_warns,
         score_delta: 0.0,
@@ -462,7 +462,11 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
                     median_ms: rep.telemetry.as_ref().map(|t| t.median_ms),
                     p95_ms: rep.telemetry.as_ref().map(|t| t.p95_ms),
                     speedup_vs_default: spd,
-                    peak_rss_kb: rep.telemetry.as_ref().map(|t| t.hw.peak_rss_kb),
+                    peak_rss_kb: rep
+                        .telemetry
+                        .as_ref()
+                        .map(|t| t.hw.peak_rss_kb)
+                        .filter(|&rss| rss > 0),
                     binary_bytes: Some(bytes),
                     warning_count: warns,
                     score_delta: rep.score_delta,
@@ -605,7 +609,11 @@ pub fn run_gate25_sweep(cfg: &Gate25Config) -> Result<Gate25SweepReport, String>
                 median_ms: rep.telemetry.as_ref().map(|t| t.median_ms),
                 p95_ms: rep.telemetry.as_ref().map(|t| t.p95_ms),
                 speedup_vs_default: spd,
-                peak_rss_kb: rep.telemetry.as_ref().map(|t| t.hw.peak_rss_kb),
+                peak_rss_kb: rep
+                    .telemetry
+                    .as_ref()
+                    .map(|t| t.hw.peak_rss_kb)
+                    .filter(|&rss| rss > 0),
                 binary_bytes: Some(bytes),
                 warning_count: warns,
                 score_delta: rep.score_delta,

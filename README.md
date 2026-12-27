@@ -45,7 +45,7 @@ An LLM alone is a great hypothesis generator, but a poor judge: it guesses perfo
 - **Differential Multi-Language Arena (`redforge arena`):** Benchmarks multiple languages head-to-head against the exact same immutable SHA-256 oracle, reporting Latency, Speedup, Peak RSS, Binary size, Safety guarantee, `blood profile` diagnostics, and isolated per-run AI **Tokenomics** (`prompt`, `completion`, `repair`, `speedup / 1k tokens`).
 - **Duels and Margins of Error:** A finalist only wins if it beats the original in turns, on inputs the search never saw, and the whole 95% interval is above the noise. Otherwise the original stays.
 - **A Candidate Sees Only What It Needs:** Inside `bwrap` a run gets the system libraries, its own program and its input. Home folders, the project and `/etc` are not there, and there is no network. `blood profile` works on a private copy of the package under the same rules.
-- **Gate 1.5 (12 Review-Derived Invariants) + Automated CodeRabbit Ingestion (`redforge ingest-reviews`):** Penalizes actionable compiler warnings (`-2 pts` each) and anti-DoS Peak RSS spikes (`>2.5×` baseline, `-25 pts`), ingests real GitHub / CodeRabbit PR review comments into SQLite (`verified_rules` & `dead_ends`, automatically anonymized) across 12 generalized systems-security categories, and reclaims stale build artifacts + orphaned Blood `v1/ws` stores automatically (`--keep-gens 2`).
+- **Gate 1.5 (12 Review-Derived Invariants) + Automated CodeRabbit Ingestion (`redforge ingest-reviews`):** Penalizes actionable compiler warnings (`-2 pts` each) and anti-DoS Peak RSS spikes (`>2.5×` baseline, `-25 pts`), ingests real GitHub / CodeRabbit PR review comments into SQLite as anonymized hints and dead ends across 12 generalized systems-security categories, and reclaims stale build artifacts + orphaned Blood `v1/ws` stores automatically (`--keep-gens 2`).
 - **Self-Hosted & Chained Dogfooding (5×):** CrustyRedForge self-optimized [`corpus.rs`](crates/redforge-core/src/corpus.rs) (**-26.2%**), [`contract.rs`](crates/redforge-core/src/contract.rs) across 2 chained passes (**3.80×** in `v1.1.0` → another **3.11×** in `v1.2.0` beating `unsafe` SSE2), [`compiler.rs::count_compiler_warnings`](crates/redforge-core/src/compiler.rs) (**7.16×** in `v1.4.0`, beating C17 `-O3`), and [`review_ingest.rs::classify_review_comment`](crates/redforge-evolve/src/review_ingest.rs) across 3 chained generations (**7.93×** in `v1.5.0`, compact `u16` 4×-unrolled branchless Aho-Corasick DFA in `#![forbid(unsafe_code)]` Rust beating C17 `-O3`!).
 
 ---
@@ -57,7 +57,7 @@ An LLM alone is a great hypothesis generator, but a poor judge: it guesses perfo
 </div>
 
 1. **Baseline & Cached Oracle Lock:** Compile the baseline kernel in any supported language, generate the deterministic + adversarial corpus (`standard|security|stress`), cache Gate 1/2 wires in shared `TempInputFile` descriptors, and lock the reference SHA-256 + baseline telemetry.
-2. **Adaptive Beam Fan-Out (`P1..Pn`) or Arena (`redforge arena`):** Query target-scoped SQLite `verified_rules` and isolated `dead_ends` (including rules ingested from CodeRabbit/PR reviews via `redforge ingest-reviews`), track per-run & per-language tokens via `RunTokenTracker`, and chain each generation on top of the previous beam champions across `--explore rust,blood,zig,c,go`.
+2. **Adaptive Beam Fan-Out (`P1..Pn`) or Arena (`redforge arena`):** Query target-scoped rules verified by a duel and isolated `dead_ends`, track per-run & per-language tokens via `RunTokenTracker`, and chain each generation on top of the previous beam champions across `--explore rust,blood,zig,c,go`.
 3. **Gate 0/1 (Parallel) + Two-Stage Safety + Gate 1.5:** Validate with the 36-token lexer-aware 256-bit `[u64; 4]` + 8B SWAR scanner (plus Blood `caps: [.Stdio]` compiler lock and stripped compiler secrets), compile via each language's `LanguageAdapter`, count warnings with the 7.16× dogfooded 32B SWAR scanner, and verify bit-exact SHA-256 inside `env_clear()` + `bwrap --clearenv` / `prlimit` under a zero-polling `Condvar` watchdog.
 4. **Gate 2 + Real `blood profile` + Rolling GC + Export:** Benchmark bit-exact survivors sequentially on the optimized binary (re-verifying SHA-256!), capture GNU `time`, `perf stat`, and real Blood `v0.0.23` `blood profile --alloc --heap-live` diagnostics, reclaim artifacts + orphaned Blood `v1/ws` caches older than `gen - keep_gens`, and export the champion cleanly (even on `Ctrl+C` / UI `STOP`).
 
@@ -86,7 +86,7 @@ An LLM alone is a great hypothesis generator, but a poor judge: it guesses perfo
 | **Security Profile** | `--security-profile` | `strict` *(default)* / `relaxed` | **`strict`** enforces `-F unsafe-code`, Blood `caps: [.Stdio]`, `ASan+UBSan`, `ReleaseSafe`, `rattle-proved`, `env_clear()`, and 36-token lexer-aware ambient I/O/FFI checks. **`relaxed`** permits `unsafe`/SIMD/`rattle-unproved` while keeping 100% bit-exact Gate 1 SHA-256 and `env_clear()`. |
 | **Target Output Language** | `--output-lang` | `auto` *(default)* / `rust` / `blood` / `zig` / `c` / `cpp` / `go` / `rattle` | Allows intermediate cross-language exploration, preserves `best_for_output_lang` across every generation, and exports the final verified champion in the requested language. |
 | **Adversarial Corpus** | `--corpus-profile` | `standard` *(default)* / `security` / `stress` | Injects Unicode bidi/tags/C1, ANSI escapes, path/delimiter traps, sparse IDs (`10_000_000` / `u64::MAX`), and 32 KiB streaming probes. |
-| **Review Ingestion** | `ingest-reviews` | `--file` / `--repo --pr` | Parses GitHub / CodeRabbit PR review comments into anonymized 12-category `verified_rules` & `dead_ends` in SQLite. |
+| **Review Ingestion** | `ingest-reviews` | `--file` / `--repo --pr` | Parses GitHub / CodeRabbit PR review comments into anonymized hints and `dead_ends` across 12 categories in SQLite. |
 | **Rolling Build & Blood GC** | `--keep-gens` / `clean` | `2` *(default)* / `0..N` | Automatically deletes candidate workspaces, `.shared_target` binaries, and orphaned Blood `v0.0.23` `v1/ws` stores older than `gen - keep_gens` without ever touching `baseline/` or original files. Run `redforge clean` anytime. |
 
 ---
@@ -148,6 +148,10 @@ Tables 2 and 3 were measured when each version was released, on one machine and 
 
 ## Quickstart
 
+Model generation requires a nonblank `REDFORGE_API_KEY`. To run offline, pass `--dry-run` (the default in MCP, where `dry_run: false` calls the model), provide a JSON batch with `--candidates-file`, or supply arena entries with `--entry`. The evolution example below uses built-in candidates. To generate new ones, set the key and remove `--dry-run`.
+
+Use `--corpus-dir PATH` (MCP `corpus_dir`) to add examples to evaluation, evolution, the arena or the compiler sweep. Each file supplies one frame. Scaled runs include small variations of those examples.
+
 ```bash
 # 1. Run unit + multi-language & security E2E integration tests
 cargo test --workspace
@@ -170,7 +174,7 @@ cargo run --release -p redforge-cli -- arena \
   --corpus-profile security \
   --report-md arena_report.md
 
-# 4. Evolve across multiple languages and export the winning strict Rust champion
+# 4. Run offline evolution with example candidates and export the Rust champion
 cargo run --release -p redforge-cli -- evolve \
   --target examples/kernels/rust_baseline/src/main.rs \
   --name kv_hash_kernel \

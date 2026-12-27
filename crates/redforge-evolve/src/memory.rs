@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use thiserror::Error;
@@ -42,7 +42,7 @@ pub struct EvolutionaryMemory {
 
 impl EvolutionaryMemory {
     pub fn open(path: &Path) -> Result<Self, MemoryError> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
             PRAGMA busy_timeout = 5000;
@@ -100,6 +100,18 @@ impl EvolutionaryMemory {
             CREATE INDEX IF NOT EXISTS idx_dead_ends_target
                 ON dead_ends(target_name, id DESC);",
         )?;
+        // Old rows have no evidence of a duel.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let has_status: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('verified_rules') WHERE name = 'status')",
+            [], |r| r.get(0),
+        )?;
+        if !has_status {
+            tx.execute_batch(
+                "ALTER TABLE verified_rules ADD COLUMN status TEXT NOT NULL DEFAULT 'hint';",
+            )?;
+        }
+        tx.commit()?;
         Ok(Self { conn })
     }
 
@@ -168,6 +180,31 @@ impl EvolutionaryMemory {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn record_hint(
+        &self,
+        target_name: &str,
+        from_lang: &str,
+        to_lang: &str,
+        strategy: &str,
+        hypothesis: &str,
+        score_delta: f64,
+        latency_delta_pct: f64,
+        rss_delta_pct: f64,
+    ) -> Result<(), MemoryError> {
+        self.record_rule(
+            target_name,
+            from_lang,
+            to_lang,
+            strategy,
+            hypothesis,
+            score_delta,
+            latency_delta_pct,
+            rss_delta_pct,
+            "hint",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn record_verified_rule(
         &self,
         target_name: &str,
@@ -179,35 +216,53 @@ impl EvolutionaryMemory {
         latency_delta_pct: f64,
         rss_delta_pct: f64,
     ) -> Result<(), MemoryError> {
-        let now = chrono::Utc::now().to_rfc3339();
-        let existing: Option<(i64, f64)> = self
-            .conn
-            .query_row(
-                "SELECT id, score_delta FROM verified_rules
-                 WHERE target_name = ?1 AND from_lang = ?2 AND to_lang = ?3
-                   AND strategy = ?4 AND hypothesis = ?5
-                 LIMIT 1",
-                params![target_name, from_lang, to_lang, strategy, hypothesis],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .ok();
+        self.record_rule(
+            target_name,
+            from_lang,
+            to_lang,
+            strategy,
+            hypothesis,
+            score_delta,
+            latency_delta_pct,
+            rss_delta_pct,
+            "verified",
+        )
+    }
 
-        if let Some((id, prev_score)) = existing {
-            if score_delta > prev_score {
-                self.conn.execute(
-                    "UPDATE verified_rules
-                     SET score_delta = ?1, latency_delta_pct = ?2, rss_delta_pct = ?3, created_at = ?4
-                     WHERE id = ?5",
-                    params![score_delta, latency_delta_pct, rss_delta_pct, now, id],
-                )?;
-            }
+    #[allow(clippy::too_many_arguments)]
+    fn record_rule(
+        &self,
+        target_name: &str,
+        from_lang: &str,
+        to_lang: &str,
+        strategy: &str,
+        hypothesis: &str,
+        score_delta: f64,
+        latency_delta_pct: f64,
+        rss_delta_pct: f64,
+        status: &str,
+    ) -> Result<(), MemoryError> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let existing: Option<i64> = self.conn.query_row(
+            "SELECT id FROM verified_rules WHERE target_name = ?1 AND from_lang = ?2 AND to_lang = ?3
+                   AND strategy = ?4 AND hypothesis = ?5 ORDER BY status = 'verified' DESC LIMIT 1",
+            params![target_name, from_lang, to_lang, strategy, hypothesis],
+            |r| r.get(0),
+        ).optional()?;
+        if let Some(id) = existing {
+            self.conn.execute(
+                "UPDATE verified_rules
+                 SET score_delta = ?1, latency_delta_pct = ?2, rss_delta_pct = ?3, created_at = ?4, status = ?6
+                 WHERE id = ?5 AND ((status = ?6 AND score_delta < ?1) OR (status = 'hint' AND ?6 = 'verified'))",
+                params![score_delta, latency_delta_pct, rss_delta_pct, now, id, status],
+            )?;
             return Ok(());
         }
 
         self.conn.execute(
             "INSERT INTO verified_rules (target_name, from_lang, to_lang, strategy, hypothesis,
-             score_delta, latency_delta_pct, rss_delta_pct, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             score_delta, latency_delta_pct, rss_delta_pct, created_at, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 target_name,
                 from_lang,
@@ -217,7 +272,8 @@ impl EvolutionaryMemory {
                 score_delta,
                 latency_delta_pct,
                 rss_delta_pct,
-                now
+                now,
+                status
             ],
         )?;
         Ok(())
@@ -266,7 +322,7 @@ impl EvolutionaryMemory {
         let mut stmt = self.conn.prepare(
             "SELECT id, target_name, from_lang, to_lang, strategy, hypothesis, score_delta,
                     latency_delta_pct, rss_delta_pct, created_at
-             FROM verified_rules ORDER BY score_delta DESC LIMIT ?1",
+             FROM verified_rules WHERE status = 'verified' ORDER BY score_delta DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], Self::map_rule)?;
         Ok(rows.filter_map(Result::ok).collect())
@@ -283,7 +339,7 @@ impl EvolutionaryMemory {
             "SELECT id, target_name, from_lang, to_lang, strategy, hypothesis, score_delta,
                     latency_delta_pct, rss_delta_pct, created_at
              FROM verified_rules
-             WHERE target_name = ?1
+             WHERE status = 'verified' AND target_name = ?1
              ORDER BY score_delta DESC LIMIT ?2",
         )?;
         let mut rules: Vec<LearnedRule> = stmt
@@ -297,7 +353,7 @@ impl EvolutionaryMemory {
                 "SELECT id, target_name, from_lang, to_lang, strategy, hypothesis, score_delta,
                         latency_delta_pct, rss_delta_pct, created_at
                  FROM verified_rules
-                 WHERE target_name != ?1
+                 WHERE status = 'verified' AND target_name != ?1
                  ORDER BY score_delta DESC LIMIT ?2",
             )?;
             let others = other_stmt
@@ -371,6 +427,35 @@ impl EvolutionaryMemory {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_duel_evidence_can_promote_legacy_or_manual_hints() {
+        let path = std::env::temp_dir().join(format!("rf_legacy_{}.db", std::process::id()));
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE verified_rules (id INTEGER PRIMARY KEY, target_name TEXT, from_lang TEXT, to_lang TEXT, strategy TEXT, hypothesis TEXT, score_delta REAL, latency_delta_pct REAL, rss_delta_pct REAL, created_at TEXT);
+        INSERT INTO verified_rules VALUES (1,'test','rust','rust','scan','old',99,0,0,'old');").unwrap();
+        drop(conn);
+        let mem = EvolutionaryMemory::open(&path).unwrap();
+        mem.record_hint("test", "rust", "rust", "scan", "new", 100., 0., 0.)
+            .unwrap();
+        assert!(mem.top_rules(5).unwrap().is_empty());
+        for target in ["test", "other"] {
+            assert!(mem.top_rules_for_target(target, 5).unwrap().is_empty());
+        }
+        mem.record_verified_rule("test", "rust", "rust", "scan", "old", 5., 2., 0.)
+            .unwrap();
+        mem.record_hint("test", "rust", "rust", "scan", "old", 200., 0., 0.)
+            .unwrap();
+        drop(mem);
+        let rules = EvolutionaryMemory::open(&path)
+            .unwrap()
+            .top_rules(5)
+            .unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].id, 1);
+        assert_eq!(rules[0].score_delta, 5.);
+        std::fs::remove_file(path).unwrap();
+    }
+
     use super::*;
 
     #[test]

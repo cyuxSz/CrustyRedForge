@@ -205,6 +205,15 @@ pub fn parse_and_validate_batch(
         ));
     }
 
+    let mut ids = std::collections::HashSet::new();
+    for c in &batch.candidates {
+        if !ids.insert(c.id.to_ascii_lowercase()) {
+            return Err(ContractError::Violation(
+                c.id.clone(),
+                "duplicate candidate id in batch".into(),
+            ));
+        }
+    }
     for c in &batch.candidates {
         validate_candidate(c, allow_unsafe_rust)?;
     }
@@ -987,6 +996,22 @@ mod tests {
         }"#;
         assert!(parse_and_validate_batch(raw, false).is_err());
         assert!(parse_and_validate_batch(raw, true).is_ok());
+    }
+
+    #[test]
+    fn rejects_duplicate_candidate_ids() {
+        let first = serde_json::json!({
+            "id":"P1","language":"rust","backend":"llvm","strategy":"baseline",
+            "hypothesis":"avoid unnecessary copies","invariants":["exact"],
+            "source_code":"fn main() { let _ = 1; }"
+        });
+        for id in ["P1", "p1"] {
+            let mut second = first.clone();
+            second["id"] = id.into();
+            let batch = serde_json::json!({"generation":1,"candidates":[first,second]});
+            let error = parse_and_validate_batch(&batch.to_string(), false).unwrap_err();
+            assert!(error.to_string().contains("duplicate candidate id"));
+        }
     }
 
     #[test]

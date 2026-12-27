@@ -120,7 +120,7 @@ jobs:
           FORCE_DRY_RUN: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run == true }}
         run: |
           dry_run=()
-          if [ "$FORCE_DRY_RUN" = "true" ] || [ -z "$REDFORGE_API_KEY" ]; then
+          if [ "$FORCE_DRY_RUN" = "true" ]; then
             dry_run=(--dry-run)
           fi
           ./target/release/redforge evolve \

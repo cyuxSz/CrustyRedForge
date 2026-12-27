@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -83,21 +85,41 @@ impl Default for CorpusConfig {
 pub struct Corpus {
     pub seed: u64,
     pub frames: Vec<Vec<u8>>,
+    pub custom_count: usize,
+    property_start: usize,
+    fuzz_start: usize,
 }
 
 impl Corpus {
+    pub fn from_frames(seed: u64, frames: Vec<Vec<u8>>) -> Self {
+        let count = frames.len();
+        Self {
+            seed,
+            frames,
+            custom_count: count,
+            property_start: count,
+            fuzz_start: count,
+        }
+    }
+
     /// Generates boundary edge cases, structured property inputs, adversarial fuzz inputs,
     /// optional domain-specific seed files from `custom_corpus_dir`, and optional `CorpusProfile`
     /// security/stress probes.
-    pub fn generate(cfg: &CorpusConfig) -> Self {
+    pub fn generate(cfg: &CorpusConfig) -> Result<Self, String> {
         let mut rng = SplitMix64::new(cfg.seed);
-        let mut frames = Vec::with_capacity(32 + cfg.property_cases + cfg.fuzz_cases);
-
-        if let Some(dir) = &cfg.custom_corpus_dir
-            && let Ok(entries) = load_custom_frames(dir)
-        {
-            frames.extend(entries);
-        }
+        let mut frames = if let Some(dir) = &cfg.custom_corpus_dir {
+            let frames = load_custom_frames(dir)?;
+            eprintln!(
+                "Loaded {} custom examples from {}",
+                frames.len(),
+                dir.display()
+            );
+            frames
+        } else {
+            Vec::new()
+        };
+        frames.reserve(32 + cfg.property_cases + cfg.fuzz_cases);
+        let custom_count = frames.len();
 
         // 1. Mandatory boundary & adversarial edge cases
         frames.push(Vec::new()); // empty
@@ -149,6 +171,7 @@ impl Corpus {
         }
 
         // 2. Structured property-based cases
+        let property_start = frames.len();
         for i in 0..cfg.property_cases {
             let record_count = 1 + rng.next_usize(64);
             let mut buf = Vec::with_capacity(record_count * 24);
@@ -167,6 +190,7 @@ impl Corpus {
         }
 
         // 3. Adversarial fuzzing cases (arbitrary binary + bit-flipped structured mutations)
+        let fuzz_start = frames.len();
         for idx in 0..cfg.fuzz_cases {
             if idx % 3 == 0 && !frames.is_empty() {
                 let base_idx = rng.next_usize(frames.len());
@@ -193,10 +217,61 @@ impl Corpus {
             }
         }
 
-        Self {
+        Ok(Self {
             seed: cfg.seed,
             frames,
+            custom_count,
+            property_start,
+            fuzz_start,
+        })
+    }
+
+    /// Reuse the length distribution even when a single custom example dominates the corpus.
+    pub(crate) fn scaled_wire(&self, scale: usize) -> Vec<u8> {
+        if scale <= 1 {
+            return self.encode_wire();
         }
+        let mut seeds = SplitMix64::new(self.seed);
+        let mut seen = HashSet::new();
+        let base_bytes: usize = self.frames.iter().map(|f| 4 + f.len()).sum();
+        let mut wire = Vec::with_capacity(base_bytes);
+        let mut frame = Vec::new();
+        for round in 0..scale {
+            let mut rng = SplitMix64::new(seeds.next_u64());
+            for (index, template) in self.frames.iter().enumerate() {
+                frame.clear();
+                frame.extend_from_slice(template);
+                if round > 0 {
+                    if (self.property_start..self.fuzz_start).contains(&index) {
+                        for byte in &mut frame {
+                            randomize_symbol(byte, &mut rng);
+                        }
+                    } else if index >= self.fuzz_start
+                        && !(index - self.fuzz_start).is_multiple_of(3)
+                    {
+                        for chunk in frame.chunks_mut(8) {
+                            chunk.copy_from_slice(&rng.next_u64().to_le_bytes()[..chunk.len()]);
+                        }
+                    } else {
+                        mutate_example(&mut frame, &mut rng);
+                    }
+                }
+                // Fuzz flips can cancel out, and two input files may have identical contents.
+                let mut retries = 0;
+                while frame.len() > 16 && !seen.insert(Sha256::digest(&frame)) {
+                    if retries < 8 {
+                        mutate_example(&mut frame, &mut rng);
+                    } else {
+                        let pos = rng.next_usize(frame.len());
+                        frame[pos] ^= 1 << rng.next_usize(8);
+                    }
+                    retries += 1;
+                }
+                wire.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+                wire.extend_from_slice(&frame);
+            }
+        }
+        wire
     }
 
     pub fn encode_wire(&self) -> Vec<u8> {
@@ -220,20 +295,61 @@ fn push_u64_ascii(buf: &mut Vec<u8>, mut val: u64) {
     buf.extend_from_slice(&tmp[pos..]);
 }
 
-fn load_custom_frames(dir: &Path) -> Result<Vec<Vec<u8>>, std::io::Error> {
-    let mut paths: Vec<PathBuf> = fs::read_dir(dir)?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.is_file())
-        .collect();
-    paths.sort();
-    let mut out = Vec::with_capacity(paths.len());
-    for p in paths {
-        if let Ok(bytes) = fs::read(p) {
-            out.push(bytes);
+fn randomize_symbol(byte: &mut u8, rng: &mut SplitMix64) -> bool {
+    let (base, count) = match *byte {
+        b'a'..=b'z' => (b'a', 26),
+        b'A'..=b'Z' => (b'A', 26),
+        b'0'..=b'9' => (b'0', 10),
+        _ => return false,
+    };
+    *byte = base + (*byte - base + 1 + rng.next_usize(count - 1) as u8) % count as u8;
+    true
+}
+
+fn mutate_example(frame: &mut Vec<u8>, rng: &mut SplitMix64) {
+    if frame.is_empty() {
+        frame.push(rng.next_u64() as u8);
+        return;
+    }
+    let start = rng.next_usize(frame.len());
+    let (left, right) = frame.split_at_mut(start);
+    let mut changes = 0;
+    for byte in right.iter_mut().chain(left) {
+        if randomize_symbol(byte, rng) {
+            changes += 1;
+            if changes == 4 {
+                break;
+            }
         }
     }
-    Ok(out)
+    if changes == 0 {
+        frame[start] ^= 1 << rng.next_usize(8);
+    }
+}
+
+fn load_custom_frames(dir: &Path) -> Result<Vec<Vec<u8>>, String> {
+    let dir_error = |e| format!("cannot read corpus directory {}: {e}", dir.display());
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(dir).map_err(dir_error)? {
+        let path = entry.map_err(dir_error)?.path();
+        let metadata = fs::metadata(&path)
+            .map_err(|e| format!("cannot inspect corpus file {}: {e}", path.display()))?;
+        if metadata.is_file() {
+            paths.push(path);
+        } else if !metadata.is_dir() {
+            return Err(format!("not a regular corpus file: {}", path.display()));
+        }
+    }
+    if paths.is_empty() {
+        return Err(format!("no examples in corpus directory {}", dir.display()));
+    }
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|path| {
+            fs::read(&path).map_err(|e| format!("cannot read corpus file {}: {e}", path.display()))
+        })
+        .collect()
 }
 
 pub fn encode_frames(frames: &[Vec<u8>]) -> Vec<u8> {
@@ -320,6 +436,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scaled_frames_are_unique_reproducible_and_keep_custom_shapes() {
+        let dir = std::env::temp_dir().join(format!("rf_shapes_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let sample = b"alpha=1234567;beta=89012;".repeat(1024);
+        fs::write(dir.join("example"), &sample).unwrap();
+        let corpus = Corpus::generate(&CorpusConfig {
+            custom_corpus_dir: Some(dir.clone()),
+            profile: CorpusProfile::Stress,
+            ..Default::default()
+        })
+        .unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(corpus.custom_count, 1);
+        let wire = corpus.scaled_wire(6);
+        assert_eq!(wire, corpus.scaled_wire(6));
+        let frames = decode_frame_slices(&wire).unwrap();
+        let mut seen = HashSet::new();
+        for (i, frame) in frames.iter().enumerate() {
+            assert!(frame.len() <= 16 || seen.insert(*frame));
+            let index = i % corpus.frames.len();
+            assert!(frame.len().abs_diff(corpus.frames[index].len()) <= 1);
+            if index == 0 {
+                assert_eq!(frame.len(), sample.len());
+                let mut changes = 0;
+                for (&a, &b) in frame.iter().zip(&sample) {
+                    if a != b {
+                        changes += 1;
+                        assert!(
+                            (a.is_ascii_digit() && b.is_ascii_digit())
+                                || (a.is_ascii_lowercase() && b.is_ascii_lowercase())
+                        );
+                    }
+                }
+                assert_eq!(changes, if i == 0 { 0 } else { 4 });
+            }
+        }
+        assert_eq!(frames.len(), corpus.frames.len() * 6);
+        assert!(wire.len().abs_diff(corpus.encode_wire().len() * 6) < wire.len() / 10);
+    }
+
+    #[test]
+    fn invalid_custom_corpus_reports_the_path() {
+        let dir = std::env::temp_dir().join(format!("rf_invalid_{}", std::process::id()));
+        let cfg = CorpusConfig {
+            custom_corpus_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        let check = |path: &Path| {
+            assert!(
+                Corpus::generate(&cfg)
+                    .unwrap_err()
+                    .contains(&path.display().to_string())
+            )
+        };
+        check(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        check(&dir);
+        #[cfg(unix)]
+        {
+            fs::write(dir.join("good"), b"example").unwrap();
+            let broken = dir.join("broken");
+            std::os::unix::fs::symlink(dir.join("missing"), &broken).unwrap();
+            check(&broken);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn wire_roundtrip() {
         let frames = vec![vec![], vec![1, 2, 3], b"hello=world\n".to_vec()];
         let wire = encode_frames(&frames);
@@ -341,19 +525,22 @@ mod tests {
             fuzz_cases: 4,
             profile: CorpusProfile::Standard,
             ..Default::default()
-        });
+        })
+        .unwrap();
         let sec_c = Corpus::generate(&CorpusConfig {
             property_cases: 4,
             fuzz_cases: 4,
             profile: CorpusProfile::Security,
             ..Default::default()
-        });
+        })
+        .unwrap();
         let stress_c = Corpus::generate(&CorpusConfig {
             property_cases: 4,
             fuzz_cases: 4,
             profile: CorpusProfile::Stress,
             ..Default::default()
-        });
+        })
+        .unwrap();
         assert_eq!(sec_c.frames.len(), std_c.frames.len() + 4);
         assert_eq!(stress_c.frames.len(), sec_c.frames.len() + 1);
         assert!(

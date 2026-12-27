@@ -15,6 +15,9 @@ pub fn run_arena(
     ai_cfg: &AiConfig,
     source_files: &[(Language, Option<Backend>, PathBuf)],
 ) -> Result<ArenaReport, String> {
+    if source_files.is_empty() {
+        ai_cfg.validate_generation()?;
+    }
     let proposer = ai_cfg.has_live_llm().then_some(ai_cfg as &dyn Proposer);
     redforge_core::arena::run_arena(
         cfg,

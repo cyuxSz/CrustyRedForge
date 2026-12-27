@@ -35,7 +35,11 @@ impl HardwareProfile {
     }
 
     pub fn format_digest(&self) -> String {
-        let mut parts = vec![format!("peak_rss={}KB", self.peak_rss_kb)];
+        let mut parts = vec![if self.peak_rss_kb == 0 {
+            "peak_rss=unavailable".into()
+        } else {
+            format!("peak_rss={}KB", self.peak_rss_kb)
+        }];
         if let Some(mf) = self.minor_page_faults {
             parts.push(format!("minor_faults={mf}"));
         }
@@ -214,7 +218,9 @@ fn collect_linux_gnu_time(
         .arg("-v")
         .file_arg(binary)
         .into_command();
-    if let Ok(out) = run_with_timeout(cmd, Some(tmp_in), false, timeout_ms) {
+    if let Ok(out) = run_with_timeout(cmd, Some(tmp_in), false, timeout_ms)
+        && out.status.success()
+    {
         for line in out.stderr.lines() {
             if line.contains("Maximum resident set size") {
                 prof.peak_rss_kb = parse_colon_u64(line).unwrap_or(0);
@@ -444,7 +450,7 @@ fn measure_windows_peak_rss_kb(
            Start-Sleep -Milliseconds 1\
          }};\
          try {{ $p.Refresh(); if ($p.PeakWorkingSet64 -gt $peak) {{ $peak = $p.PeakWorkingSet64 }} }} catch {{}};\
-         $p.WaitForExit();\
+         $p.WaitForExit();if ($p.ExitCode -ne 0) {{ exit 1 }};\
          try {{ $drainTask.Wait(1000) | Out-Null; $writeTask.Wait(1000) | Out-Null }} catch {{}};\
          Write-Output ([math]::Floor($peak / 1024))"
     );
@@ -468,6 +474,26 @@ fn parse_colon_u64(line: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn failed_run_has_no_peak_rss() {
+        if !Path::new("/usr/bin/time").is_file() {
+            return;
+        }
+        let input = TempInputFile::create(&[]).unwrap();
+        let mut profile = HardwareProfile::default();
+        collect_linux_gnu_time(
+            &mut profile,
+            Path::new("/usr/bin/false"),
+            &input,
+            5000,
+            RunPolicy::default(),
+        );
+        assert_eq!(profile.peak_rss_kb, 0);
+        assert!(profile.minor_page_faults.is_none());
+        assert!(profile.format_digest().contains("unavailable"));
+    }
 
     #[test]
     fn parses_gpu_stderr_markers() {

@@ -10,11 +10,14 @@ use redforge_core::compiler::{
     gc_stale_workspace_artifacts,
 };
 pub use redforge_core::contract::SecurityProfile;
-use redforge_core::contract::{CandidateProposal, Language, validate_repair_identity};
+use redforge_core::contract::{Backend, CandidateProposal, Language, validate_repair_identity};
 use redforge_core::corpus::{Corpus, CorpusConfig};
-use redforge_core::duel::{Duel, DuelGround, proven_score};
-use redforge_core::oracle::{BaselineOracle, EvalReport, Gate1Result, ScoreWeights, Telemetry};
+use redforge_core::duel::{Duel, DuelGround, Verdict, proven_score};
+use redforge_core::oracle::{
+    BaselineOracle, EvalReport, Gate1Result, ScoreWeights, Telemetry, sha256_hex,
+};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -206,6 +209,7 @@ pub enum ProgressEvent {
 #[derive(Debug, Clone)]
 struct BeamEntry {
     lang: Language,
+    fingerprint: String,
     code: String,
     score: f64,
     source_path: Option<PathBuf>,
@@ -217,9 +221,24 @@ struct BeamEntry {
 
 #[derive(Debug, Clone)]
 struct Build {
+    from_lang: Language,
+    strategy: String,
+    hypothesis: String,
     checked_bin: PathBuf,
     release_bin: PathBuf,
     telemetry: Telemetry,
+}
+
+fn fingerprint(lang: Language, backend: Backend, compiler: &str, code: &str) -> String {
+    format!(
+        "{lang:?}/{backend:?}/{compiler}/{}",
+        sha256_hex(code.as_bytes())
+    )
+}
+
+fn retain_distinct(beam: &mut Vec<BeamEntry>) {
+    let mut seen = HashSet::new();
+    beam.retain(|entry| seen.insert(entry.fingerprint.clone()));
 }
 
 struct PreparedCandidate {
@@ -267,6 +286,8 @@ where
         return Err("Evolution cycle cancelled by user".into());
     }
 
+    let corpus = Corpus::generate(&cfg.corpus)?;
+    ai_cfg.validate_generation()?;
     let toolchain = ToolchainStatus::detect();
     fs::create_dir_all(&cfg.workspace_dir).map_err(|e| e.to_string())?;
 
@@ -277,7 +298,6 @@ where
         )
     })?;
 
-    let corpus = Corpus::generate(&cfg.corpus);
     let base_dir = cfg.workspace_dir.join("baseline");
     let base_adapter = adapter_for(cfg.baseline_language);
     if !base_adapter.is_available(&toolchain) {
@@ -338,6 +358,12 @@ where
 
     let mut beam = vec![BeamEntry {
         lang: cfg.baseline_language,
+        fingerprint: fingerprint(
+            cfg.baseline_language,
+            base_backend,
+            &base_art.compiler_used,
+            &baseline_code,
+        ),
         code: baseline_code.clone(),
         score: 0.0,
         source_path: Some(cfg.baseline_source.clone()),
@@ -535,7 +561,7 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
 
         let results: Vec<Result<PreparedCandidate, CandidatePrepErr>> = thread::scope(|s| {
             let mut handles = Vec::new();
-            for initial_proposal in batch.candidates {
+            for (slot, initial_proposal) in batch.candidates.into_iter().enumerate() {
                 let ws = cfg.workspace_dir.clone();
                 let tc_ref = &toolchain;
                 let max_repairs = cfg.max_repair_attempts;
@@ -579,10 +605,10 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                         }
 
                         let cand_dir =
-                            ws.join(format!("gen_{generation}_{}_r{attempt}", proposal.id));
+                            ws.join(format!("gen_{generation}_{slot}{}_r{attempt}", proposal.id));
                         created_dirs.push(cand_dir.clone());
                         let crate_name = format!(
-                            "rf_g{}_{}_r{attempt}",
+                            "rf_g{}_{slot}{}_r{attempt}",
                             generation,
                             proposal.id.to_lowercase()
                         );
@@ -836,24 +862,27 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
                     } else {
                         0.0
                     };
-                    let rss_pct = if oracle.baseline_telemetry.hw.peak_rss_kb > 0 {
-                        (oracle.baseline_telemetry.hw.peak_rss_kb as f64
-                            - tel.hw.peak_rss_kb as f64)
-                            / oracle.baseline_telemetry.hw.peak_rss_kb as f64
-                            * 100.0
-                    } else {
-                        0.0
-                    };
-                    let _ = memory.record_verified_rule(
-                        &cfg.target_name,
-                        prev_best_lang.as_str(),
-                        prep.proposal.language.as_str(),
-                        &prep.proposal.strategy,
-                        &prep.proposal.hypothesis,
-                        report.score_delta,
-                        lat_pct,
-                        rss_pct,
-                    );
+                    let rss_pct =
+                        if oracle.baseline_telemetry.hw.peak_rss_kb > 0 && tel.hw.peak_rss_kb > 0 {
+                            (oracle.baseline_telemetry.hw.peak_rss_kb as f64
+                                - tel.hw.peak_rss_kb as f64)
+                                / oracle.baseline_telemetry.hw.peak_rss_kb as f64
+                                * 100.0
+                        } else {
+                            0.0
+                        };
+                    memory
+                        .record_hint(
+                            &cfg.target_name,
+                            prev_best_lang.as_str(),
+                            prep.proposal.language.as_str(),
+                            &prep.proposal.strategy,
+                            &prep.proposal.hypothesis,
+                            report.score_delta,
+                            lat_pct,
+                            rss_pct,
+                        )
+                        .map_err(|e| e.to_string())?;
                 }
 
                 let mut digest = tel.hw.format_digest();
@@ -866,12 +895,21 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
 
                 let entry = BeamEntry {
                     lang: prep.proposal.language,
+                    fingerprint: fingerprint(
+                        prep.proposal.language,
+                        prep.proposal.backend,
+                        &prep.artifact.compiler_used,
+                        &prep.proposal.source_code,
+                    ),
                     code: prep.proposal.source_code.clone(),
                     score: report.score_delta,
                     source_path: Some(prep.src_file.clone()),
                     work_dir: Some(prep.artifact.work_dir.clone()),
                     hw_digest: digest,
                     build: Some(Build {
+                        from_lang: prev_best_lang,
+                        strategy: prep.proposal.strategy.clone(),
+                        hypothesis: prep.proposal.hypothesis.clone(),
                         checked_bin: prep.artifact.gate1_binary().to_path_buf(),
                         release_bin: prep.artifact.binary_path.clone(),
                         telemetry: tel.clone(),
@@ -905,7 +943,7 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
 
         // Keep top-K diverse beam sorted by score descending
         beam.sort_by(|a, b| b.score.total_cmp(&a.score));
-        beam.dedup_by(|a, b| a.code == b.code && a.lang == b.lang);
+        retain_distinct(&mut beam);
         beam.truncate(cfg.beam_width.max(1));
 
         // Clean up losing candidate directories from this generation, plus rolling GC of stale
@@ -964,14 +1002,14 @@ Current Beam #1: score={:+.1} pts ({}), hw=[{}]{secondary_digest}",
     }
 
     let wanted = cfg.output_language.target_lang();
-    let finalists: Vec<&BeamEntry> = match wanted {
-        Some(req) => best_for_output_lang
-            .iter()
-            .chain(beam.iter().filter(|b| b.lang == req))
-            .collect(),
-        None => beam.iter().collect(),
-    };
-    let confirmed = confirm_champion(cfg, &oracle, &original, &finalists, is_cancelled)?;
+    let mut seen = HashSet::new();
+    let finalists: Vec<_> = best_for_output_lang
+        .iter()
+        .chain(&beam)
+        .filter(|b| wanted.is_none_or(|lang| b.lang == lang))
+        .filter(|b| b.build.is_some() && seen.insert(&b.fingerprint))
+        .collect();
+    let confirmed = confirm_champion(cfg, &oracle, &original, &finalists, &memory, is_cancelled)?;
     let best = &confirmed.entry;
     let outcome = LoopOutcome {
         target_name: cfg.target_name.clone(),
@@ -1001,14 +1039,33 @@ struct Confirmed {
     discarded: Vec<String>,
 }
 
-/// Takes the finalists from best to worst and returns the first one that still verifies and still
-/// beats the original on fresh inputs. The original wins when none does, except when the user
-/// asked for another language: there, a verified translation is the point even without a gain.
+fn best_duel<T>(weights: &ScoreWeights, results: Vec<(T, f64, Duel)>) -> Option<(T, f64, Duel)> {
+    let rank = |(_, score, duel): &(T, f64, Duel)| {
+        if weights.latency > 0.0
+            && weights.memory == 0.0
+            && weights.binary_size == 0.0
+            && weights.cpu_cycles == 0.0
+        {
+            duel.speedup.low
+        } else {
+            *score
+        }
+    };
+    results.into_iter().reduce(|best, next| {
+        if rank(&next) > rank(&best) {
+            next
+        } else {
+            best
+        }
+    })
+}
+
 fn confirm_champion(
     cfg: &LoopConfig,
     oracle: &BaselineOracle,
     original: &BeamEntry,
     finalists: &[&BeamEntry],
+    memory: &EvolutionaryMemory,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<Confirmed, String> {
     let translation = cfg
@@ -1017,12 +1074,13 @@ fn confirm_champion(
         .is_some_and(|wanted| wanted != original.lang);
     let mut discarded = Vec::new();
     let mut ground = None;
+    let mut results = Vec::new();
     for &finalist in finalists {
         if is_cancelled() {
             break;
         }
         let Some(build) = &finalist.build else {
-            break;
+            continue;
         };
         let ground = match &mut ground {
             Some(ground) => ground,
@@ -1052,24 +1110,49 @@ fn confirm_champion(
                     &duel,
                     &cfg.weights,
                 );
-                if score > 0.0 || translation {
-                    return Ok(Confirmed {
-                        entry: BeamEntry {
-                            score,
-                            ..finalist.clone()
-                        },
-                        duel: Some(duel),
-                        discarded,
-                    });
+                if score <= 0.0 && !translation {
+                    discarded.push(format!("{label}: no gain beyond the noise ({duel})"));
+                    continue;
                 }
-                discarded.push(format!("{label}: no gain beyond the noise ({duel})"));
+                if score > 0.0 && duel.verdict == Verdict::Faster {
+                    let base = oracle.baseline_telemetry.hw.peak_rss_kb;
+                    let rss = build.telemetry.hw.peak_rss_kb;
+                    let rss_pct = if base > 0 && rss > 0 {
+                        100.0 * (1.0 - rss as f64 / base as f64)
+                    } else {
+                        0.0
+                    };
+                    memory
+                        .record_verified_rule(
+                            &cfg.target_name,
+                            build.from_lang.as_str(),
+                            label,
+                            &build.strategy,
+                            &build.hypothesis,
+                            score,
+                            100.0 * (1.0 - 1.0 / duel.speedup.median),
+                            rss_pct,
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+                results.push((finalist, score, duel));
             }
             Err(reason) => discarded.push(format!("{label}: {reason}")),
         }
     }
+    let (entry, duel) = match best_duel(&cfg.weights, results) {
+        Some((winner, score, duel)) => (
+            BeamEntry {
+                score,
+                ..winner.clone()
+            },
+            Some(duel),
+        ),
+        None => (original.clone(), None),
+    };
     Ok(Confirmed {
-        entry: original.clone(),
-        duel: None,
+        entry,
+        duel,
         discarded,
     })
 }
@@ -1077,4 +1160,60 @@ fn confirm_champion(
 pub fn save_outcome_json(outcome: &LoopOutcome, out_path: &Path) -> Result<(), String> {
     let json = serde_json::to_string_pretty(outcome).map_err(|e| e.to_string())?;
     fs::write(out_path, json).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use redforge_core::duel::Interval;
+
+    #[test]
+    fn beam_removes_nonadjacent_copies_but_keeps_other_compilers() {
+        let entry = |code: &str, backend| BeamEntry {
+            lang: Language::Rust,
+            fingerprint: fingerprint(Language::Rust, backend, "rust", code),
+            code: code.into(),
+            score: 0.,
+            source_path: None,
+            work_dir: None,
+            hw_digest: String::new(),
+            build: None,
+        };
+        let mut beam = vec![
+            entry("a", Backend::Llvm),
+            entry("b", Backend::Llvm),
+            entry("a", Backend::Llvm),
+            entry("a", Backend::Forge),
+        ];
+        retain_distinct(&mut beam);
+        assert_eq!(beam.len(), 3);
+        assert_ne!(beam[0].fingerprint, beam[2].fingerprint);
+    }
+
+    #[test]
+    fn later_duel_can_win_by_lower_bound_or_weighted_score() {
+        let duel = |low, median| Duel {
+            seed: 1,
+            rounds: 9,
+            speedup: Interval {
+                low,
+                median,
+                high: 2.,
+            },
+            verdict: Verdict::Faster,
+            compute_speedup: None,
+        };
+        let a = duel(1.05, 1.8);
+        let b = duel(1.3, 1.4);
+        let time = ScoreWeights {
+            latency: 100.,
+            memory: 0.,
+            cpu_cycles: 0.,
+            binary_size: 0.,
+        };
+        let mixed = ScoreWeights::default();
+        let wins = vec![("first", 20., a), ("second", 10., b)];
+        assert_eq!(best_duel(&time, wins.clone()).unwrap().0, "second");
+        assert_eq!(best_duel(&mixed, wins).unwrap().0, "first");
+    }
 }

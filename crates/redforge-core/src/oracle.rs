@@ -72,7 +72,7 @@ pub struct BaselineOracle {
     pub expected_sha256: String,
     pub baseline_telemetry: Telemetry,
     pub timeout_ms: u64,
-    /// Optional Gate 2 repetition multiplier (>1 scales stream work above `execve` startup noise).
+    /// Optional Gate 2 corpus multiplier (>1 scales stream work above `execve` startup noise).
     pub bench_scale: usize,
     gate1_wire: Vec<u8>,
     bench_wire: Vec<u8>,
@@ -87,19 +87,6 @@ pub struct RunCapture {
     pub stdout: Vec<u8>,
     pub stderr: String,
     pub elapsed_ms: f64,
-}
-
-/// Repeats a framed wire stream `scale` times so Gate 2 measurements exceed process startup noise.
-pub fn scale_wire_stream(wire: &[u8], scale: usize) -> Vec<u8> {
-    let n = scale.max(1);
-    if n == 1 {
-        return wire.to_vec();
-    }
-    let mut out = Vec::with_capacity(wire.len().saturating_mul(n));
-    for _ in 0..n {
-        out.extend_from_slice(wire);
-    }
-    out
 }
 
 /// Runs a binary isolated and supervised: `timeout_ms` and the output caps of the policy are
@@ -333,7 +320,7 @@ impl BaselineOracle {
     }
 
     /// Establishes the baseline oracle with an optional Gate 2 scaling factor (`bench_scale >= 1`)
-    /// so Gate 1 runs on the exact corpus while Gate 2 benchmarks a repeated stream to overcome
+    /// so Gate 1 runs on the exact corpus while Gate 2 benchmarks fresh frames to overcome
     /// `execve` startup noise. Pre-encodes wires and caches shared `TempInputFile`s once for the
     /// entire multi-generation session.
     #[allow(clippy::too_many_arguments)]
@@ -371,7 +358,7 @@ impl BaselineOracle {
             Some(raw) => scaled_policy(base_policy, raw.len(), scale)?,
             None => base_policy,
         };
-        let bench_wire = scale_wire_stream(&gate1_wire, scale);
+        let bench_wire = corpus.scaled_wire(scale);
         let shared_bench_in = if scale == 1 {
             None
         } else {
@@ -429,9 +416,13 @@ impl BaselineOracle {
     }
 
     /// Keep the single-size duel if the optional larger run misses its deadline.
-    pub(crate) fn prepare_large_duel(&mut self, scale: usize) -> Result<(), String> {
+    pub(crate) fn prepare_large_duel(
+        &mut self,
+        corpus: &Corpus,
+        scale: usize,
+    ) -> Result<(), String> {
         let policy = scaled_policy(self.baseline_policy, self.expected_raw.len(), scale)?;
-        let wire = scale_wire_stream(&self.gate1_wire, scale);
+        let wire = corpus.scaled_wire(scale);
         let file = TempInputFile::create(&wire);
         let run = match &file {
             Some(tf) => run_binary_once_from_file_with_policy(
@@ -645,7 +636,9 @@ impl BaselineOracle {
                 telemetry.warning_count = warning_count;
                 let base_rss = self.baseline_telemetry.hw.peak_rss_kb;
                 let cand_rss = telemetry.hw.peak_rss_kb;
-                if base_rss > 0 && cand_rss > base_rss.saturating_mul(5) / 2 {
+                if base_rss == 0 || cand_rss == 0 {
+                    telemetry.rss_regression_warning = Some("Peak RSS unavailable for baseline or candidate; memory gain counted as zero".into());
+                } else if cand_rss > base_rss.saturating_mul(5) / 2 {
                     let ratio = (cand_rss as f64) / (base_rss as f64);
                     telemetry.rss_regression_warning = Some(format!(
                         "Peak RSS spiked {ratio:.2}x above baseline ({cand_rss}KB vs {base_rss}KB — potential O(max_id)/DoS allocation)"
@@ -790,7 +783,7 @@ impl BaselineOracle {
 }
 
 /// Positive score means improvement over baseline (e.g., +50.0, +10.0).
-/// Automatically renormalizes weights when optional telemetry (e.g., `peak_rss_kb == 0`) is unavailable.
+/// Missing RSS contributes zero without redistributing its weight.
 pub fn compute_score_delta(base: &Telemetry, cand: &Telemetry, w: &ScoreWeights) -> f64 {
     compute_score_delta_with_quality(base, cand, w, cand.warning_count)
 }
@@ -817,7 +810,7 @@ pub fn compute_score_delta_with_quality(
         return 0.0;
     }
 
-    let mut available_weight = 0.0;
+    let mut available_weight = w.memory;
     let mut weighted_sum = 0.0;
 
     let d_time = if base.median_ms > 0.0 {
@@ -831,7 +824,6 @@ pub fn compute_score_delta_with_quality(
 
     if base.hw.peak_rss_kb > 0 && cand.hw.peak_rss_kb > 0 {
         let d_mem = pct_improve(base.hw.peak_rss_kb as f64, cand.hw.peak_rss_kb as f64);
-        available_weight += w.memory;
         weighted_sum += w.memory * d_mem;
     }
 
@@ -923,7 +915,7 @@ mod tests {
     }
 
     #[test]
-    fn score_delta_renormalizes_when_rss_unavailable() {
+    fn missing_rss_scores_like_unchanged_memory() {
         let base = Telemetry {
             min_ms: 9.0,
             median_ms: 10.0,
@@ -955,7 +947,18 @@ mod tests {
             },
         };
         let score = compute_score_delta(&base, &cand, &ScoreWeights::default());
-        assert!((score - 50.0).abs() < 0.01, "expected 50.0, got {score}");
+        assert_eq!(score, 32.5);
+        let mut measured_base = base.clone();
+        let mut measured_cand = cand.clone();
+        measured_base.hw.peak_rss_kb = 1024;
+        measured_cand.hw.peak_rss_kb = 1024;
+        for (b, c) in [
+            (&measured_base, &cand),
+            (&base, &measured_cand),
+            (&measured_base, &measured_cand),
+        ] {
+            assert_eq!(score, compute_score_delta(b, c, &ScoreWeights::default()));
+        }
     }
 
     #[test]
