@@ -299,6 +299,12 @@ fn main() {
     assert!(first("heap_at_peak").contains("keeps_memory"), "{json}");
     assert!(json["file_bytes"]["total"].as_u64() > Some(0), "{json}");
     assert_eq!(json["missing"].as_array().map(Vec::len), Some(0), "{json}");
+    let stripped = Command::new("strip").arg(dir.join(&program)).status();
+    assert!(stripped.expect("run strip").success());
+    let out = koval(&dir, &["hotspots", "--program", &program]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("without `strip`"), "{text}");
+    assert!(!text.contains("???"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

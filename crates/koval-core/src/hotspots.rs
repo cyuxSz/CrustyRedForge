@@ -16,6 +16,7 @@ use std::process::Command;
 
 /// Valgrind runs programs tens of times slower.
 const SLOWDOWN: u64 = 50;
+const NO_SYMBOLS: &str = "the program has no symbols; build it without `strip`";
 
 /// One function and what it costs by itself, without the functions it calls.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -36,6 +37,8 @@ pub struct Costs {
 pub struct HotspotReport {
     /// Fingerprint of the program that was measured.
     pub program_sha256: String,
+    /// Another one than zero usually means that what was measured is an error.
+    pub exit_code: i32,
     /// Instructions the program ran. Waiting for the disk, the network or a lock is not here.
     pub instructions: Option<Costs>,
     /// Bytes of the heap at the moment it was largest.
@@ -60,6 +63,19 @@ impl Costs {
         spots.sort_by(|a, b| b.amount.cmp(&a.amount).then_with(|| a.name.cmp(&b.name)));
         spots.truncate(top);
         Self { total, spots }
+    }
+
+    /// Whether most of what is shown has no name, as in a program built with `strip`.
+    fn is_nameless(&self) -> bool {
+        let (mut named, mut nameless) = (0, 0);
+        for spot in &self.spots {
+            if spot.name.starts_with("0x") || spot.name.starts_with("???") {
+                nameless += spot.amount;
+            } else {
+                named += spot.amount;
+            }
+        }
+        nameless > named
     }
 }
 
@@ -169,9 +185,7 @@ fn parse_dhat(text: &str, top: usize) -> Result<Costs, String> {
 
 /// Size of each symbol from `nm --print-size --demangle`: address, size, kind and name.
 fn parse_nm(text: &str, file_bytes: u64, top: usize) -> Costs {
-    let mut seen = std::collections::HashSet::new();
-    let mut costs: HashMap<String, u64> = HashMap::new();
-    let mut named = 0;
+    let mut symbols = Vec::new();
     for line in text.lines() {
         let mut fields = line.splitn(4, ' ');
         let (Some(address), Some(size), Some(kind), Some(name)) =
@@ -179,13 +193,21 @@ fn parse_nm(text: &str, file_bytes: u64, top: usize) -> Costs {
         else {
             continue;
         };
-        let Ok(size) = u64::from_str_radix(size, 16) else {
-            continue;
-        };
-        // Zeroed data takes no room in the file, and two names can share one address.
-        if matches!(kind, "b" | "B") || !seen.insert(address.to_string()) {
-            continue;
+        let hex = |text| u64::from_str_radix(text, 16).ok();
+        // Zeroed data takes no room in the file.
+        if let (Some(from), Some(size)) = (hex(address), hex(size))
+            && !matches!(kind, "b" | "B")
+        {
+            symbols.push((from, from.saturating_add(size), name));
         }
+    }
+    symbols.sort_unstable();
+    let mut costs: HashMap<String, u64> = HashMap::new();
+    let (mut named, mut end) = (0, 0);
+    for (from, to, name) in symbols {
+        // Two names can share a part, which only counts once.
+        let size = to.saturating_sub(from.max(end));
+        end = end.max(to);
         *costs.entry(name.into()).or_default() += size;
         named += size;
     }
@@ -203,23 +225,45 @@ struct Tool<'a> {
     case: &'a Prepared<'a>,
     program: Invocation<'a>,
     valgrind: PathBuf,
+    exit_code: i32,
 }
 
 impl Tool<'_> {
-    /// Runs the program under one tool of Valgrind and returns what the tool wrote.
-    fn run(&self, tool: &str) -> Result<String, String> {
+    /// Runs the program under one tool of Valgrind and returns the costs of its largest process: a
+    /// program that divides itself leaves a report for each.
+    fn run(
+        &self,
+        tool: &str,
+        parse: impl Fn(&str) -> Result<Costs, String>,
+    ) -> Result<Costs, String> {
         let out = PrivateDir::new("koval_hotspots").map_err(|e| e.to_string())?;
-        let file = out.path().join("report");
         let dir = fresh_folder(self.case.files.as_deref())?;
         let mut cmd = Command::new(&self.valgrind);
         cmd.arg(format!("--tool={tool}"))
-            .arg(format!("--{tool}-out-file={}", file.display()))
-            .arg(self.program.program)
-            .args(self.program.args);
+            .arg(format!("--{tool}-out-file={}/%p", out.path().display()));
+        if tool == "callgrind" {
+            // The reader expects one position in each line.
+            cmd.args(["--dump-instr=no", "--dump-line=yes"]);
+        }
+        cmd.arg(self.program.program).args(self.program.args);
         self.program.prepare(&mut cmd, dir.path());
-        let limits = Limits::with_timeout(self.program.timeout_ms.saturating_mul(SLOWDOWN));
-        run_supervised(cmd, self.program.input()?, false, &limits)?;
-        std::fs::read_to_string(&file).map_err(|_| format!("{tool} wrote no report"))
+        let limits = Limits {
+            end_leftovers: true,
+            ..Limits::with_timeout(self.program.timeout_ms.saturating_mul(SLOWDOWN))
+        };
+        let run = run_supervised(cmd, self.program.input()?, false, &limits)?;
+        if run.status.code() != Some(self.exit_code) {
+            return Err(format!("the program does not end the same under {tool}"));
+        }
+        let mut largest: Option<Costs> = None;
+        for entry in std::fs::read_dir(out.path()).map_err(|e| e.to_string())? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            let costs = parse(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)?;
+            if largest.as_ref().is_none_or(|l| costs.total > l.total) {
+                largest = Some(costs);
+            }
+        }
+        largest.ok_or_else(|| format!("{tool} wrote no report"))
     }
 }
 
@@ -241,7 +285,7 @@ fn symbols(program: &Path, file_bytes: u64, top: usize) -> Result<Costs, String>
     let run = run_supervised(cmd, input, true, &Limits::with_timeout(60_000))?;
     let costs = parse_nm(&String::from_utf8_lossy(&run.stdout), file_bytes, top);
     if costs.spots.is_empty() {
-        return Err("the program has no symbols; build it without `strip`".into());
+        return Err(NO_SYMBOLS.into());
     }
     Ok(costs)
 }
@@ -263,7 +307,8 @@ pub fn find_hotspots(
         ..Default::default()
     };
     on_step("Checking that the program runs");
-    case.run(&case.invoke(&program, &case.case.args))?;
+    let (answer, _) = case.run(&case.invoke(&program, &case.case.args))?;
+    report.exit_code = answer.exit_code;
 
     match resolve_exe_path("valgrind").filter(|_| cfg!(target_os = "linux")) {
         Some(valgrind) => {
@@ -271,17 +316,25 @@ pub fn find_hotspots(
                 case: &case,
                 program: case.invoke(&program, &case.case.args),
                 valgrind,
+                exit_code: answer.exit_code,
             };
             on_step("Counting the instructions of each function");
-            match tool
-                .run("callgrind")
-                .map(|text| parse_callgrind(&text, top))
-            {
-                Ok(costs) => report.instructions = Some(costs),
+            match tool.run("callgrind", |text| Ok(parse_callgrind(text, top))) {
+                Ok(costs) => {
+                    if costs.is_nameless() {
+                        report.missing.push(format!("most names: {NO_SYMBOLS}"));
+                    }
+                    report.instructions = Some(costs);
+                }
                 Err(e) => report.missing.push(format!("work: {e}")),
             }
             on_step("Finding who holds the memory");
-            match tool.run("dhat").and_then(|text| parse_dhat(&text, top)) {
+            match tool.run("dhat", |text| parse_dhat(text, top)) {
+                Ok(costs) if costs.is_nameless() => {
+                    report
+                        .missing
+                        .push(format!("who holds the memory: {NO_SYMBOLS}"));
+                }
                 Ok(costs) => report.heap_at_peak = Some(costs),
                 Err(e) => report.missing.push(format!("memory: {e}")),
             }
@@ -301,6 +354,12 @@ pub fn find_hotspots(
 impl HotspotReport {
     pub fn summary(&self) -> String {
         let mut lines = Vec::new();
+        if self.exit_code != 0 {
+            lines.push(format!(
+                "Careful: the program ended with code {}, so this may only be its error",
+                self.exit_code
+            ));
+        }
         for (title, unit, costs) in [
             ("Work", "instructions", &self.instructions),
             ("Memory at its peak", "bytes of heap", &self.heap_at_peak),
@@ -325,6 +384,22 @@ impl HotspotReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shared_part_of_the_file_counts_once() {
+        let costs = parse_nm("1000 c00 T a\n1100 c00 T b\n", 4096, 9);
+        let sum: u64 = costs.spots.iter().map(|s| s.amount).sum();
+        assert_eq!((sum, costs.spots[0].amount), (4096, 0xc00));
+    }
+
+    #[test]
+    fn a_program_without_symbols_is_noticed() {
+        let nameless = |name: &str| {
+            let costs = HashMap::from([(name.to_string(), 90), ("main".to_string(), 10)]);
+            Costs::new(costs, 100, 5).is_nameless()
+        };
+        assert!(nameless("0x1a6ac0") && nameless("???") && !nameless("work"));
+    }
 
     fn named(costs: &Costs) -> Vec<(&str, u64)> {
         let spots = costs.spots.iter();
