@@ -20,7 +20,7 @@ const MIN_ROUNDS: usize = 6;
 pub struct Mark {
     /// System and processor. Marks of another one cannot be compared.
     pub platform: String,
-    /// Fingerprint of the arguments, the input and the names of the outputs.
+    /// Fingerprint of the arguments, the input, the files and the names of the outputs.
     pub case_sha256: String,
     pub exit_code: i32,
     pub binary_bytes: u64,
@@ -57,12 +57,38 @@ pub struct BudgetReport {
     pub exceeded: Vec<String>,
 }
 
+/// Path and fingerprint of every file of a folder, in an order that never changes.
+fn folder_fingerprints(
+    dir: &Path,
+    name: &str,
+    found: &mut Vec<String>,
+) -> Result<(), std::io::Error> {
+    let mut entries = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        let name = format!("{name}/{}", entry.file_name().to_string_lossy());
+        if entry.file_type()?.is_dir() {
+            folder_fingerprints(&entry.path(), &name, found)?;
+        } else {
+            found.push(format!(
+                "{name} {}",
+                sha256_hex(&std::fs::read(entry.path())?)
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn fingerprint(case: &Prepared) -> Result<String, String> {
     let input = case.stdin.as_deref().map(std::fs::read).transpose();
     let input = input.map_err(|e| format!("reading the input: {e}"))?;
+    let mut files = Vec::new();
+    if let Some(dir) = &case.files {
+        folder_fingerprints(dir, "", &mut files).map_err(|e| format!("reading the files: {e}"))?;
+    }
     let outputs: Vec<_> = case.case.outputs.iter().map(|p| p.display()).collect();
     let text = format!(
-        "{:?} {:?} {:?}",
+        "{:?} {:?} {:?} {files:?}",
         case.case.args,
         outputs.iter().map(ToString::to_string).collect::<Vec<_>>(),
         input.as_deref().map(sha256_hex)
@@ -110,6 +136,10 @@ impl Mark {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        // A mistyped path must not cost somebody a file.
+        if path.exists() {
+            Self::load(path).map_err(|e| format!("it was not replaced: {e}"))?;
+        }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         std::fs::write(path, json + "\n")
             .map_err(|e| format!("writing the mark {}: {e}", path.display()))
@@ -129,7 +159,7 @@ impl Mark {
             ));
         }
         if self.case_sha256 != now.case_sha256 {
-            return Err("the mark was taken with other arguments, input or outputs".into());
+            return Err("the mark was taken with other arguments, input, files or outputs".into());
         }
         if self.exit_code != now.exit_code {
             return Err(format!(
@@ -137,7 +167,11 @@ impl Mark {
                 now.exit_code, self.exit_code
             ));
         }
-        let over = |before: f64, after: f64, limit: f64| after > before * (1.0 + limit / 100.0);
+        let damaged = |peak: &Spread| peak.low > peak.median || peak.median > peak.high;
+        if self.peak_memory_kb.as_ref().is_some_and(damaged) {
+            return Err("the mark is damaged: its memory is not in order".into());
+        }
+        let over = |before: f64, after: f64, limit: f64| (after - before) * 100.0 > limit * before;
         let mut exceeded = Vec::new();
         let (before, after) = (self.binary_bytes, now.binary_bytes);
         if over(before as f64, after as f64, budget.larger) {
@@ -165,7 +199,10 @@ impl Mark {
                 }
             }
             (Some(_), None) => return Err("memory cannot be measured here any more".into()),
-            (None, _) => {}
+            (None, Some(_)) => {
+                return Err("the mark has no memory in it; save it again here".into());
+            }
+            (None, None) => {}
         }
         if let Some(limit) = budget.slower
             && now.time_ms.low > self.time_ms.high
@@ -263,6 +300,47 @@ mod tests {
     }
 
     #[test]
+    fn growth_of_exactly_the_limit_fits() {
+        let budget = Budget {
+            larger: 13.0,
+            ..Budget::default()
+        };
+        let old = mark(10_000, [1000; 3], [10.0; 3]);
+        let over = |bytes| {
+            let now = mark(bytes, [1000; 3], [10.0; 3]);
+            old.check(now, &budget).unwrap().exceeded.len()
+        };
+        assert_eq!((over(11_300), over(11_301)), (0, 1));
+    }
+
+    #[test]
+    fn a_mark_notices_other_files_and_never_replaces_something_else() {
+        let dir = crate::sandbox::PrivateDir::new("koval_budget").unwrap();
+        let files = dir.path().join("files");
+        std::fs::create_dir_all(files.join("sub")).unwrap();
+        let case = Case {
+            files: Some(files.clone()),
+            timeout_ms: 1000,
+            ..Default::default()
+        };
+        let print = |text: &str| {
+            std::fs::write(files.join("sub/data"), text).unwrap();
+            fingerprint(&case.prepare().unwrap()).unwrap()
+        };
+        let first = print("one");
+        assert_ne!(first, print("two"));
+        assert_eq!(first, print("one"));
+
+        let new = mark(1, [1; 3], [1.0; 3]);
+        let path = dir.path().join("mark.json");
+        new.save(&path).unwrap();
+        new.save(&path).unwrap();
+        std::fs::write(&path, "[package]").unwrap();
+        assert!(new.save(&path).unwrap_err().contains("not replaced"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[package]");
+    }
+
+    #[test]
     fn what_cannot_be_compared_is_an_error_and_not_a_pass() {
         let old = mark(1000, [1000; 3], [10.0; 3]);
         let budget = Budget::default();
@@ -276,6 +354,12 @@ mod tests {
             change(&mut now);
             assert!(old.check(now, &budget).is_err());
         }
+        let mut without = old.clone();
+        without.peak_memory_kb = None;
+        assert!(without.check(old.clone(), &budget).is_err());
+        let mut damaged = old.clone();
+        damaged.peak_memory_kb.as_mut().unwrap().low = 9999;
+        assert!(damaged.check(old.clone(), &budget).is_err());
         let wrong = Budget {
             larger: f64::NAN,
             ..budget
