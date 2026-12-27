@@ -57,14 +57,10 @@ jobs:
       - name: Zero warnings
         run: cargo clippy --locked -p koval-core -p koval-evolve -p koval-lang-js -p koval-cli --all-targets -- -D warnings
 
-      - name: Core and command line
-        run: |
-          cargo test --locked -p koval-core --lib
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --locked -p koval-cli
-
       - name: Memory is really measured
         run: |
+          cargo build --locked -p koval-cli
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $kernel = "examples/kernels/rust_baseline/src/main.rs"
           $koval = "target/debug/koval.exe"
           $doctor = & $koval doctor | ConvertFrom-Json
@@ -73,6 +69,37 @@ jobs:
           $peak = $result.duel_details.peak_memory_kb
           if (-not ($peak.baseline.median -gt 0 -and $peak.candidate.median -gt 0)) { throw "no peak memory" }
           "Peak memory: $($peak.baseline.median) KB" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Core and command line
+        run: |
+          cargo test --locked -p koval-core --lib
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked -p koval-cli
+
+      - name: What the linker gets and how long PowerShell takes
+        if: failure()
+        run: |
+          # Outside the workspace, which does not list it.
+          Copy-Item -Recurse examples/kernels/rust_baseline "$env:RUNNER_TEMP/kernel"
+          $env:CARGO_PROFILE_RELEASE_LTO = "thin"
+          $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1"
+          foreach ($cpu in "x86-64", "x86-64-v3", "native") {
+            "== target-cpu=$cpu"
+            $env:RUSTFLAGS = "-C target-cpu=$cpu --print link-args --verbose"
+            cargo build --release --manifest-path "$env:RUNNER_TEMP/kernel/Cargo.toml" --target-dir "$env:RUNNER_TEMP/$cpu" 2>&1
+          }
+          rustc --print cfg -C target-cpu=native
+          $modules = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules"
+          foreach ($path in $null, $modules) {
+            $info = [System.Diagnostics.ProcessStartInfo]::new("powershell", '-NoProfile -NonInteractive -Command "Add-Type -TypeDefinition \"public class A{}\"; $env:PSModulePath"')
+            $info.EnvironmentVariables.Clear()
+            foreach ($name in "SystemRoot", "TEMP", "TMP") { $info.EnvironmentVariables[$name] = [Environment]::GetEnvironmentVariable($name) }
+            if ($path) { $info.EnvironmentVariables["PSModulePath"] = $path }
+            $info.UseShellExecute = $false
+            $time = Measure-Command { $run = [System.Diagnostics.Process]::Start($info); if (-not $run.WaitForExit(120000)) { $run.Kill() } }
+            "PowerShell with modules '$path': $($time.TotalSeconds) s"
+          }
+          exit 0
 
   modules:
     runs-on: ubuntu-24.04

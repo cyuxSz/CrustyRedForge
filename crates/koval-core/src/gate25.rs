@@ -846,6 +846,13 @@ mod tests {
         .expect("Gate 2.5 sweep must succeed");
 
         assert!(report.variants.len() >= 3);
+        let failed: Vec<_> = report
+            .variants
+            .iter()
+            .filter(|v| !v.gate1_passed && !v.skipped)
+            .map(|v| (&v.profile_id, &v.notes))
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
         for id in [
             "default_release",
             "target_cpu_native",
