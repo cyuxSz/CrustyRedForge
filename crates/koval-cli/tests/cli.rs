@@ -257,6 +257,7 @@ fn two_builds_of_a_program_are_compared_with_their_own_files() {
 }
 
 #[test]
+#[ignore = "needs Valgrind and nm: run it with `-- --ignored`"]
 fn hotspots_name_the_function_that_does_the_work() {
     let dir = work_dir("hotspots");
     std::fs::write(
@@ -292,12 +293,10 @@ fn main() {
             .unwrap_or("")
             .to_string()
     };
-    if json["instructions"].is_null() {
-        assert!(!json["missing"].as_array().unwrap().is_empty());
-    } else {
-        assert!(first("instructions").contains("heavy_work"), "{json}");
-        assert!(first("heap_at_peak").contains("keeps_memory"), "{json}");
-    }
+    assert!(first("instructions").contains("heavy_work"), "{json}");
+    assert!(first("heap_at_peak").contains("keeps_memory"), "{json}");
+    assert!(json["file_bytes"]["total"].as_u64() > Some(0), "{json}");
+    assert_eq!(json["missing"].as_array().map(Vec::len), Some(0), "{json}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
