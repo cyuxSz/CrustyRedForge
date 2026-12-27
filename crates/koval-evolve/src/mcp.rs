@@ -312,7 +312,7 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
         },
         {
             "name": "koval_budget",
-            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true },
             "description": "Save a mark of the size, memory and time of a program, or check a new build against it. It runs without a sandbox, so it needs allow_unsandboxed and a program the user trusts.",
             "inputSchema": {
                 "type": "object",
