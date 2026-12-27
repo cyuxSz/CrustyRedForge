@@ -112,7 +112,8 @@ impl Request {
 }
 
 fn reduction(before: u64, after: u64) -> f64 {
-    (1.0 - after as f64 / before as f64) * 100.0
+    // Multiplied first, so that a round percentage comes out exact.
+    (before as f64 - after as f64) * 100.0 / before as f64
 }
 
 impl Limits {
@@ -272,6 +273,7 @@ mod tests {
         assert!(score(6_000, 1200, &a_bit_slower) < 0.0, "too large");
         assert!(score(0, 1000, &a_bit_slower) < 0.0, "not measured");
 
+        assert_eq!(reduction(100_000, 90_000), 10.0);
         let limits = Limits {
             less_memory: Some(2.0),
             ..Default::default()
