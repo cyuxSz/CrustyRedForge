@@ -428,7 +428,6 @@ impl Comparison<'_> {
     fn time_after(&self) -> Result<f64, Stop> {
         let (answer, ms) = self.case.run(&self.after).map_err(Stop::Rejected)?;
         let identical = self
-            .cfg
             .tolerance
             .compare(&self.expected, &answer)
             .map_err(Stop::Rejected)?;
