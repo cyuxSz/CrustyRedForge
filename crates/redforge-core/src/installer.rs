@@ -413,9 +413,8 @@ fn install_archive(
     let result = fs::rename(staged, target)
         .map_err(|e| format!("moving into {}: {e}", target.display()))
         .and_then(|()| {
-            link(&target.join(bin), bin_dir, work).map_err(|error| {
+            link(&target.join(bin), bin_dir, work).inspect_err(|_| {
                 let _ = fs::rename(target, staged);
-                error
             })
         });
     if let Err(error) = &result
@@ -436,10 +435,10 @@ fn link(program: &Path, bin_dir: &Path, work: &Path) -> Result<(), String> {
     let name = program.file_name().ok_or("program without a name")?;
     let at = bin_dir.join(name);
     fs::create_dir_all(bin_dir).map_err(|e| e.to_string())?;
-    if let Ok(meta) = fs::symlink_metadata(&at) {
-        if !meta.file_type().is_symlink() {
-            return Err(format!("{} exists and is not a link", at.display()));
-        }
+    if let Ok(meta) = fs::symlink_metadata(&at)
+        && !meta.file_type().is_symlink()
+    {
+        return Err(format!("{} exists and is not a link", at.display()));
     }
     let pending = work.join("pending-link");
     std::os::unix::fs::symlink(program, &pending)
