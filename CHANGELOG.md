@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+- **Results you can trust:** a finalist has to beat the original in a duel, in turns and on fresh inputs, and every speedup comes with its 95% interval. The compiler flag sweep is settled the same way. A program does not win against itself.
+- **Isolation by need:** inside `bwrap` a candidate starts from an empty root and sees only the system libraries, its program and its input. `blood profile` runs under the same rules on a private copy of the package. A run can no longer read home folders, the project or `/etc`.
+- **Modules:** the core has no network, database or model. `ai` and `js` are optional features of the CLI.
+- **`redforge modules` and `redforge setup`:** say which compilers are missing and install them from their official source, checked by SHA-256, only after a yes.
+- **Go** as a language, and **JavaScript** as an experimental module (`redforge js`).
+- **MCP:** `redforge_modules`, `redforge_setup` and `redforge_compare_javascript`; the arena declares `bench_runs`. An installer can no longer write into the protocol's output.
+- **App:** an arena tab with the margin of error of every duel, a tab with the state of the compilers, and the champion's confirmation after each cycle.
+- **Fixes:** a process left holding a pipe is reported as such instead of as a missed deadline, and the output of a candidate has a limit.
+- **Documentation:** the arena table now shows what CI measures, about 2x for whole processes, in place of the 3.43x of one older machine.
+- **CI:** every test, the app included, runs on each pull request.
+
 ## v1.6.0
 - **Gate 2.5 — Automated Compiler Flag & 2-Stage PGO Recompilation Sweep (`gate25.rs`, `redforge sweep`, MCP tool #9 `redforge_gate25_sweep`):**
   - Evaluates safe recompilation permutations on any winning Rust champion without raw `asm!`: `default_release`, `target_cpu_native` (`-C target-cpu=native`), `lto_fat_native` (`lto="fat"`, `panic="abort"`, `-C target-cpu=native`), and 2-stage corpus-trained `pgo_native` (`-C profile-generate` → `llvm-profdata merge` → `-C profile-use` with `env_clear()` training), re-verifying **100% Bit-Exact SHA-256** after every permutation.

@@ -4,7 +4,7 @@
 
 # CrustyRedForge
 
-**Evolutionary multi-language (`Rust ⇄ Blood ⇄ Zig ⇄ C/C++ ⇄ Rattle`) superoptimization engine & differential Arena — built for systems engineers and AI agents.**
+**Evolutionary multi-language superoptimization engine & differential Arena — built for systems engineers and AI agents.**
 
 Explore `P1..Pn` candidate implementations in parallel, enforce **bit-for-bit SHA-256 equivalence + two-stage safety & capability isolation**,<br />
 and benchmark latency, Peak RSS, binary size, hardware/Blood profiles, and AI token economics across systems languages.
@@ -14,7 +14,7 @@ and benchmark latency, Peak RSS, binary size, hardware/Blood profiles, and AI to
 [![Rust](https://img.shields.io/badge/Rust-forbid(unsafe__code)-111318?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
 [![Blood](https://img.shields.io/badge/Blood-v0.0.23-b91c1c?style=flat-square)](https://github.com/anomalyco/blood/releases/tag/v0.0.23)
 [![Zig](https://img.shields.io/badge/Zig-0.14.0-f7a41d?style=flat-square&logo=zig&logoColor=white)](https://ziglang.org/)
-[![Forge](https://img.shields.io/badge/Forge-v0.2.3-1f2937?style=flat-square)](https://github.com/0xtlt/forge)
+[![Forge](https://img.shields.io/badge/Forge-v0.2.4-1f2937?style=flat-square)](https://github.com/0xtlt/forge)
 [![License: MIT](https://img.shields.io/badge/license-MIT-52525b?style=flat-square)](LICENSE)
 
 <sub>**English** · [Español](docs/readme/README_es.md) · [Português (Brasil)](docs/readme/README_pt-BR.md) · [简体中文](docs/readme/README_zh.md) · [日本語](docs/readme/README_ja.md)</sub>
@@ -30,7 +30,7 @@ and benchmark latency, Peak RSS, binary size, hardware/Blood profiles, and AI to
 
 <br />
 
-<img src="docs/assets/banner.png" alt="CrustyRedForge v1.6.0 — Evolutionary Multi-Language Superoptimizer, Arena & Gate 2.5 PGO" width="960" />
+<img src="docs/assets/banner.png" alt="CrustyRedForge — Evolutionary Multi-Language Superoptimizer, Arena & Gate 2.5 PGO" width="960" />
 
 </div>
 
@@ -41,8 +41,10 @@ and benchmark latency, Peak RSS, binary size, hardware/Blood profiles, and AI to
 An LLM alone is a great hypothesis generator, but a poor judge: it guesses performance, misses subtle edge cases, wastes tokens on broken builds, and forgets failed attempts between sessions. **CrustyRedForge** closes the loop with deterministic bit-exact verification, capability & environment isolation, automated PR/CodeRabbit review learning, and real hardware + token telemetry:
 
 - **Immutable Bit-Exact Oracle (Gate 1) + Full Env/Secret Isolation:** Compiles your baseline kernel under the framed binary ABI ([`contracts/abi_spec.md`](contracts/abi_spec.md)) and locks a SHA-256 digest across deterministic boundary, property-based, mutational fuzzing, and adversarial probes (`--corpus-profile standard|security|stress`). Every candidate runs inside `env_clear()` + `bwrap --clearenv` / `prlimit`, and every compiler invocation strips host API keys/tokens so untrusted code can never read secrets. Any single-byte divergence, ASan/UBSan crash, or `ReleaseSafe` trap triggers **delta-debugging input shrinking** and targeted **self-healing repair turns** preserving `(id, language, backend)`.
-- **Pluggable `LanguageAdapter` + Compiler-Enforced Sandboxing:** Explores across **Rust** (`Forge` native & `LLVM` with `-F unsafe-code`), **Blood `v0.0.23`** (`package.blood` locked to `caps: [.Stdio]` + `test_caps: []`, `blood check`, real `blood profile --alloc --heap-live`, and workspace-scoped `BLOOD_CACHE_DIR` with automatic orphan `v1/ws` GC), **Zig `0.14.0`** (`-OReleaseSafe` in Gate 1 → `-OReleaseFast` in Gate 2), **C17 / C++20** (`ASan+UBSan` in Gate 1 → `-O3` in Gate 2), and **Rattle** (`rattle-proved` enforced in `strict`).
+- **Pluggable `LanguageAdapter` + Compiler-Enforced Sandboxing:** Explores across **Rust** (`Forge` native & `LLVM` with `-F unsafe-code`), **Blood `v0.0.23`** (`package.blood` locked to `caps: [.Stdio]` + `test_caps: []`, `blood check`, real `blood profile --alloc --heap-live`, and workspace-scoped `BLOOD_CACHE_DIR` with automatic orphan `v1/ws` GC), **Zig `0.14.0`** (`-OReleaseSafe` in Gate 1 → `-OReleaseFast` in Gate 2), **C17 / C++20** (`ASan+UBSan` in Gate 1 → `-O3` in Gate 2), **Go** (standard library only, without `cgo` or `unsafe`), and **Rattle** (`rattle-proved` enforced in `strict`). An experimental module compares **JavaScript** functions that stay readable JavaScript (`redforge js`).
 - **Differential Multi-Language Arena (`redforge arena`):** Benchmarks multiple languages head-to-head against the exact same immutable SHA-256 oracle, reporting Latency, Speedup, Peak RSS, Binary size, Safety guarantee, `blood profile` diagnostics, and isolated per-run AI **Tokenomics** (`prompt`, `completion`, `repair`, `speedup / 1k tokens`).
+- **Duels and Margins of Error:** A finalist only wins if it beats the original in turns, on inputs the search never saw, and the whole 95% interval is above the noise. Otherwise the original stays.
+- **A Candidate Sees Only What It Needs:** Inside `bwrap` a run gets the system libraries, its own program and its input. Home folders, the project and `/etc` are not there, and there is no network. `blood profile` works on a private copy of the package under the same rules.
 - **Gate 1.5 (12 Review-Derived Invariants) + Automated CodeRabbit Ingestion (`redforge ingest-reviews`):** Penalizes actionable compiler warnings (`-2 pts` each) and anti-DoS Peak RSS spikes (`>2.5×` baseline, `-25 pts`), ingests real GitHub / CodeRabbit PR review comments into SQLite (`verified_rules` & `dead_ends`, automatically anonymized) across 12 generalized systems-security categories, and reclaims stale build artifacts + orphaned Blood `v1/ws` stores automatically (`--keep-gens 2`).
 - **Self-Hosted & Chained Dogfooding (5×):** CrustyRedForge self-optimized [`corpus.rs`](crates/redforge-core/src/corpus.rs) (**-26.2%**), [`contract.rs`](crates/redforge-core/src/contract.rs) across 2 chained passes (**3.80×** in `v1.1.0` → another **3.11×** in `v1.2.0` beating `unsafe` SSE2), [`compiler.rs::count_compiler_warnings`](crates/redforge-core/src/compiler.rs) (**7.16×** in `v1.4.0`, beating C17 `-O3`), and [`review_ingest.rs::classify_review_comment`](crates/redforge-evolve/src/review_ingest.rs) across 3 chained generations (**7.93×** in `v1.5.0`, compact `u16` 4×-unrolled branchless Aho-Corasick DFA in `#![forbid(unsafe_code)]` Rust beating C17 `-O3`!).
 
@@ -51,11 +53,11 @@ An LLM alone is a great hypothesis generator, but a poor judge: it guesses perfo
 ## How It Works
 
 <div align="center">
-  <img src="docs/assets/architecture.png" alt="CrustyRedForge v1.5.0 Multi-Language Pipeline Diagram" width="960" />
+  <img src="docs/assets/architecture.png" alt="CrustyRedForge Multi-Language Pipeline Diagram" width="960" />
 </div>
 
 1. **Baseline & Cached Oracle Lock:** Compile the baseline kernel in any supported language, generate the deterministic + adversarial corpus (`standard|security|stress`), cache Gate 1/2 wires in shared `TempInputFile` descriptors, and lock the reference SHA-256 + baseline telemetry.
-2. **Adaptive Beam Fan-Out (`P1..Pn`) or Arena (`redforge arena`):** Query target-scoped SQLite `verified_rules` and isolated `dead_ends` (including rules ingested from CodeRabbit/PR reviews via `redforge ingest-reviews`), track per-run & per-language tokens via `RunTokenTracker`, and chain each generation on top of the previous beam champions across `--explore rust,blood,zig,c`.
+2. **Adaptive Beam Fan-Out (`P1..Pn`) or Arena (`redforge arena`):** Query target-scoped SQLite `verified_rules` and isolated `dead_ends` (including rules ingested from CodeRabbit/PR reviews via `redforge ingest-reviews`), track per-run & per-language tokens via `RunTokenTracker`, and chain each generation on top of the previous beam champions across `--explore rust,blood,zig,c,go`.
 3. **Gate 0/1 (Parallel) + Two-Stage Safety + Gate 1.5:** Validate with the 36-token lexer-aware 256-bit `[u64; 4]` + 8B SWAR scanner (plus Blood `caps: [.Stdio]` compiler lock and stripped compiler secrets), compile via each language's `LanguageAdapter`, count warnings with the 7.16× dogfooded 32B SWAR scanner, and verify bit-exact SHA-256 inside `env_clear()` + `bwrap --clearenv` / `prlimit` under a zero-polling `Condvar` watchdog.
 4. **Gate 2 + Real `blood profile` + Rolling GC + Export:** Benchmark bit-exact survivors sequentially on the optimized binary (re-verifying SHA-256!), capture GNU `time`, `perf stat`, and real Blood `v0.0.23` `blood profile --alloc --heap-live` diagnostics, reclaim artifacts + orphaned Blood `v1/ws` caches older than `gen - keep_gens`, and export the champion cleanly (even on `Ctrl+C` / UI `STOP`).
 
@@ -70,6 +72,7 @@ An LLM alone is a great hypothesis generator, but a poor judge: it guesses perfo
 | **Zig (`0.14.0`)** | `zig-safe`, `zig-fast` | `zig build-exe -OReleaseSafe` *(bounds & overflow traps)* | `zig build-exe -OReleaseFast -fstrip` *(re-checks SHA-256)* | `zig-ReleaseSafe->Fast` |
 | **C (C17)** | `clang`, `gcc` | `-O1 -g -Wall -Wextra -fsanitize=address,undefined` | `-O3 -DNDEBUG -s` *(re-checks SHA-256)* | `C-ASan+UBSan->O3` |
 | **C++ (C++20)** | `clang`, `gcc` | `-O1 -g -Wall -Wextra -fsanitize=address,undefined` | `-O3 -DNDEBUG -s` *(re-checks SHA-256)* | `C++-ASan+UBSan->O3` |
+| **Go** | `go` | Standard library only, no `cgo`, `unsafe` or `go:linkname` | Same binary | `go-memory-safe` |
 | **Rattle** *(Tier 2)* | `rattle-proved`, `rattle-unproved` | `rattle build` (`rattle-unproved` **blocked** in `strict`) | Same proved binary | `rattle-PROVED` |
 
 ---
@@ -78,10 +81,10 @@ An LLM alone is a great hypothesis generator, but a poor judge: it guesses perfo
 
 | Control | Flag / UI | Options | Behavior |
 | :--- | :--- | :--- | :--- |
-| **Exploration Languages** | `--explore` | `rust,blood,zig,c,cpp,rattle` | Comma-separated languages explored during evolution (defaults to available `rust,blood`). |
+| **Exploration Languages** | `--explore` | `rust,blood,zig,c,cpp,go,rattle` | Comma-separated languages explored during evolution (defaults to available `rust,blood`). |
 | **Optimization Mode** | `--persistent` | `false` *(default)* / `true` | Standard stops after `patience = 2` (`min_delta = 1.5`). **Persistent** raises `patience = 8`, lowers `min_delta = 0.25`, escalates temperature on stagnation, and runs up to `max(generations, 25)` rounds until convergence or `Ctrl+C` / UI `STOP`. |
 | **Security Profile** | `--security-profile` | `strict` *(default)* / `relaxed` | **`strict`** enforces `-F unsafe-code`, Blood `caps: [.Stdio]`, `ASan+UBSan`, `ReleaseSafe`, `rattle-proved`, `env_clear()`, and 36-token lexer-aware ambient I/O/FFI checks. **`relaxed`** permits `unsafe`/SIMD/`rattle-unproved` while keeping 100% bit-exact Gate 1 SHA-256 and `env_clear()`. |
-| **Target Output Language** | `--output-lang` | `auto` *(default)* / `rust` / `blood` / `zig` / `c` / `cpp` / `rattle` | Allows intermediate cross-language exploration, preserves `best_for_output_lang` across every generation, and exports the final verified champion in the requested language. |
+| **Target Output Language** | `--output-lang` | `auto` *(default)* / `rust` / `blood` / `zig` / `c` / `cpp` / `go` / `rattle` | Allows intermediate cross-language exploration, preserves `best_for_output_lang` across every generation, and exports the final verified champion in the requested language. |
 | **Adversarial Corpus** | `--corpus-profile` | `standard` *(default)* / `security` / `stress` | Injects Unicode bidi/tags/C1, ANSI escapes, path/delimiter traps, sparse IDs (`10_000_000` / `u64::MAX`), and 32 KiB streaming probes. |
 | **Review Ingestion** | `ingest-reviews` | `--file` / `--repo --pr` | Parses GitHub / CodeRabbit PR review comments into anonymized 12-category `verified_rules` & `dead_ends` in SQLite. |
 | **Rolling Build & Blood GC** | `--keep-gens` / `clean` | `2` *(default)* / `0..N` | Automatically deletes candidate workspaces, `.shared_target` binaries, and orphaned Blood `v0.0.23` `v1/ws` stores older than `gen - keep_gens` without ever touching `baseline/` or original files. Run `redforge clean` anytime. |
@@ -91,27 +94,29 @@ An LLM alone is a great hypothesis generator, but a poor judge: it guesses perfo
 ## Native GPU UI (`redforge-ui`)
 
 <div align="center">
-  <img src="docs/assets/ui-preview.png" alt="CrustyRedForge v1.5.0 native Bayer-dithered UI" width="960" />
+  <img src="docs/assets/ui-preview.png" alt="CrustyRedForge native Bayer-dithered UI" width="960" />
   <br />
-  <sub><em><code>redforge-ui</code> (native <code>egui</code> app in <code>#![forbid(unsafe_code)]</code> Rust): Option F emblem, 6-toolchain status badges (<code>CARGO</code>, <code>FORGE</code>, <code>BLOOD</code>, <code>ZIG</code>, <code>C/C++</code>, <code>RATTLE</code>), Bayer-dithered liquid-blood beam lines (0 textures, 0 heap allocs/frame), <code>CORPUS: STD|SEC|STRESS</code>, <code>SEC: STRICT|RELAXED</code>, <code>OUT: AUTO|RUST|BLOOD|ZIG|C|C++|RATTLE</code>, <code>CLEAN</code>, <code>STOP</code>, Gate 1.5 alerts, real <code>blood profile</code> telemetry, and per-run AI token counters.</em></sub>
+  <sub><em><code>redforge-ui</code> (native <code>egui</code> app in <code>#![forbid(unsafe_code)]</code> Rust): Option F emblem, a badge per compiler, an arena tab that draws the margin of error of every duel, a tab with the state of each compiler, Bayer-dithered liquid-blood beam lines (0 textures, 0 heap allocs/frame), <code>CORPUS: STD|SEC|STRESS</code>, <code>SEC: STRICT|RELAXED</code>, <code>OUT</code> for the final language, <code>CLEAN</code>, <code>STOP</code>, Gate 1.5 alerts, real <code>blood profile</code> telemetry, and per-run AI token counters.</em></sub>
 </div>
 
 ---
 
 ## Verified Benchmarks
 
-### 1. Multi-Language Differential Arena — `kv_hash_kernel` (`strict` · `security` · 496 frames × 12)
+### 1. Multi-Language Differential Arena — `kv_hash_kernel` (`strict` · `security` · 496 frames × 6)
 
-All 6 compiled builds verified **bit-exact** (`SHA-256: 8947bd4462660cb5…`) on Linux x86\_64 (`Rust 1.100`, `Forge v0.2.3`, `Blood v0.0.23`, `Zig 0.14.0`, `Clang 18.1.3` / `GCC 13.3` ASan):
+Measured by [`evolve.yml`](.github/workflows/evolve.yml) on a GitHub-hosted Linux x86\_64 runner on 2026-12-26, inside `bwrap` + `prlimit`. Every build is **bit-exact** (`SHA-256: 8947bd4462660cb5…`). The original takes `22.756 ms`, and each speedup is a duel in turns on inputs the search never saw, with its 95% interval:
 
-| ID | Language | Backend | Safety Guarantee | Gate 1 | Median | Speedup | Peak RSS | Binary | Score |
-| :---: | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `P1` | `rust` | `forge-native` *(baseline)* | `forbid(unsafe)` | `BIT-EXACT ✓` | `65.090 ms` | `1.03×` | `1,136 KB` | `349,792 B` | `+1.8` |
-| `P2` | `rust` | `forge-llvm` *(baseline)* | `forbid(unsafe)` | `BIT-EXACT ✓` | `81.864 ms` | `0.82×` | `1,136 KB` | `331,848 B` | `-11.4` |
-| `P3` | `blood` | `blood-0.0.23` | `blood-caps[.Stdio]+check` | `BIT-EXACT ✓` | `23.649 ms` | **2.85×** | `8,336 KB` | `116,792 B` | `-52.7` *(anti-DoS RSS)* |
-| `P4` | `zig` | `zig-0.14.0-safe->fast` | `zig-ReleaseSafe->Fast` | `BIT-EXACT ✓` | `21.289 ms` | **3.16×** | **`128 KB`** | `21,168 B` | **`+78.1` (winner)** |
-| `P5` | `c` | `clang-c17-asan->O3` | `C-ASan+UBSan->O3` | `BIT-EXACT ✓` | **`19.624 ms`** | **3.43×** | `512 KB` | **`14,576 B`** | **`+67.8`** |
-| `P6` | `cpp` | `clang++-c++20-asan->O3` | `C++-ASan+UBSan->O3` | `BIT-EXACT ✓` | `23.957 ms` | **2.81×** | `1,664 KB` | `14,688 B` | `+28.7` |
+| ID | Language | Backend | Safety Guarantee | Median | Speedup [95%] | Without startup | Peak RSS | Binary |
+| :---: | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| `P1` | `rust` | `forge-native` *(the original itself)* | `forbid(unsafe)` | `22.642 ms` | `1.04x [1.01, 1.07]` tie | — | `2,240 KB` | `349,736 B` |
+| `P2` | `rust` | `forge-llvm` | `forbid(unsafe)` | `23.535 ms` | `0.97x [0.94, 1.00]` tie | — | `2,284 KB` | `331,680 B` |
+| `P3` | `blood` | `blood-0.0.23` | `blood-caps[.Stdio]+check` | `10.468 ms` | **2.04x** `[2.03, 2.15]` | 3.43x | `1,740 KB` | `116,048 B` |
+| `P4` | `zig` | `zig-0.14.0-safe->fast` | `zig-ReleaseSafe->Fast` | **`10.021 ms`** | **2.10x** `[2.07, 2.11]` **(winner)** | 3.12x | **`264 KB`** | `21,296 B` |
+| `P5` | `c` | `clang-c17-asan->O3` | `C-ASan+UBSan->O3` | `10.525 ms` | **2.04x** `[1.94, 2.08]` | 3.02x | `1,380 KB` | **`14,576 B`** |
+| `P6` | `cpp` | `clang++-c++20-asan->O3` | `C++-ASan+UBSan->O3` | `11.072 ms` | **1.94x** `[1.89, 2.00]` | 3.55x | `3,620 KB` | `14,688 B` |
+
+Zig, C and Blood overlap: on this kernel they are about twice as fast as the original, and the order between them changes from run to run. "Without startup" removes the time a process takes to begin, so it says more about the code and less about the program. Earlier versions of this page showed up to 3.43x for whole processes; those numbers came from one machine, one after another and without a margin of error.
 
 ### 2. Chained 3-Generation Self-Optimization — `review_ingest.rs::classify_review_comment` (`v1.5.0`)
 
@@ -127,7 +132,9 @@ Chained evolution where each generation builds on the previous champion against 
 | **Gen 3b (Forge)** *(compact `u16` 4×-unrolled DFA)* | `forge-native` | `forbid(unsafe)` | `BIT-EXACT ✓` | `38.315 ms` | **7.61×** | `1,204 KB` | `357,528 B` | Beats C17 |
 | **Gen 3b (LLVM — integrated)** *(compact `u16` 4×-unrolled DFA)* | `forge-llvm` | `forbid(unsafe)` | `BIT-EXACT ✓` | **`36.764 ms`** | **7.93×** | `1,204 KB` | `337,800 B` | **Champion** |
 
-### 3. Cumulative Core Dogfooding History (`redforge-core`)
+### 3. Cumulative Core Dogfooding History
+
+Tables 2 and 3 were measured when each version was released, on one machine and before duels existed, so they carry no margin of error.
 
 | Internal Hot Path | SHA-256 Verified | Profile | Baseline → Champion |
 | :--- | :---: | :--- | :---: |
@@ -142,11 +149,12 @@ Chained evolution where each generation builds on the previous champion against 
 ## Quickstart
 
 ```bash
-# 1. Run unit + multi-language & security E2E integration tests (38/38)
+# 1. Run unit + multi-language & security E2E integration tests
 cargo test --workspace
 
-# 2. Check detected toolchains (Rust, Forge, Blood v0.0.23, Zig, Clang/GCC, Rattle, GNU time, perf)
-cargo run --release -p redforge-cli -- doctor
+# 2. See which languages are ready, and install the missing ones after a yes (SHA-256 checked)
+cargo run --release -p redforge-cli -- modules
+cargo run --release -p redforge-cli -- setup blood zig go
 
 # 3. Run the 6-way Multi-Language Differential Arena (Rust Forge/LLVM · Blood v0.0.23 · Zig · C · C++)
 cargo run --release -p redforge-cli -- arena \
@@ -211,12 +219,12 @@ CrustyRedForge exposes a strict **JSON-RPC 2.0 MCP** server over `stdin`/`stdout
 cargo run --release -p redforge-cli -- mcp --db redforge_memory.db
 ```
 
-- **MCP Tools (9):** `redforge_doctor`, `redforge_evaluate_candidate`, `redforge_run_evolve`, `redforge_run_arena`, `redforge_gate25_sweep`, `redforge_record_rule`, `redforge_ingest_reviews`, `redforge_query_memory`, `redforge_clean_workspace`.
+- **MCP Tools (12):** `redforge_doctor`, `redforge_evaluate_candidate`, `redforge_run_evolve`, `redforge_run_arena`, `redforge_gate25_sweep`, `redforge_record_rule`, `redforge_ingest_reviews`, `redforge_query_memory`, `redforge_clean_workspace`, `redforge_modules`, `redforge_setup` (shows the plan first and installs only what was shown and confirmed), `redforge_compare_javascript`.
 - **Agent Contract:** Read [`AGENTS.md`](AGENTS.md) for the verified multi-language rules (`Rust`, `Blood v0.0.23` with `caps: [.Stdio]`, `Zig 0.14`, `C17/C++20 ASan+UBSan`, `Rattle`, 12-category Gate 1.5 invariants, Gate 2.5 PGO sweep, branchless digital-logic/SWAR patterns, and framed ABI [`contracts/abi_spec.md`](contracts/abi_spec.md)).
 
 ### Cloud & Devcontainers
 
-- **GitHub Actions CI:** [`.github/workflows/evolve.yml`](.github/workflows/evolve.yml) installs Rust (+ `llvm-tools` for real 2-stage PGO), Forge `v0.2.3`, Blood `v0.0.23`, Zig `0.14.0`, Clang, GCC, and Bubblewrap, runs all 39 workspace tests, executes the 6-way strict `redforge arena`, runs Gate 2.5 `redforge sweep`, runs `evolve` + `clean`, and uploads `arena_report.{md,json}`, `gate25_sweep.{md,json}`, `redforge_report.json`, `redforge_memory.db`, and `exported_champion.rs`.
+- **GitHub Actions CI:** [`.github/workflows/evolve.yml`](.github/workflows/evolve.yml) installs Rust (+ `llvm-tools` for real 2-stage PGO), Forge `v0.2.4`, Blood `v0.0.23`, Zig `0.14.0`, Clang, GCC, and Bubblewrap, runs every workspace test, executes the 6-way strict `redforge arena`, runs Gate 2.5 `redforge sweep`, runs `evolve` + `clean`, and uploads `arena_report.{md,json}`, `gate25_sweep.{md,json}`, `redforge_report.json`, `redforge_memory.db`, and `exported_champion.rs`.
 - **GitHub Codespaces:** [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) provisions Ubuntu 24.04 + Rust + Forge + Blood `v0.0.23` + Zig `0.14.0` + Clang/GCC + Bubblewrap automatically.
 - **Kaggle Linux Runner:** [`cloud/kaggle_runner.ipynb`](cloud/kaggle_runner.ipynb) ready to run `redforge arena` and `redforge evolve` on `cyuxSz/CrustyRedForge`.
 
