@@ -141,6 +141,20 @@ pub fn adaptive_temperature(stagnant_gens: u32, persistent: bool) -> f64 {
     }
 }
 
+fn system_prompt(languages: &[Language]) -> String {
+    let mut prompt = String::from(
+        "Optimize a deterministic kernel. Return STRICT JSON only. Each candidate needs id, language, backend, strategy, hypothesis (hardware bottleneck), invariants and source_code.\n\
+Binary ABI: read [u32_le length][payload] from stdin until clean EOF. Write [u32_le length][output] to stdout per frame, flush and exit 0. Match the baseline byte for byte, including errors, overflow and Unicode edge cases.\n\
+Security: pure computation only. No filesystem, network, processes, environment, clocks, randomness, FFI, debug output or offensive code. Check bounds and sizes, bound memory by actual input, reuse buffers and keep builds warning-free.\n\
+Scoring: each compiler warning costs points, and peak memory above 2.5 times the baseline costs many.\n",
+    );
+    for &lang in languages {
+        prompt.push_str(adapter_for(lang).prompt_rules());
+        prompt.push('\n');
+    }
+    prompt
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn generate_candidates(
     cfg: &AiConfig,
@@ -207,6 +221,7 @@ pub fn generate_candidates_tracked(
 
     let rules_text = learned_rules
         .iter()
+        .filter(|r| explore_languages.iter().any(|l| l.as_str() == r.to_lang))
         .take(8)
         .map(|r| {
             format!(
@@ -219,6 +234,7 @@ pub fn generate_candidates_tracked(
 
     let dead_text = dead_ends
         .iter()
+        .filter(|d| explore_languages.iter().any(|l| l.as_str() == d.language))
         .take(8)
         .map(|d| {
             format!(
@@ -240,11 +256,6 @@ pub fn generate_candidates_tracked(
         })
         .unwrap_or_default();
 
-    let active_langs_rules = explore_languages
-        .iter()
-        .map(|&l| format!("- {}: {}", l.as_str(), adapter_for(l).prompt_rules()))
-        .collect::<Vec<_>>()
-        .join("\n");
     let active_langs_csv = explore_languages
         .iter()
         .map(|l| l.as_str())
@@ -252,41 +263,37 @@ pub fn generate_candidates_tracked(
         .join(", ");
 
     let temperature = adaptive_temperature(stagnant_gens, persistent);
+    let profile = if allow_unsafe_rust {
+        "RELAXED"
+    } else {
+        "STRICT"
+    };
     let stagnation_note = if stagnant_gens > 0 {
         format!(
-            "\nSTAGNATION BREAKER (stagnant_gens={stagnant_gens}, temp={temperature:.2}): Do NOT repeat minor tweaks. Try a qualitatively different layout or branchless digital-logic architecture:\n\
-- 256-bit register decoder (`[u64; 4]` = 32 B, `(MASK[b>>6] >> (b&63)) & 1`) or compact `[u8; 256]` class decoder instead of match chains.\n\
-- Branchless MUX select (`0u64.wrapping_sub(cond as u64)` mask + AND/OR/XOR) for unpredictable transitions.\n\
-- SWAR 8-byte bit-parallel logic gates (`u64::from_ne_bytes`) + hardware priority encoder (`trailing_zeros() >> 3`) to fast-skip clean spans.\n\
-- {}",
-            if allow_unsafe_rust {
-                "RELAXED profile active: you may also test bounded `get_unchecked`, `std::arch::x86_64` SSE2/AVX2 16-way parallel decoders, or Zig `@Vector` while preserving 100% bit-exact Gate 1 SHA-256."
-            } else {
-                "STRICT profile active: keep `#![forbid(unsafe_code)]` (Rust), `ASan+UBSan` clean (C/C++), `ReleaseSafe` clean (Zig), and `rattle-proved` (Rattle)."
-            }
+            "\nStagnant generations: {stagnant_gens}. Try a different layout or algorithm instead of minor tweaks."
         )
     } else {
         String::new()
     };
 
     let gate15_rules = crate::review_ingest::builtin_gate15_prompt_rules();
-    let system_prompt = include_str!("../../../AGENTS.md");
+    let system_prompt = system_prompt(explore_languages);
     let user_prompt = format!(
         "Generation: {generation}\n\
 Current champion language: {lang}\n\
 Active exploration languages: [{active_langs_csv}]\n\
-Language adapter contracts:\n{active_langs_rules}\n\n\
+Security profile: {profile}\n\n\
 Hardware & Telemetry Digest:\n{telemetry_summary}\n\n\
 Verified rules from SQLite memory (target-prioritized):\n{rules_text}\n\n\
 Known dead ends for this target (DO NOT REPEAT):\n{dead_text}\n\n\
 {gate15_rules}\
-- Consider branchless digital-logic primitives (256-bit `[u64; 4]` bitmask decoders, MUX mask-select, SWAR 8/32-byte byte-gates + `trailing_zeros()` priority encoders) to cut branch misses.{stagnation_note}\n\n\
-Produce 2 to 4 distinct candidate rewrites (`P1`, `P2`, `P3`, optionally `P4`) in STRICT JSON matching contracts/target_contract.schema.json across [{active_langs_csv}].\n\
+- Consider bitmask decoders, branchless selection or SWAR to cut branch misses.{stagnation_note}\n\n\
+Return an object with generation and candidates (2 to 4 distinct rewrites, ids P1 through P4) using only [{active_langs_csv}].\n\
 Current champion source code (Beam #1):\n```\n{current_best_code}\n```{secondary_section}",
         lang = current_best_lang.as_str()
     );
 
-    let (raw_content, p_tok, c_tok) = dispatch_llm(cfg, system_prompt, &user_prompt, temperature)?;
+    let (raw_content, p_tok, c_tok) = dispatch_llm(cfg, &system_prompt, &user_prompt, temperature)?;
     let batch =
         parse_and_validate_batch(&raw_content, allow_unsafe_rust).map_err(|e| e.to_string())?;
     if let Some(tr) = tracker {
@@ -317,11 +324,9 @@ pub fn generate_single_for_language(
     if !cfg.has_live_llm() {
         return Err("single-language arena generation requires live LLM credentials".into());
     }
-    let system_prompt = include_str!("../../../AGENTS.md");
-    let rules = adapter_for(target_lang).prompt_rules();
+    let system_prompt = system_prompt(&[target_lang]);
     let user_prompt = format!(
         "ARENA SINGLE-LANGUAGE CHALLENGE: rewrite the reference `{base_lang}` kernel into `{lang}` (backend `{backend}`) for maximum speed, minimal Peak RSS, minimal binary size, and 100% bit-for-bit framed ABI (`[u32_le len][payload]`) equivalence.\n\
-Target language contract:\n- {rules}\n\
 Security profile: {}\n\
 Return a SINGLE candidate as STRICT JSON object with keys:\n\
 `id` (MUST be \"{id}\"), `language` (\"{lang}\"), `backend` (\"{backend}\"), `strategy`, `hypothesis`, `invariants`, `source_code`.\n\n\
@@ -335,7 +340,7 @@ Reference baseline (`{base_lang}`):\n```\n{baseline_code}\n```",
         lang = target_lang.as_str(),
         backend = target_backend.as_str(),
     );
-    let (raw_content, p_tok, c_tok) = dispatch_llm(cfg, system_prompt, &user_prompt, 0.25)?;
+    let (raw_content, p_tok, c_tok) = dispatch_llm(cfg, &system_prompt, &user_prompt, 0.25)?;
     if let Some(tr) = tracker {
         tr.record(target_lang.as_str(), p_tok, c_tok, false);
     } else {
@@ -385,9 +390,9 @@ pub fn repair_candidate_tracked(
         return Err("repair requires live LLM credentials".into());
     }
 
-    let system_prompt = include_str!("../../../AGENTS.md");
+    let system_prompt = system_prompt(&[failing.language]);
     let user_prompt = repair_prompt(failing, attempt, error_kind, diagnostic, baseline_code);
-    let (raw_content, p_tok, c_tok) = dispatch_llm(cfg, system_prompt, &user_prompt, 0.20)?;
+    let (raw_content, p_tok, c_tok) = dispatch_llm(cfg, &system_prompt, &user_prompt, 0.20)?;
     if let Some(tr) = tracker {
         tr.record(failing.language.as_str(), p_tok, c_tok, true);
     } else {
@@ -414,11 +419,9 @@ fn repair_prompt(
             redforge_core::oracle::runtime_feedback(diagnostic),
         )
     };
-    let lang_rules = adapter_for(failing.language).prompt_rules();
 
     format!(
         "REPAIR TURN #{attempt} for candidate `{id}` ({lang}/{backend}, strategy `{strat}`).\n\
-Language contract: {lang_rules}\n\
 Failure category: {error_kind}\n\
 Diagnostic:\n```\n{diagnostic}\n```\n\
 Return a SINGLE repaired candidate as STRICT JSON object (NOT a batch array) with keys:\n\
@@ -831,6 +834,63 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instructions_only_include_active_adapters() {
+        for &lang in Language::all() {
+            let single = system_prompt(&[lang]);
+            let batch = system_prompt(&[lang, Language::Go])
+                + &crate::review_ingest::builtin_gate15_prompt_rules();
+            for common in ["STRICT JSON", "u32_le", "Security:", "clean EOF"] {
+                assert!(single.contains(common) && batch.contains(common));
+            }
+            for &other in Language::all() {
+                let rules = adapter_for(other).prompt_rules();
+                assert_eq!(single.contains(rules), other == lang);
+                assert_eq!(
+                    batch.contains(rules),
+                    other == lang || other == Language::Go
+                );
+            }
+            if lang != Language::Blood {
+                assert!(!batch.contains("std.SecureMap"));
+            }
+            if lang != Language::Zig {
+                assert!(!batch.contains("ReleaseSafe"));
+            }
+        }
+    }
+
+    #[test]
+    fn schema_matches_languages_and_backends() {
+        use std::collections::BTreeSet;
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/target_contract.schema.json"
+        ))
+        .unwrap();
+        let fields = &schema["properties"]["candidates"]["items"]["properties"];
+        let names = |key: &str| {
+            fields[key]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect::<BTreeSet<_>>()
+        };
+        let languages = Language::all();
+        assert_eq!(
+            names("language"),
+            languages.iter().map(|l| l.as_str()).collect()
+        );
+        assert_eq!(
+            names("backend"),
+            languages
+                .iter()
+                .flat_map(|&l| adapter_for(l).allowed_backends())
+                .map(|b| b.as_str())
+                .collect()
+        );
+    }
 
     #[test]
     fn repair_prompt_allows_only_metadata_or_redacted_compiler_errors() {

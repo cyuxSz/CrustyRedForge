@@ -91,8 +91,9 @@ pub struct JsReport {
     pub experimental: bool,
     pub node: String,
     pub checks: usize,
-    /// False when the cases have no text to vary, so the timed calls repeat inputs.
+    /// False when timed calls repeat inputs.
     pub unseen_sample: bool,
+    pub provisional_reason: Option<&'static str>,
     pub original: Readability,
     pub entries: Vec<JsEntry>,
     /// File of the winner. Missing when the original should stay.
@@ -164,7 +165,7 @@ impl Lab {
         Ok(path)
     }
 
-    fn run(&self, kernel: &Path, job: &Job) -> Result<Vec<u8>, String> {
+    fn run(&self, kernel: &Path, input: &[u8]) -> Result<Vec<u8>, String> {
         let mut allow = OsString::from("--allow-fs-read=");
         allow.push(self.dir.path());
         let driver = self.dir.path().join("driver.mjs");
@@ -180,19 +181,26 @@ impl Lab {
             disable_as_limit: true,
             ..RunPolicy::default()
         };
-        let stdin = serde_json::to_vec(job).map_err(|e| e.to_string())?;
         run_isolated(
             &self.node.program,
             &args,
             &[&driver, kernel],
-            stdin,
+            input.to_vec(),
             self.timeout_ms,
             policy,
         )
     }
 
-    fn bench(&self, kernel: &Path, job: &Job) -> Result<Bench, String> {
-        let out = self.run(kernel, job)?;
+    fn screen(&self, original: &Path, mut job: Job) -> Result<Job, String> {
+        let out = self.run(original, &job.screening_input()?)?;
+        let valid: Vec<bool> =
+            serde_json::from_slice(&out).map_err(|e| format!("screening inputs: {e}"))?;
+        job.retain_valid(&valid)?;
+        Ok(job)
+    }
+
+    fn bench(&self, kernel: &Path, input: &[u8]) -> Result<Bench, String> {
+        let out = self.run(kernel, input)?;
         serde_json::from_slice(&out).map_err(|e| format!("unreadable measurement: {e}"))
     }
 }
@@ -233,16 +241,19 @@ pub fn run(cfg: &JsConfig) -> Result<JsReport, String> {
 
     let lab = Lab::open(cfg.timeout_ms)?;
     let original = lab.add("original.mjs", &original_source)?;
-    let verify_job = cases.verify_job(cfg.seed);
+    let verify_job = lab.screen(&original, cases.verify_job(cfg.seed))?;
+    let verify_input = verify_job.encode()?;
     let expected = lab
-        .run(&original, &verify_job)
+        .run(&original, &verify_input)
         .map_err(|e| format!("the original failed: {e}"))?;
 
     // The original decides how many calls make a sample long enough to trust.
-    let trial = lab.bench(&original, &cases.bench_job(cfg.seed, FIRST_SAMPLE))?;
-    let wanted = FIRST_SAMPLE as f64 * SAMPLE_MS / trial.warm_ms.max(0.001);
+    let trial_job = lab.screen(&original, cases.bench_job(cfg.seed, FIRST_SAMPLE))?;
+    let trial = lab.bench(&original, &trial_job.encode()?)?;
+    let wanted = trial_job.sample_len() as f64 * SAMPLE_MS / trial.warm_ms.max(0.001);
     let sample = (wanted as usize).clamp(FIRST_SAMPLE, MAX_SAMPLE);
-    let bench_job = cases.bench_job(cfg.seed ^ 0x5EED, sample);
+    let bench_job = lab.screen(&original, cases.bench_job(cfg.seed ^ 0x5EED, sample))?;
+    let bench_input = bench_job.encode()?;
 
     let mut entries = Vec::new();
     for (index, path) in cfg.candidates.iter().enumerate() {
@@ -251,14 +262,21 @@ pub fn run(cfg: &JsConfig) -> Result<JsReport, String> {
         let (penalty, reasons) = readability.penalty_against(&original_reads);
         let timing = source::check_js_source(&source).and_then(|()| {
             let candidate = lab.add(&format!("candidate_{index}.mjs"), &source)?;
-            let actual = lab.run(&candidate, &verify_job)?;
+            let actual = lab.run(&candidate, &verify_input)?;
             if actual != expected {
                 return Err(format!(
                     "its answers differ. {}",
                     first_difference(&expected, &actual)
                 ));
             }
-            time_in_turns(&lab, &original, &candidate, &bench_job, sample, cfg.rounds)
+            time_in_turns(
+                &lab,
+                &original,
+                &candidate,
+                &bench_input,
+                bench_job.sample_len(),
+                cfg.rounds,
+            )
         });
         let score = match &timing {
             Ok(t) if t.verdict == Verdict::Tie => -penalty,
@@ -280,27 +298,40 @@ pub fn run(cfg: &JsConfig) -> Result<JsReport, String> {
         });
     }
 
-    let winner = entries
-        .iter()
-        .filter(|e| e.score > 0.0)
-        .max_by(|a, b| a.score.total_cmp(&b.score))
-        .map(|e| e.file.clone());
+    let unseen_sample = bench_job.has_unseen_sample();
+    let (winner, provisional_reason) = select_winner(&entries, unseen_sample);
     Ok(JsReport {
         experimental: true,
         node: lab.node.version.clone(),
         checks: verify_job.calls(),
-        unseen_sample: bench_job.has_unseen_sample(),
+        unseen_sample,
+        provisional_reason,
         original: original_reads,
         entries,
         winner,
     })
 }
 
+fn select_winner(entries: &[JsEntry], unseen: bool) -> (Option<String>, Option<&'static str>) {
+    if !unseen {
+        return (
+            None,
+            Some("Timed inputs repeat, so cached answers could look faster."),
+        );
+    }
+    let winner = entries
+        .iter()
+        .filter(|e| e.score > 0.0)
+        .max_by(|a, b| a.score.total_cmp(&b.score))
+        .map(|e| e.file.clone());
+    (winner, None)
+}
+
 fn time_in_turns(
     lab: &Lab,
     original: &Path,
     candidate: &Path,
-    job: &Job,
+    job: &[u8],
     sample: usize,
     rounds: usize,
 ) -> Result<Timing, String> {
@@ -314,7 +345,7 @@ fn time_in_turns(
             (lab.bench(original, job)?, first)
         };
         if pair.0.sha256 != pair.1.sha256 {
-            return Err("its answers differ once the code is hot".into());
+            return Err("its answers differ during first use, warm-up or hot calls".into());
         }
         runs.push(pair);
     }
@@ -389,10 +420,9 @@ impl JsReport {
                 ));
             }
         }
-        if !self.unseen_sample {
-            md.push_str(
-                "\nThe cases have no text to vary, so the timed calls repeat inputs: a candidate that remembers its answers would look fast.\n",
-            );
+        if let Some(reason) = self.provisional_reason {
+            md.push_str(&format!("\nResult is provisional. {reason}\n"));
+            return md;
         }
         md.push_str(&format!(
             "\nWinner: {}\n",
@@ -409,11 +439,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_positive_score_on_repeated_inputs_is_provisional() {
+        let entries = [JsEntry {
+            file: "fast.mjs".into(),
+            readability: Readability::measure("export default x => x;"),
+            readability_penalty: 0.0,
+            readability_reasons: vec![],
+            timing: None,
+            score: 50.0,
+            error: None,
+        }];
+        assert_eq!(select_winner(&entries, true).0.as_deref(), Some("fast.mjs"));
+        let (winner, reason) = select_winner(&entries, false);
+        assert!(winner.is_none());
+        assert!(reason.unwrap().contains("repeat"));
+    }
+
+    #[test]
+    fn invalid_json_variations_are_excluded_but_intentional_errors_remain() {
+        let lab = Lab::open(10_000).unwrap();
+        let parser = lab
+            .add("parse.mjs", "export default s => JSON.parse(s);")
+            .unwrap();
+        let cases = Cases::parse(r#"{"cases":[["{}"]]}"#).unwrap();
+        let job = lab.screen(&parser, cases.bench_job(7, 8)).unwrap();
+        assert!(!job.has_unseen_sample());
+        let data = serde_json::to_value(&job).unwrap();
+        assert_eq!(data["sample"], data["cases"]);
+        let verified = lab.screen(&parser, cases.verify_job(7)).unwrap();
+        assert!(verified.calls() < cases.verify_job(7).calls());
+        let mixed = Cases::parse(r#"{"cases":[["{}"],["invalid"]]}"#).unwrap();
+        let job = lab.screen(&parser, mixed.bench_job(7, 8)).unwrap();
+        assert_eq!(job.sample_len(), 4);
+        let data = serde_json::to_value(&job).unwrap();
+        assert_eq!(data["cases"][1][0], "invalid");
+    }
+
+    #[test]
+    fn warm_up_only_exceptions_change_the_digest() {
+        let lab = Lab::open(10_000).unwrap();
+        let original = lab.add("ok.mjs", "export default () => 1;").unwrap();
+        let candidate = lab
+            .add(
+                "bad.mjs",
+                "export default s => { if (s === 'warm') throw new Error(); return 1; };",
+            )
+            .unwrap();
+        let cases = Cases::parse(r#"{"cases":[["ok"]]}"#).unwrap();
+        let mut data = serde_json::to_value(cases.bench_job(7, 2)).unwrap();
+        data["warmUp"] = serde_json::json!([["warm"]]);
+        let input = serde_json::to_vec(&data).unwrap();
+        assert_ne!(
+            lab.bench(&original, &input).unwrap().sha256,
+            lab.bench(&candidate, &input).unwrap().sha256
+        );
+    }
+
+    #[test]
+    fn rounds_reuse_the_same_serialized_job() {
+        let lab = Lab::open(10_000).unwrap();
+        let kernel = lab.add("identity.mjs", "export default x => x;").unwrap();
+        let job = Cases::parse(r#"{"cases":[["a b"]]}"#)
+            .unwrap()
+            .bench_job(7, 8);
+        let input = job.encode().unwrap();
+        assert_eq!(input, serde_json::to_vec(&job).unwrap());
+        drop(job);
+        let first = lab.bench(&kernel, &input).unwrap();
+        let second = lab.bench(&kernel, &input).unwrap();
+        assert_eq!(first.sha256, second.sha256);
+    }
+
+    #[test]
     fn verification_distinguishes_holes_and_preserves_literal_markers() {
         let lab = Lab::open(10_000).unwrap();
         let job = Cases::parse(r#"{"cases":[["\uE000"]]}"#)
             .unwrap()
-            .verify_job(1);
+            .verify_job(1)
+            .encode()
+            .unwrap();
         let kernel = lab
             .add("literal.mjs", r#"export default s => s === "\uE000";"#)
             .unwrap();
@@ -435,7 +539,9 @@ mod tests {
         let lab = Lab::open(10_000).unwrap();
         let job = Cases::parse(r#"{"shared":{"xs":[1,2]},"cases":[["$xs"],["$xs"]]}"#)
             .unwrap()
-            .verify_job(1);
+            .verify_job(1)
+            .encode()
+            .unwrap();
         let read = lab
             .add("read.mjs", "export default a => a.length;")
             .unwrap();
@@ -450,7 +556,11 @@ mod tests {
     #[test]
     fn benchmark_records_exceptions_in_every_phase() {
         let lab = Lab::open(10_000).unwrap();
-        let job = Cases::parse(r#"{"cases":[[""]]}"#).unwrap().bench_job(1, 8);
+        let job = Cases::parse(r#"{"cases":[[""]]}"#)
+            .unwrap()
+            .bench_job(1, 8)
+            .encode()
+            .unwrap();
         let throw = lab
             .add("throw.mjs", "export default () => { throw new Error(); };")
             .unwrap();
@@ -484,7 +594,7 @@ mod tests {
                 )
                 .unwrap();
             for job in [cases.verify_job(1), cases.bench_job(1, 8)] {
-                let error = lab.run(&kernel, &job).unwrap_err();
+                let error = lab.run(&kernel, &job.encode().unwrap()).unwrap_err();
                 assert!(error.contains("built-in"), "{patch}: {error}");
             }
         }

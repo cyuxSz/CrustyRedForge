@@ -16,6 +16,10 @@
 - `evaluate` exits with an error when the candidate fails, and so does any report that cannot be written.
 - An evolution says how it ended: improved, no improvement, output language not met or cancelled. The original is never exported as a champion.
 - Two runs cannot share a work directory at the same time.
+- The model only receives the rules of the languages it may answer in.
+- JavaScript runs name no winner when timed inputs repeat, drop invented inputs that only make the original fail, and compare exceptions during warm-up.
+- Known failures are ordered by when they last happened and include those learned from reviews.
+- `setup` compares an existing Zig or Go folder with the verified release and replaces it if it differs.
 - Windows peak memory measurement clears the environment of both PowerShell and the measured process.
 - Strict model and batch runs require working bubblewrap unless explicitly allowed with `--allow-unsandboxed` or MCP `allow_unsandboxed: true`.
 - MCP measurements report `sandbox` and `sandbox_warning`, including on errors.
