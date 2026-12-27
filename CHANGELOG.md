@@ -16,6 +16,13 @@
 - Inside bubblewrap, a fork probe controls whether a 512-task limit applies.
 - `clean` and MCP check workspace ownership before removing builds, including `g25_*` directories. A folder that already held files is never marked as ours.
 - `setup blood` installs Blood 0.0.24.
+- `evaluate` and its MCP tool settle the result with a duel on new inputs, and report the digest of the original's code next to the digest of its answers.
+- The command line and MCP share their defaults: 3 generations, 7 timed runs and the standard corpus. MCP accepts `timeout_ms`, `beam_width`, `bench_runs`, `max_repairs` and `corpus_profile` where they apply.
+- MCP measures the original again when the mode, compiler or options change, and after a clean.
+- Missing instruction counters count as unchanged instead of repeating the time gain, so scores drop on machines without `perf`.
+- Reports leave the 95th percentile out with fewer than 20 runs.
+- The Blood cache of a workspace inside a repository moves from the shared temporary folder to the cache of the account.
+- CI pins its actions and Rust version, and fails if a compiler or the isolation its tests need is missing.
 - Memory and counters come from lines with a random tag, so a candidate cannot print its own, and both kinds of cores are added on hybrid processors.
 - Duels time the requested scale when it fits, measure memory three times on each side and report both absolute times.
 - With eight or more user examples, one of every four is kept for the duel.
