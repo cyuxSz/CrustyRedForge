@@ -110,16 +110,16 @@ Measured with `redforge arena` on 2026-12-27 in a Kaggle container (Linux x86\_6
 <!-- arena table: generated, see readme_figures.rs -->
 | ID | Language | Compiler | Median | Speedup [95%] | Without startup | Peak RSS | Binary |
 | :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| — | `rust` | *the original* | `32.385 ms` | — | — | `2,436 KB` | `349,736 B` |
-| `P1` | `rust` | `forge-native` | `33.035 ms` | `0.99x [0.94, 1.02]` tie | — | `2,372 KB` | `349,736 B` |
-| `P2` | `rust` | `forge-llvm` | `36.332 ms` | `0.92x [0.90, 0.94]` | `0.92x` | `2,336 KB` | `331,696 B` |
-| `P3` | `blood` | `blood-0.0.24` | `11.283 ms` | `2.99x [2.91, 3.09]` | `3.67x` | `1,948 KB` | `117,744 B` |
-| `P4` | `zig` | `zig-0.14.0-safe->fast` | `11.299 ms` | **`2.77x [2.73, 2.88]` winner** | `3.09x` | `360 KB` | `21,168 B` |
-| `P5` | `c` | `clang-c17-asan->O3` | `10.280 ms` | `2.97x [2.87, 3.03]` | `3.67x` | `1,400 KB` | `14,576 B` |
-| `P6` | `cpp` | `clang++-c++20-asan->O3` | `11.847 ms` | `2.45x [2.38, 2.51]` | `3.44x` | `3,748 KB` | `14,688 B` |
-| `P7` | `go` | `go-1.27.5` | `12.676 ms` | `2.39x [2.23, 2.46]` | `3.42x` | `1,940 KB` | `1,335,456 B` |
+| — | `rust` | *the original* | `28.020 ms` | — | — | `2,340 KB` | `349,736 B` |
+| `P1` | `rust` | `forge-native` | `28.198 ms` | `1.00x [0.98, 1.01]` tie | — | `2,256 KB` | `349,736 B` |
+| `P2` | `rust` | `forge-llvm` | `30.310 ms` | `0.93x [0.92, 0.94]` | `0.92x` | `2,424 KB` | `331,696 B` |
+| `P3` | `blood` | `blood-0.0.24` | `8.479 ms` | `3.32x [3.27, 3.36]` | `3.90x` | `1,872 KB` | `117,744 B` |
+| `P4` | `zig` | `zig-0.14.0-safe->fast` | `9.281 ms` | **`3.04x [2.96, 3.10]` winner** | `3.24x` | `360 KB` | `21,168 B` |
+| `P5` | `c` | `clang-c17-asan->O3` | `8.658 ms` | `3.24x [3.21, 3.31]` | `3.75x` | `1,508 KB` | `14,576 B` |
+| `P6` | `cpp` | `clang++-c++20-asan->O3` | `9.819 ms` | `2.84x [2.81, 2.87]` | `3.57x` | `4,044 KB` | `14,688 B` |
+| `P7` | `go` | `go-1.27.5` | `11.840 ms` | `2.58x [2.34, 2.71]` | `3.09x` | `1,908 KB` | `1,335,456 B` |
 
-`strict` · `security` · `496` × 6 · SHA-256 `8947bd4462660cb5…` · `prlimit`
+`strict` · `security` · `496` × 6 · SHA-256 `d1f04b5dff0f87b7…` · `prlimit`
 <!-- end of arena table -->
 
 The time of the whole process decides a duel. "Without startup" removes the time a process takes to begin, so it says more about the code. The winner has the best score, which also counts memory and binary size, so it is not always the fastest.
