@@ -114,6 +114,7 @@ fn mcp_tool_annotations_describe_side_effects() {
                     | "koval_ingest_reviews"
                     | "koval_compare_programs"
                     | "koval_budget"
+                    | "koval_hotspots"
             )
         );
     }

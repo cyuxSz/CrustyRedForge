@@ -3,6 +3,7 @@
 mod budget;
 mod evaluate;
 mod goal;
+mod hotspots;
 mod program;
 
 use crate::goal::GoalOptions;
@@ -203,6 +204,8 @@ enum Commands {
     Program(program::Options),
     /// Save what a program needs today, or fail when a new build needs more memory, size or time than that (for CI)
     Budget(budget::Options),
+    /// Show which functions of a program take the most work, memory and size, and how much improving each could save
+    Hotspots(hotspots::Options),
     /// Gate 2.5: automated Rust compiler flag & PGO recompilation sweep (`target-cpu=native`, `lto=fat`, PGO) with SHA-256 verification
     Sweep {
         #[command(flatten)]
@@ -1071,6 +1074,7 @@ fn run() -> Result<(), String> {
         Commands::Evaluate(options) => evaluate::run(options)?,
         Commands::Program(options) => program::run(options)?,
         Commands::Budget(options) => budget::run(options)?,
+        Commands::Hotspots(options) => hotspots::run(options)?,
         #[cfg(feature = "ai")]
         Commands::IngestReviews {
             file,

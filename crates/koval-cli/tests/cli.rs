@@ -257,6 +257,51 @@ fn two_builds_of_a_program_are_compared_with_their_own_files() {
 }
 
 #[test]
+fn hotspots_name_the_function_that_does_the_work() {
+    let dir = work_dir("hotspots");
+    std::fs::write(
+        dir.join("main.rs"),
+        r#"
+#[inline(never)]
+fn heavy_work(n: u64) -> u64 {
+    (0..n).fold(7, |x, i| std::hint::black_box(x ^ i).wrapping_mul(31))
+}
+#[inline(never)]
+fn keeps_memory() -> Vec<u8> {
+    vec![1; 3_000_000]
+}
+fn main() {
+    println!("{} {}", heavy_work(3_000_000), keeps_memory().len());
+}
+"#,
+    )
+    .expect("source");
+    let program = format!("app{}", std::env::consts::EXE_SUFFIX);
+    let built = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .current_dir(&dir)
+        .args(["main.rs", "-O", "-o", &program])
+        .status()
+        .expect("run rustc");
+    assert!(built.success());
+    let out = koval(&dir, &["hotspots", "--program", &program, "--json"]);
+    assert!(out.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("only JSON");
+    let first = |what: &str| {
+        json[what]["spots"][0]["name"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    };
+    if json["instructions"].is_null() {
+        assert!(!json["missing"].as_array().unwrap().is_empty());
+    } else {
+        assert!(first("instructions").contains("heavy_work"), "{json}");
+        assert!(first("heap_at_peak").contains("keeps_memory"), "{json}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_misspelled_option_is_refused_with_the_valid_values() {
     let dir = work_dir("typos");
     for (option, value, valid) in [
