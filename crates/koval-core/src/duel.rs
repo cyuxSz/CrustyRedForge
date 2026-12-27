@@ -31,8 +31,11 @@ pub(crate) const MEMORY_ROUNDS: usize = 3;
 const LONG_RUN_MS: f64 = 250.0;
 /// Speed differences below this are not worth a rewrite even when they are real.
 const MIN_EFFECT: f64 = 0.02;
-/// Peak RSS moves by a few pages between identical runs.
+/// Peak RSS moves between identical runs, by this part of it in a large program.
 const RSS_NOISE: f64 = 0.05;
+/// A small program moves more. Sixty runs of one that needs 2 MB went from 1884 to 2244 KB, and the
+/// middle of three runs differed by up to 224 KB from the middle of other three.
+const RSS_NOISE_KB: f64 = 256.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -511,7 +514,7 @@ pub fn proven_score(
 
 /// Whether peak memory changed by more than two runs of one program differ.
 pub fn rss_differs(base: u64, cand: u64) -> bool {
-    base == 0 || base.abs_diff(cand) as f64 > base as f64 * RSS_NOISE
+    base == 0 || base.abs_diff(cand) as f64 > (base as f64 * RSS_NOISE).max(RSS_NOISE_KB)
 }
 
 impl std::fmt::Display for Duel {
@@ -597,6 +600,14 @@ mod tests {
         let spread = Spread::of(vec![9000, 1500, 1510]).unwrap();
         assert_eq!((spread.low, spread.median, spread.high), (1500, 1510, 9000));
         assert!(Spread::of(vec![]).is_none());
+    }
+
+    #[test]
+    fn a_small_program_needs_a_larger_change_of_memory() {
+        // Measured with two copies of the same program.
+        assert!(!rss_differs(2020, 2244) && !rss_differs(2204, 2076));
+        assert!(rss_differs(2340, 1872) && rss_differs(1000, 2000));
+        assert!(!rss_differs(100_000, 104_000) && rss_differs(100_000, 106_000));
     }
 
     #[test]
