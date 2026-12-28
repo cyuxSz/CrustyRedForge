@@ -455,7 +455,7 @@ impl DuelGround {
         let telemetry = report.telemetry.as_ref()?;
         match self.duel_with_details(checked_bin, release_bin, language, strict) {
             Ok((duel, mut details)) => {
-                let (base, cand) = with_duel_memory(baseline, telemetry, &details);
+                let (base, cand) = with_duel_memory(baseline, telemetry, &details, weights);
                 details.limit_broken = weights.limits.broken(&base, &cand, &duel);
                 report.score_delta = proven_score(&base, &cand, &duel, weights);
                 Some((duel, details))
@@ -472,16 +472,24 @@ impl DuelGround {
 
 /// Both programs with the memory their duel measured several times, instead of the single
 /// measurement of the search. The inputs differ, so neither side can keep the old figure: what is
-/// noise depends on the real size of the change.
+/// noise depends on the real size of the change. When the duel could not measure it, the figure of
+/// the search stays unless the decision depends on memory: that needs proof on the new inputs.
 pub fn with_duel_memory(
     baseline: &Telemetry,
     candidate: &Telemetry,
     details: &DuelDetails,
+    weights: &ScoreWeights,
 ) -> (Telemetry, Telemetry) {
     let (mut base, mut cand) = (baseline.clone(), candidate.clone());
     if let Some(memory) = &details.peak_memory_kb {
         base.hw.peak_rss_kb = memory.baseline.median;
         cand.hw.peak_rss_kb = memory.candidate.median;
+    } else if weights.memory >= 100.0
+        || weights.limits.more_memory.is_some()
+        || weights.limits.less_memory.is_some()
+    {
+        base.hw.peak_rss_kb = 0;
+        cand.hw.peak_rss_kb = 0;
     }
     (base, cand)
 }

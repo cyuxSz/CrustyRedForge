@@ -1,6 +1,11 @@
 # Changelog
 
 ## Unreleased
+- A win has to repeat every part of the goal in the second duel of `sweep`, and a memory goal is never met with figures from before that duel. `koval program` also counts a wrong answer in the runs that measure memory, compares written numbers digit by digit and accepts an empty file as an answer.
+- A budget mark also notices empty folders, names that are not valid text and the values passed with `--pass-env` (only their fingerprint is saved). It has to be kept outside `--files`, a failed save leaves the old one whole, and memory counts from the first mark that could measure it.
+- `koval hotspots` keeps functions with the same name apart, follows the processes a program starts and says when it leaves some out. Each run under Valgrind has its own limit, `--valgrind-timeout-ms`, of 10 minutes.
+- `koval js` finds Node on Windows.
+- Folders, locks and Blood caches of earlier versions are respected and cleaned too.
 - `koval program` can compare PNG, PPM and PGM pictures by their pixels: `--picture-max` limits the largest difference of a color and `--picture-average` the average. With `--picture-max 0` only the compression may change. Without them every byte still has to be the same.
 - `koval hotspots` (`koval_hotspots` over MCP) shows which functions of a program take the most work, memory and size, and the most that improving each one could save.
 - `koval budget` (`koval_budget` over MCP) saves the size, memory and time of a program and fails when a later build needs more than the limit and the noise explain.

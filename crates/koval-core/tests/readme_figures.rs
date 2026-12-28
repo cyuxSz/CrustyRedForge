@@ -117,7 +117,7 @@ fn readme_tables_match_the_measured_report() {
         let (before, rest) = text.split_once(START).expect(words.page);
         let (written, after) = rest.split_once(END).expect(words.page);
         let measured = table(&report, words);
-        if std::env::var_os("KOVAL_UPDATE_README").is_some() {
+        if koval_core::legacy::env_var("UPDATE_README").is_some() {
             let mut new = format!("{before}{START}{measured}{END}{after}");
             if raw.contains("\r\n") {
                 new = new.replace('\n', "\r\n");

@@ -1099,7 +1099,7 @@ impl<'a> Confirmed<'a> {
         telemetry: &Telemetry,
         (duel, mut details): (Duel, DuelDetails),
     ) -> Self {
-        let (base, measured) = with_duel_memory(baseline, telemetry, &details);
+        let (base, measured) = with_duel_memory(baseline, telemetry, &details, &cfg.weights);
         details.limit_broken = cfg.weights.limits.broken(&base, &measured, &duel);
         Self {
             entry,
@@ -1353,7 +1353,7 @@ fn record_rule(
     let (base, rss) = result.details.as_ref().map_or(
         (baseline.hw.peak_rss_kb, build.telemetry.hw.peak_rss_kb),
         |details| {
-            let (base, cand) = with_duel_memory(baseline, &build.telemetry, details);
+            let (base, cand) = with_duel_memory(baseline, &build.telemetry, details, &cfg.weights);
             (base.hw.peak_rss_kb, cand.hw.peak_rss_kb)
         },
     );

@@ -119,7 +119,8 @@ fn evaluate_prints_a_summary_and_json_only_when_asked() {
     for out in [koval(&dir, &[&args[..], &["--json"]].concat()), old] {
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("only JSON");
         assert_eq!(json["report"]["gate1"]["passed"], true);
-        if cfg!(windows) || Path::new("/usr/bin/time").exists() {
+        let gnu_time = cfg!(target_os = "linux") && Path::new("/usr/bin/time").exists();
+        if cfg!(windows) || gnu_time {
             let peak = &json["report"]["telemetry"]["hw"]["peak_rss_kb"];
             assert!(peak.as_u64() > Some(0), "{peak}");
             assert!(!json["duel_details"]["peak_memory_kb"].is_null());
@@ -323,6 +324,71 @@ fn main() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("without `strip`"), "{text}");
     assert!(!text.contains("???"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "needs Valgrind, nm and cc: run it with `-- --ignored`"]
+fn hotspots_follow_other_processes_and_keep_equal_names_apart() {
+    let dir = work_dir("hotspots_c");
+    let work = |rounds: u32| {
+        format!(
+            "static __attribute__((noinline)) unsigned work(unsigned x) {{\n\
+             for (unsigned i = 0; i < {rounds}u; i++) x = (x ^ i) * 31u;\nreturn x; }}\n"
+        )
+    };
+    let main = "#include <stdlib.h>\nunsigned other(unsigned);\nint main(int n, char **v) {\n\
+        if (n > 1) return system(\"exec \\\"$KOVAL_APP\\\"\") != 0;\n\
+        volatile unsigned x = work(n) + other(n); (void)x; return 0; }\n";
+    std::fs::write(dir.join("a.c"), work(200_000) + main).expect("source");
+    let other = "unsigned other(unsigned x) { return work(x); }\n";
+    std::fs::write(dir.join("b.c"), work(100_000) + other).expect("source");
+    let built = Command::new("cc")
+        .current_dir(&dir)
+        .args(["-O1", "-g", "a.c", "b.c", "-o", "app"])
+        .status()
+        .expect("run cc");
+    assert!(built.success());
+    let app = dir.join("app");
+    let measure = |args: &[&str]| -> serde_json::Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_koval"))
+            .current_dir(&dir)
+            .env("KOVAL_APP", &app)
+            .args(["hotspots", "--program", "app", "--json"])
+            .args(["--pass-env", "KOVAL_APP"])
+            .args(args)
+            .output()
+            .expect("run koval");
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).expect("only JSON")
+    };
+    let name = |json: &serde_json::Value, what: &str, i: usize| {
+        let name = json[what]["spots"][i]["name"].as_str();
+        name.unwrap_or("").to_string()
+    };
+    let alone = measure(&[]);
+    let (first, second) = (
+        name(&alone, "instructions", 0),
+        name(&alone, "instructions", 1),
+    );
+    assert!(
+        first.starts_with("work (") && first.ends_with("a.c)"),
+        "{alone}"
+    );
+    assert!(
+        second.starts_with("work (") && second.ends_with("b.c)"),
+        "{alone}"
+    );
+    // Here the work is in a process that the program starts.
+    let launcher = measure(&["--", "launch"]);
+    assert!(
+        name(&launcher, "instructions", 0).starts_with("work ("),
+        "{launcher}"
+    );
+    assert!(
+        launcher["missing"].to_string().contains("more processes"),
+        "{launcher}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

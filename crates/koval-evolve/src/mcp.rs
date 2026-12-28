@@ -6,7 +6,9 @@ use crate::loop_engine::{LoopConfig, run_evolution_with_policy};
 use crate::memory::EvolutionaryMemory;
 use koval_core::adapters::adapter_for;
 use koval_core::arena::ArenaConfig;
-use koval_core::budget::{Budget, DEFAULT_LARGER_PCT, DEFAULT_MORE_MEMORY_PCT, Mark};
+use koval_core::budget::{
+    Budget, DEFAULT_LARGER_PCT, DEFAULT_MORE_MEMORY_PCT, Mark, mark_is_outside,
+};
 use koval_core::compiler::{ToolchainStatus, clean_workspace, compile_candidate_with_toolchain};
 use koval_core::contract::{Backend, CandidateProposal, Language, validate_candidate};
 use koval_core::corpus::{Corpus, CorpusConfig, CorpusProfile};
@@ -352,7 +354,8 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
                     "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments of the program" },
                     "stdin_path": { "type": "string", "description": "File it gets as its standard input" },
                     "files_path": { "type": "string", "description": "Folder it needs. Every run starts in a new copy of it" },
-                    "timeout_ms": { "type": "integer", "minimum": 250, "default": defaults::PROGRAM_TIMEOUT_MS }
+                    "timeout_ms": { "type": "integer", "minimum": 250, "default": defaults::PROGRAM_TIMEOUT_MS, "description": "Longest the normal run may take" },
+                    "valgrind_timeout_ms": { "type": "integer", "minimum": 250, "default": defaults::VALGRIND_TIMEOUT_MS, "description": "Longest each of the two runs under Valgrind may take. The call does not return before they end" }
                 }
             }
         },
@@ -628,7 +631,9 @@ fn program_budget(args: &Value) -> Result<Value, String> {
     let save = args["save"] == true;
     let old = (!save).then(|| Mark::load(&mark)).transpose()?;
     let rounds = count(args, "rounds", defaults::PROGRAM_ROUNDS);
-    let mut now = Mark::take(&path("program_path"), &program_case(args), rounds)?;
+    let case = program_case(args);
+    mark_is_outside(&mark, &case)?;
+    let mut now = Mark::take(&path("program_path"), &case, rounds)?;
     let Some(old) = old else {
         now.save(&mark, args["restart"] == true)?;
         return Ok(json!({ "saved": now }));
@@ -814,6 +819,9 @@ fn dispatch_tool(
                 &program,
                 &program_case(args),
                 count(args, "top", 10),
+                args["valgrind_timeout_ms"]
+                    .as_u64()
+                    .unwrap_or(defaults::VALGRIND_TIMEOUT_MS),
                 |_| {},
             )?;
             json!({ "summary": report.summary(), "report": report })

@@ -121,7 +121,7 @@ pub(crate) struct Prepared<'a> {
     pub case: &'a Case,
     pub stdin: Option<PathBuf>,
     pub files: Option<PathBuf>,
-    env: Vec<(String, OsString)>,
+    pub env: Vec<(String, OsString)>,
 }
 
 impl Case {
@@ -174,21 +174,26 @@ impl Prepared<'_> {
         measure_program_peak_kb(program, dir.path(), exit_code).map(|(kb, _)| kb)
     }
 
-    /// The same, if the run also gave the expected answer. Windows cannot tell what it printed.
+    /// The same for a run whose answer also counts. `Err` is a wrong answer, `None` no figure.
     fn checked_peak_kb(
         &self,
         program: &Invocation,
         expected: &Answer,
         tolerance: &Tolerance,
-    ) -> Option<u64> {
-        let dir = fresh_folder(self.files.as_deref()).ok()?;
-        let (kb, stdout) = measure_program_peak_kb(program, dir.path(), expected.exit_code)?;
-        let stdout = stdout.unwrap_or_else(|| expected.parts[0].1.clone());
+    ) -> Result<Option<(u64, Match)>, String> {
+        let Ok(dir) = fresh_folder(self.files.as_deref()) else {
+            return Ok(None);
+        };
+        let Some((kb, stdout)) = measure_program_peak_kb(program, dir.path(), expected.exit_code)
+        else {
+            return Ok(None);
+        };
         let answer = Answer {
             exit_code: expected.exit_code,
-            parts: answer_parts(stdout, dir.path(), &self.case.outputs).ok()?,
+            parts: answer_parts(stdout, dir.path(), &self.case.outputs)?,
         };
-        tolerance.compare(expected, &answer).ok().map(|_| kb)
+        let found = tolerance.compare(expected, &answer)?;
+        Ok(Some((kb, found)))
     }
 }
 
@@ -244,7 +249,10 @@ fn environment(pass: &[String]) -> Result<Vec<(String, OsString)>, String> {
     }
     for key in pass {
         let value = std::env::var_os(key).ok_or_else(|| format!("{key} is not set here"))?;
-        env.retain(|(name, _)| !name.eq_ignore_ascii_case(key));
+        env.retain(|(name, _)| {
+            // Only Windows takes both for the same variable.
+            name != key && !(cfg!(windows) && name.eq_ignore_ascii_case(key))
+        });
         env.push((key.clone(), value));
     }
     Ok(env)
@@ -359,17 +367,79 @@ fn leading_number(text: &str) -> Option<(f64, usize)> {
     Some((text[..end].parse().ok()?, end))
 }
 
+/// A number as its sign, its digits and the power of ten of the last one. Zero has no digits.
+fn decimal(text: &str) -> Option<(bool, Vec<u8>, i64)> {
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits: Vec<u8> = whole
+        .bytes()
+        .chain(fraction.bytes())
+        .filter(u8::is_ascii_digit)
+        .map(|digit| digit - b'0')
+        .skip_while(|&digit| digit == 0)
+        .collect();
+    let exponent = exponent.parse::<i64>().ok()?;
+    let last = exponent.checked_sub(i64::try_from(fraction.len()).ok()?)?;
+    Some((text.starts_with('-'), digits, last))
+}
+
+/// How far apart two written numbers are, rounded only at the end: two of them can be the same
+/// `f64`. `None` when writing both with the same power of ten would take too many digits.
+fn exact_gap(a: &str, b: &str) -> Option<f64> {
+    const MOST_ZEROS: u64 = 4096;
+    let ((a_negative, mut a, a_last), (b_negative, mut b, b_last)) = (decimal(a)?, decimal(b)?);
+    let last = match (a.is_empty(), b.is_empty()) {
+        (true, true) => return Some(0.0),
+        (true, false) => b_last,
+        (false, true) => a_last,
+        (false, false) => a_last.min(b_last),
+    };
+    for (digits, own) in [(&mut a, a_last), (&mut b, b_last)] {
+        if !digits.is_empty() {
+            let zeros = own.abs_diff(last);
+            if zeros > MOST_ZEROS {
+                return None;
+            }
+            digits.resize(digits.len() + zeros as usize, 0);
+        }
+        digits.reverse();
+    }
+    let length = a.len().max(b.len());
+    a.resize(length, 0);
+    b.resize(length, 0);
+    let mut gap = Vec::with_capacity(length + 1);
+    let mut carry = 0;
+    if a_negative == b_negative {
+        if a.iter().rev().lt(b.iter().rev()) {
+            std::mem::swap(&mut a, &mut b);
+        }
+        for (x, y) in a.iter().zip(&b) {
+            let taken = y + carry;
+            carry = u8::from(*x < taken);
+            gap.push(b'0' + x + 10 * carry - taken);
+        }
+    } else {
+        for (x, y) in a.iter().zip(&b) {
+            let sum = x + y + carry;
+            carry = sum / 10;
+            gap.push(b'0' + sum % 10);
+        }
+        gap.push(b'0' + carry);
+    }
+    if gap.iter().all(|&digit| digit == b'0') {
+        return Some(0.0);
+    }
+    let digits: String = gap.iter().rev().map(|&digit| char::from(digit)).collect();
+    let gap = format!("{digits}e{last}").parse::<f64>().ok()?;
+    Some(gap.max(f64::MIN_POSITIVE))
+}
+
 /// Whether two texts only differ in numbers, and those by no more than `tolerance`.
 fn close_text(mut a: &str, mut b: &str, tolerance: f64) -> bool {
     loop {
         match (leading_number(a), leading_number(b)) {
             (Some((x, x_len)), Some((y, y_len))) => {
-                // Two large whole numbers can be the same `f64`.
-                let whole = |text: &str| text.parse::<i128>().ok();
-                let gap = match (whole(&a[..x_len]), whole(&b[..y_len])) {
-                    (Some(i), Some(j)) => i.abs_diff(j) as f64,
-                    _ => (x - y).abs(),
-                };
+                let gap = exact_gap(&a[..x_len], &b[..y_len]).unwrap_or((x - y).abs());
                 let close = x.is_finite()
                     && y.is_finite()
                     && gap <= tolerance * x.abs().max(y.abs()).max(1.0);
@@ -506,17 +576,19 @@ struct Comparison<'a> {
     found: std::cell::Cell<Match>,
 }
 
+fn not_repeatable(reason: String) -> Stop {
+    Stop::Broken(format!(
+        "the original does not repeat its own answer, so nothing can be compared: {reason}"
+    ))
+}
+
 impl Comparison<'_> {
     fn time_before(&self) -> Result<f64, Stop> {
         let broken = |e: String| Stop::Broken(format!("the original: {e}"));
         let (answer, ms) = self.case.run(&self.before).map_err(broken)?;
         self.tolerance
             .compare(&self.expected, &answer)
-            .map_err(|e| {
-                Stop::Broken(format!(
-                    "the original does not repeat its own answer, so nothing can be compared: {e}"
-                ))
-            })?;
+            .map_err(not_repeatable)?;
         Ok(ms)
     }
 
@@ -530,20 +602,28 @@ impl Comparison<'_> {
         Ok(ms)
     }
 
-    fn memory(&self) -> Option<Sides<Spread>> {
+    fn memory(&self) -> Result<Option<Sides<Spread>>, Stop> {
         let peak = |program: &Invocation| {
             self.case
                 .checked_peak_kb(program, &self.expected, &self.tolerance)
         };
         let (mut baseline, mut candidate) = (Vec::new(), Vec::new());
         for _ in 0..MEMORY_ROUNDS {
-            baseline.push(peak(&self.before)?);
-            candidate.push(peak(&self.after)?);
+            let before = peak(&self.before).map_err(not_repeatable)?;
+            let after = peak(&self.after).map_err(Stop::Rejected)?;
+            let (Some((before, _)), Some((after, found))) = (before, after) else {
+                return Ok(None);
+            };
+            self.found.set(self.found.get().and(found));
+            baseline.push(before);
+            candidate.push(after);
         }
-        Some(Sides {
-            baseline: Spread::of(baseline)?,
-            candidate: Spread::of(candidate)?,
-        })
+        Ok(Spread::of(baseline)
+            .zip(Spread::of(candidate))
+            .map(|(baseline, candidate)| Sides {
+                baseline,
+                candidate,
+            }))
     }
 }
 
@@ -617,7 +697,7 @@ pub fn compare_programs(
     let (expected, _) = case
         .run(&original)
         .map_err(|e| format!("the original: {e}"))?;
-    if expected.parts.iter().all(|(_, content)| content.is_empty()) {
+    if cfg.case.outputs.is_empty() && expected.parts.iter().all(|(_, text)| text.is_empty()) {
         return Err(
             "the original prints nothing and no file it writes was named, so any program would \
              look the same; name one with `--output`"
@@ -658,11 +738,6 @@ pub fn compare_programs(
             return Ok(report);
         }
     };
-    report.same_answers = true;
-    let found = comparison.found.get();
-    report.identical = found.identical;
-    report.picture_difference = found.pictures;
-
     if !cfg.startup_args.is_empty() {
         on_step("Timing how long both take to start");
         let start = |program| {
@@ -675,7 +750,18 @@ pub fn compare_programs(
     }
 
     on_step("Measuring peak memory");
-    report.peak_memory_kb = comparison.memory();
+    report.peak_memory_kb = match comparison.memory() {
+        Ok(memory) => memory,
+        Err(Stop::Broken(reason)) => return Err(reason),
+        Err(Stop::Rejected(reason)) => {
+            report.failure_reason = Some(reason);
+            return Ok(report);
+        }
+    };
+    report.same_answers = true;
+    let found = comparison.found.get();
+    report.identical = found.identical;
+    report.picture_difference = found.pictures;
     let (base_kb, cand_kb) = report
         .peak_memory_kb
         .map_or((0, 0), |m| (m.baseline.median, m.candidate.median));
@@ -794,11 +880,16 @@ mod tests {
 
     #[test]
     fn numbers_may_move_only_as_much_as_was_declared() {
-        let close = |a, b, limit| close_text(a, b, limit);
+        let close = |a: &str, b: &str, limit| close_text(a, b, limit);
         assert!(close("x = 1.0001, y=-0.0\n", "x = 1.0002, y=0\n", 0.001));
         assert!(close("1000000", "1000900", 0.001), "relative above 1");
         assert!(!close("0.5", "0.502", 0.001));
         assert!(!close("9007199254740992", "9007199254740993", 0.0));
+        assert!(!close("9007199254740992.0", "9007199254740993.0", 1e-20));
+        assert!(!close("0.1", "0.10000000000000000001", 0.0) && close("1.50", "15e-1", 0.0));
+        assert!(close("-0.4", "0.4", 0.8) && !close("-0.4", "0.4", 0.79));
+        let huge = "9".repeat(60);
+        assert!(!close(&huge, &format!("{}8", &huge[1..]), 0.0));
         assert!(!close("x = 1.0", "y = 1.0", 0.5));
         assert!(!close("1.0 2.0", "1.0", 0.5));
         assert!(!close("3 é", "3 è", 0.5));
@@ -898,6 +989,48 @@ mod tests {
         assert!(error.contains("link"), "{error}");
         let answer = run("/bin/mkdir out; echo new > out/data".into(), &["out/data"]).unwrap();
         assert_eq!(answer.parts[1].1, b"new\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_wrong_answer_while_measuring_memory_counts() {
+        use std::os::unix::fs::PermissionsExt;
+        if !Path::new("/usr/bin/time").exists() {
+            return;
+        }
+        let dir = PrivateDir::new("koval_memory_run").unwrap();
+        let program = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        };
+        // One run to warm up and the timed ones; the next is the first that measures memory.
+        let timed = MIN_ROUNDS + 1;
+        let count = dir.path().join("count");
+        fs::write(&count, "0\n").unwrap();
+        let count = count.display();
+        let late = format!(
+            "read n < '{count}'; echo $((n + 1)) > '{count}'; [ $n -lt {timed} ] && echo a || echo b"
+        );
+        let mut cfg = ProgramConfig {
+            before: program("before", "echo a"),
+            after: program("after", &late),
+            case: Case {
+                timeout_ms: 5_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let report = compare_programs(&cfg, |_| {}).unwrap();
+        assert!(!report.same_answers && report.failure_reason.is_some());
+
+        // An empty file is an answer when it was named.
+        cfg.before = program("empty", ": > out");
+        cfg.after = cfg.before.clone();
+        assert!(compare_programs(&cfg, |_| {}).is_err());
+        cfg.case.outputs = vec!["out".into()];
+        assert!(compare_programs(&cfg, |_| {}).unwrap().identical);
     }
 
     #[test]

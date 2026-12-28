@@ -11,8 +11,10 @@
 use crate::compiler::{compiler_command, count_compiler_warnings, long_path_hint, run_compiler};
 use crate::contract::{Backend, CandidateProposal, Language, SecurityProfile, validate_candidate};
 use crate::corpus::{Corpus, CorpusConfig};
-use crate::duel::{Duel, DuelDetails, DuelGround, MIN_RUNS_FOR_P95, Verdict};
-use crate::oracle::{BaselineOracle, ScoreWeights};
+use crate::duel::{
+    Duel, DuelDetails, DuelGround, MIN_RUNS_FOR_P95, Verdict, proven_score, with_duel_memory,
+};
+use crate::oracle::{BaselineOracle, ScoreWeights, Telemetry};
 use crate::sandbox::{RunPolicy, SandboxedRun, sandbox_status};
 use crate::supervisor::{Limits, StdinSource, run_supervised};
 use serde::{Deserialize, Serialize};
@@ -762,16 +764,19 @@ impl Sweep<'_> {
         }
         let ground = prepare_ground(self.cfg, reference)?;
         for i in order {
-            let failure = match ground.duel(
+            let failure = match ground.duel_with_details(
                 &binaries[i],
                 &binaries[i],
                 Language::Rust,
                 !self.allow_unsafe,
             ) {
-                Ok(duel) if confirms(&variants[i], &duel, &self.cfg.weights.limits) => {
-                    return Ok(i);
+                Ok((duel, details)) => {
+                    let baseline = &self.oracle.baseline_telemetry;
+                    match not_repeated(baseline, &variants[i], &duel, &details, &self.cfg.weights) {
+                        None => return Ok(i),
+                        Some(reason) => reason,
+                    }
                 }
-                Ok(duel) => format!("the gain did not repeat in a second duel ({duel})"),
                 Err(reason) => {
                     variants[i].gate1_passed = false;
                     reason
@@ -784,16 +789,34 @@ impl Sweep<'_> {
     }
 }
 
-/// Whether a second duel supports a win: as fast again if speed was the reason, and not slower if
-/// it won by memory or size, or by no more than the limit when there is one.
-fn confirms(variant: &Gate25VariantResult, again: &Duel, limits: &crate::goal::Limits) -> bool {
-    match (&variant.duel, limits.slower) {
-        (_, Some(_)) => limits.allows_time(again),
-        (Some(first), None) if first.verdict == Verdict::Faster => {
-            again.verdict == Verdict::Faster && limits.allows_time(again)
-        }
-        _ => again.verdict != Verdict::Slower,
+/// Why a second duel does not support a win, if it does not. Every limit counts again. With a
+/// limit on time a slower program can still win, if its score does; without one it has to be as
+/// fast again if speed was the reason, and not slower if it won by memory or size.
+fn not_repeated(
+    baseline: &Telemetry,
+    variant: &Gate25VariantResult,
+    again: &Duel,
+    details: &DuelDetails,
+    weights: &ScoreWeights,
+) -> Option<String> {
+    let mut candidate = baseline.clone();
+    candidate.warning_count = variant.warning_count;
+    candidate.hw.peak_rss_kb = variant.peak_rss_kb.unwrap_or(0);
+    candidate.binary_bytes = variant.binary_bytes.unwrap_or(baseline.binary_bytes);
+    let (base, cand) = with_duel_memory(baseline, &candidate, details, weights);
+    if let Some(reason) = weights.limits.broken(&base, &cand, again) {
+        return Some(format!("in a second duel {reason}"));
     }
+    let was_faster = variant
+        .duel
+        .as_ref()
+        .is_some_and(|first| first.verdict == Verdict::Faster);
+    let holds = match weights.limits.slower {
+        Some(_) => proven_score(&base, &cand, again, weights) > 0.0,
+        None if was_faster => again.verdict == Verdict::Faster,
+        None => again.verdict != Verdict::Slower,
+    };
+    (!holds).then(|| format!("the gain did not repeat in a second duel ({again})"))
 }
 
 #[cfg(test)]
@@ -811,6 +834,84 @@ mod tests {
             both.rustflags(false),
             "-F unsafe-code -C target-cpu=native -C profile-use=merged.profdata"
         );
+    }
+
+    #[test]
+    fn a_second_duel_repeats_what_the_goal_asked_for() {
+        use crate::duel::{Interval, Sides, Spread, verdict};
+        use crate::goal::{Goal, Request};
+        let mut baseline = Telemetry {
+            min_ms: 100.0,
+            median_ms: 100.0,
+            p95_ms: 100.0,
+            stddev_ms: 0.0,
+            jitter_pct: 0.0,
+            binary_bytes: 1000,
+            warning_count: 0,
+            rss_regression_warning: None,
+            hw: Default::default(),
+        };
+        baseline.hw.peak_rss_kb = 10_000;
+        let duel = |low, median, high| {
+            let speedup = Interval { median, low, high };
+            Duel {
+                seed: 0,
+                rounds: 9,
+                verdict: verdict(&speedup),
+                speedup,
+                compute_speedup: None,
+            }
+        };
+        let variant = Gate25VariantResult {
+            profile_id: "x".into(),
+            rustflags: String::new(),
+            cargo_lto: String::new(),
+            panic_mode: String::new(),
+            gate1_passed: true,
+            skipped: false,
+            compile_ms: 0.0,
+            median_ms: None,
+            p95_ms: None,
+            speedup_vs_default: None,
+            peak_rss_kb: Some(6_000),
+            binary_bytes: Some(1000),
+            warning_count: 0,
+            score_delta: 40.0,
+            duel: Some(duel(1.1, 1.2, 1.3)),
+            details: None,
+            output_sha256: None,
+            notes: None,
+        };
+        let holds = |goal, gain, kb: Option<u64>, again: Duel| {
+            let weights = Request {
+                goal,
+                max_slower: Some(5.0),
+                min_gain: gain,
+                ..Default::default()
+            }
+            .weights()
+            .unwrap();
+            let details = DuelDetails {
+                decided_by: String::new(),
+                scale: 1,
+                baseline_ms: 1.0,
+                candidate_ms: 1.0,
+                peak_memory_kb: kb.map(|kb| Sides {
+                    baseline: Spread::of(vec![10_000; 3]).unwrap(),
+                    candidate: Spread::of(vec![kb; 3]).unwrap(),
+                }),
+                held_out_examples: 0,
+                heap_requests: None,
+                limit_broken: None,
+            };
+            not_repeated(&baseline, &variant, &again, &details, &weights).is_none()
+        };
+        let slower = || duel(0.96, 0.965, 0.97);
+        assert!(!holds(Goal::Speed, None, Some(10_000), slower()));
+        assert!(holds(Goal::Speed, None, Some(10_000), duel(1.1, 1.2, 1.3)));
+        assert!(holds(Goal::Memory, Some(30.0), Some(6_000), slower()));
+        assert!(!holds(Goal::Memory, Some(30.0), Some(9_000), slower()));
+        assert!(!holds(Goal::Memory, Some(30.0), None, slower()));
     }
 
     #[test]

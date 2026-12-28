@@ -13,3 +13,4 @@ pub const JS_ROUNDS: usize = 11;
 pub const JS_TIMEOUT_MS: u64 = 60_000;
 pub const PROGRAM_ROUNDS: usize = 11;
 pub const PROGRAM_TIMEOUT_MS: u64 = 60_000;
+pub const VALGRIND_TIMEOUT_MS: u64 = 600_000;

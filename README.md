@@ -210,8 +210,7 @@ cargo run --release -p koval-cli -- evolve \
 # 5. Ingest PR / CodeRabbit review comments into SQLite memory (anonymized by default)
 cargo run --release -p koval-cli -- ingest-reviews \
   --file pr_reviews.json \
-  --target my_kernel \
-  --db koval_memory.db
+  --target my_kernel
 
 # 6. Gate 2.5: automated compiler flag & 2-stage PGO sweep (re-verifies SHA-256 on every permutation)
 cargo run --release -p koval-cli -- sweep \
@@ -234,11 +233,11 @@ cargo run --release -p koval-cli -- program \
   -- --input example.txt
 
 # 9. Save what a program needs today, then fail in CI when a new build needs more
-cargo run --release -p koval-cli -- budget --program target/release/app --save -- --input example.txt
-cargo run --release -p koval-cli -- budget --program target/release/app -- --input example.txt
+cargo run --release -p koval-cli -- budget --program target/release/app --files example/ --save -- --input example.txt
+cargo run --release -p koval-cli -- budget --program target/release/app --files example/ -- --input example.txt
 
 # 10. Find which functions are worth improving
-cargo run --release -p koval-cli -- hotspots --program target/release/app -- --input example.txt
+cargo run --release -p koval-cli -- hotspots --program target/release/app --files example/ -- --input example.txt
 
 # 11. Reclaim build artifacts & orphaned Blood v1/ws stores safely
 cargo run --release -p koval-cli -- clean --workdir .koval_tmp --keep-shared-cache
@@ -249,13 +248,13 @@ cargo run --release -p koval-ui
 
 `evaluate` and `program` print a short summary. Add `--json` for the full result.
 
-`program` runs both builds as they are, without the sandbox, so only use it with programs you trust. They get a clean environment (`--pass-env NAME` adds a variable) and a new copy of `--files` on every run. Only the exit code, what they print to standard output and the files named with `--output` are compared. What a program leaves running is ended after each run on Linux, not on Windows. Peak memory is that of the largest process on Linux and that of the program itself on Windows.
+`program` runs both builds as they are, without the sandbox, so only use it with programs you trust. They get a clean environment (`--pass-env NAME` adds a variable) and a new copy of `--files` on every run. Only the exit code, what they print to standard output and the files named with `--output` are compared. What a program leaves running is ended after each run on Linux unless it started a session of its own, and never on Windows. Peak memory is that of the largest process on Linux and that of the program itself on Windows.
 
 By default every byte has to be the same. For pictures (PNG, PPM and PGM), `--picture-max 2 --picture-average 0.1` accepts colors up to 2 levels of 255 away and 0.1 on average, and shows how far apart they really were. `--picture-max 0` accepts only another compression of the same pixels. The size, the kind of color, the gamma and the color profile always have to match.
 
 `budget` keeps its mark in `koval-mark.json`. By default a build may be 1% larger and use 5% more memory, and memory only counts when the middle run is above every old one and beyond the noise. Saving again keeps the first mark, and every check compares with both, so small increases cannot add up unnoticed; `--save --restart` accepts them. Time is shown, but it depends on the machine and only counts with `--max-slower`.
 
-`hotspots` counts instructions and heap with Valgrind on Linux, and reads the size of each function with `nm`. The program needs its symbols. It counts work, not time spent waiting.
+`hotspots` counts instructions and heap with Valgrind on Linux, and reads the size of each function with `nm`. The program needs its symbols. It counts work, not time spent waiting. Each run under Valgrind may take 10 minutes unless `--valgrind-timeout-ms` says otherwise. When the program starts others, it shows the largest one and says how many it left out.
 
 `--goal` also works in `evolve`, `arena`, `evaluate` and `sweep`. With `speed`, `memory` or `size`, the other two may get at most 10% worse unless `--max-slower`, `--max-more-memory` or `--max-larger` say otherwise. No limit in time below 2% can be proven, so that is the smallest one that counts. Changes in memory below 5%, or below 256 KB in a small program, count as noise.
 
@@ -266,7 +265,7 @@ By default every byte has to be the same. For pictures (PNG, PPM and PGM), `--pi
 KOVAL exposes a strict **JSON-RPC 2.0 MCP** server over `stdin`/`stdout` with cached `BaselineOracle` evaluation, lexer-aware pre-compile validation, reported runtime isolation, Gate 2.5 PGO sweeps, and multi-language schema discovery:
 
 ```bash
-cargo run --release -p koval-cli -- mcp --db koval_memory.db
+cargo run --release -p koval-cli -- mcp
 ```
 
 - **MCP Tools (15):** `koval_doctor`, `koval_compare_programs`, `koval_budget`, `koval_hotspots`, `koval_evaluate_candidate`, `koval_run_evolve`, `koval_run_arena`, `koval_gate25_sweep`, `koval_record_rule`, `koval_ingest_reviews`, `koval_query_memory`, `koval_clean_workspace`, `koval_modules`, `koval_setup` (shows the plan first and installs only what was shown and confirmed), `koval_compare_javascript`.
