@@ -148,7 +148,7 @@ impl Mark {
             let first = old.first.take().unwrap_or_else(|| Box::new(old));
             let same = (&first.platform, &first.case_sha256, first.exit_code)
                 == (&self.platform, &self.case_sha256, self.exit_code);
-            self.first = Some(first).filter(|_| same && !restart);
+            self.first = (same && !restart).then_some(first);
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         std::fs::write(path, json + "\n")
