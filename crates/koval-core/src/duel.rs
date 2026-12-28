@@ -283,7 +283,7 @@ impl DuelGround {
         scale: usize,
         seed: u64,
     ) -> Result<Self, String> {
-        let corpus = Corpus::for_duel(cfg, seed)?;
+        let corpus = Corpus::for_duel(cfg, seed, scale)?;
         let mut oracle =
             BaselineOracle::establish(baseline_bin, None, language, 0, &corpus, 0, 1, timeout_ms)?;
         if let Some(scale) = large_scale(scale, oracle.baseline_telemetry.median_ms, timeout_ms) {

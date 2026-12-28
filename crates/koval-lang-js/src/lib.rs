@@ -246,6 +246,14 @@ fn first_difference(expected: &[u8], actual: &[u8]) -> String {
         )
 }
 
+/// How many calls to generate for a sample of [`SAMPLE_MS`], after a trial that generated
+/// [`FIRST_SAMPLE`]. Screening drops about the same share of both, so what the trial kept is not
+/// part of the calculation.
+fn calls_to_generate(trial_ms: f64) -> usize {
+    let wanted = FIRST_SAMPLE as f64 * SAMPLE_MS / trial_ms.max(0.001);
+    (wanted as usize).clamp(FIRST_SAMPLE, MAX_SAMPLE)
+}
+
 /// Verifies and times every candidate against the original.
 pub fn run(cfg: &JsConfig) -> Result<JsReport, String> {
     let cases = Cases::parse(&read(&cfg.cases)?)?;
@@ -264,8 +272,7 @@ pub fn run(cfg: &JsConfig) -> Result<JsReport, String> {
     // The original decides how many calls make a sample long enough to trust.
     let trial_job = lab.screen("trial", &original, cases.bench_job(cfg.seed, FIRST_SAMPLE))?;
     let trial = lab.bench(&original, &lab.input("trial.json", &trial_job.encode()?)?)?;
-    let wanted = trial_job.sample_len() as f64 * SAMPLE_MS / trial.warm_ms.max(0.001);
-    let sample = (wanted as usize).clamp(FIRST_SAMPLE, MAX_SAMPLE);
+    let sample = calls_to_generate(trial.warm_ms);
     let bench_job = lab.screen(
         "bench",
         &original,
@@ -574,6 +581,53 @@ mod tests {
         let expected = lab.run(&read, &job).unwrap();
         let actual = lab.run(&edit, &job).unwrap();
         assert!(first_difference(&expected, &actual).starts_with("call 1:"));
+    }
+
+    #[test]
+    fn the_sample_makes_up_for_the_calls_that_screening_drops() {
+        // The trial kept half of its calls and they took a quarter of the time a sample needs:
+        // the same half of four times as many takes all of it.
+        assert_eq!(calls_to_generate(SAMPLE_MS / 4.0), 4 * FIRST_SAMPLE);
+        assert_eq!(calls_to_generate(SAMPLE_MS * 9.0), FIRST_SAMPLE);
+        assert_eq!(calls_to_generate(0.0), MAX_SAMPLE);
+    }
+
+    #[test]
+    fn thrown_primitives_are_part_of_the_answer() {
+        let lab = Lab::open(10_000).unwrap();
+        let job = Cases::parse(r#"{"cases":[[""]]}"#).unwrap().verify_job(1);
+        let job = lab.input("job.json", &job.encode().unwrap()).unwrap();
+        let answer = |name: &str, thrown: &str| {
+            let source = format!("export default () => {{ throw {thrown}; }};");
+            lab.run(&lab.add(name, &source).unwrap(), &job).unwrap()
+        };
+        let thrown = [
+            "'a'",
+            "'b'",
+            "'1'",
+            "1",
+            "-0",
+            "0",
+            "1n",
+            "true",
+            "null",
+            "undefined",
+            "Symbol('a')",
+            "Symbol('b')",
+            "new Error('a')",
+            "new TypeError('a')",
+        ];
+        let answers: std::collections::HashSet<_> = thrown
+            .iter()
+            .enumerate()
+            .map(|(i, thrown)| answer(&format!("throw_{i}.mjs"), thrown))
+            .collect();
+        assert_eq!(answers.len(), thrown.len());
+        // The engine words its own messages, so they can change with the same behavior.
+        assert_eq!(
+            answer("one.mjs", "new Error('one')"),
+            answer("two.mjs", "new Error('two')")
+        );
     }
 
     #[test]

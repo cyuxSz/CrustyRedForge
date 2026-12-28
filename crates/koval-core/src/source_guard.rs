@@ -358,6 +358,9 @@ fn check_rust_macros(toks: &[Tok<'_>]) -> Result<(), String> {
     use Tok::{Ident, PathSep, Punct};
     let mut depth = 0usize;
     let mut args = None;
+    // Without macros of its own, a candidate only has those of `std`, which take expressions: their
+    // paths are checked like any other.
+    let own_macros = toks.contains(&Ident("macro_rules"));
     for (i, tok) in toks.iter().enumerate() {
         match &toks[i..] {
             [Ident("extern"), Ident("crate"), ..] => return Err(forbidden("extern crate")),
@@ -396,6 +399,8 @@ fn check_rust_macros(toks: &[Tok<'_>]) -> Result<(), String> {
             {
                 return Err(forbidden("macro argument #"));
             }
+            Ident("std")
+                if !own_macros && matches!(toks.get(i + 1..), Some([PathSep, Ident(_), ..])) => {}
             Ident(name)
                 if args.is_some()
                     && (matches!(*name, "std" | "fs")
@@ -1072,6 +1077,10 @@ mod tests {
                 "m!(std,fs)",
                 "m![fs]",
                 "m!{env}",
+                "vec![0u8; std::fs::read(\"x\").unwrap().len()]",
+                "vec![std::{fs}]",
+                "format!(\"{}\", std::include_str!(\"x\"))",
+                "macro_rules! m { ($($x:tt)*) => { $($x)* } } m!(std::cmp::max(1, 2));",
                 "m!(a, (include_bytes))",
                 "extern crate core;",
                 "use std::{io, fs};",
@@ -1081,7 +1090,10 @@ mod tests {
         );
         assert_accepted(
             Language::Rust,
-            &["macro_rules! sum { ($($x:expr),*) => { 0 $(+ $x)* } } sum!(1,2);"],
+            &[
+                "macro_rules! sum { ($($x:expr),*) => { 0 $(+ $x)* } } sum!(1,2);",
+                "fn f(len: usize) -> Vec<u8> { vec![0u8; std::cmp::max(len, 0)] }",
+            ],
         );
     }
 

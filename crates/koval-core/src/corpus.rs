@@ -151,6 +151,7 @@ impl Corpus {
             Vec::new()
         };
         let mut seen = HashSet::new();
+        // The examples set aside stay in `seen`, so nothing generated repeats them.
         frames.retain(|f| seen.insert(frame_key(f)));
         let split = examples != Examples::All && frames.len() >= MIN_EXAMPLES_TO_SPLIT;
         if split {
@@ -159,7 +160,6 @@ impl Corpus {
                 index += 1;
                 (index % 4 == 0) == (examples == Examples::Duel)
             });
-            seen = frames.iter().map(|f| frame_key(f)).collect();
         }
         let custom_count = frames.len();
 
@@ -319,7 +319,12 @@ impl Corpus {
         Some(corpus)
     }
 
-    pub(crate) fn for_duel(cfg: &CorpusConfig, seed: u64) -> Result<Self, String> {
+    /// Inputs the search did not see, not even when it repeated its own `search_scale` times.
+    pub(crate) fn for_duel(
+        cfg: &CorpusConfig,
+        seed: u64,
+        search_scale: usize,
+    ) -> Result<Self, String> {
         let search = Self::generate_with(cfg, Examples::Search)?;
         let mut duel = Self::generate_with(
             &CorpusConfig {
@@ -329,10 +334,10 @@ impl Corpus {
             Examples::Duel,
         )?;
         duel.excluded
-            .extend(search.frames.iter().map(|f| frame_key(f)));
+            .extend(search.each_scaled(search_scale, |_| {}));
         if let Some(fallback) = search.without_boundaries() {
             duel.excluded
-                .extend(fallback.frames.iter().map(|f| frame_key(f)));
+                .extend(fallback.each_scaled(search_scale, |_| {}));
         }
         let mut seen = duel.excluded.clone();
         let mut rng = SplitMix64::new(seed);
@@ -347,12 +352,22 @@ impl Corpus {
         if scale <= 1 {
             return self.encode_wire();
         }
-        let mut seeds = SplitMix64::new(self.seed);
-        let mut seen = self.excluded.clone();
         let base_bytes: usize = self.frames.iter().map(|f| 4 + f.len()).sum();
         let mut wire = Vec::with_capacity(base_bytes);
+        self.each_scaled(scale, |frame| {
+            wire.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            wire.extend_from_slice(frame);
+        });
+        wire
+    }
+
+    /// Calls `each` with every input of a run `scale` times larger. Returns the keys of them all,
+    /// with those that were already excluded.
+    fn each_scaled(&self, scale: usize, mut each: impl FnMut(&[u8])) -> HashSet<[u8; 32]> {
+        let mut seeds = SplitMix64::new(self.seed);
+        let mut seen = self.excluded.clone();
         let mut frame = Vec::new();
-        for round in 0..scale {
+        for round in 0..scale.max(1) {
             let mut rng = SplitMix64::new(seeds.next_u64());
             for (index, template) in self.frames.iter().enumerate() {
                 frame.clear();
@@ -373,11 +388,10 @@ impl Corpus {
                     }
                 }
                 make_unique(&mut frame, &mut seen, &mut rng);
-                wire.extend_from_slice(&(frame.len() as u32).to_le_bytes());
-                wire.extend_from_slice(&frame);
+                each(&frame);
             }
         }
-        wire
+        seen
     }
 
     pub fn encode_wire(&self) -> Vec<u8> {
@@ -653,10 +667,10 @@ mod tests {
             fs::write(dir.path().join(i.to_string()), example(i)).unwrap();
         }
         assert_eq!(Corpus::for_search(&cfg).unwrap().custom_count, 7);
-        assert_eq!(Corpus::for_duel(&cfg, 9).unwrap().held_out, 0);
+        assert_eq!(Corpus::for_duel(&cfg, 9, 1).unwrap().held_out, 0);
         fs::write(dir.path().join("7"), example(7)).unwrap();
         let search = Corpus::for_search(&cfg).unwrap();
-        let duel = Corpus::for_duel(&cfg, 9).unwrap();
+        let duel = Corpus::for_duel(&cfg, 9, 1).unwrap();
         assert_eq!((search.custom_count, duel.held_out), (6, 2));
         for i in 0..8 {
             let kept = i == 3 || i == 7;
@@ -664,6 +678,32 @@ mod tests {
             assert_eq!(duel.frames.contains(&example(i)), kept);
         }
         assert_eq!(Corpus::generate(&cfg).unwrap().custom_count, 8);
+
+        // An example set aside is not generated again, not even one as common as an empty input.
+        fs::write(dir.path().join("3"), b"").unwrap();
+        let search = Corpus::for_search(&cfg).unwrap();
+        let duel = Corpus::for_duel(&cfg, 9, 1).unwrap();
+        assert!(!search.frames.contains(&Vec::new()));
+        assert!(duel.frames[..duel.custom_count].contains(&Vec::new()));
+    }
+
+    #[test]
+    fn duels_do_not_repeat_the_larger_runs_of_the_search() {
+        let cfg = CorpusConfig {
+            seed: 7,
+            property_cases: 0,
+            fuzz_cases: 0,
+            ..Default::default()
+        };
+        let search = Corpus::for_search(&cfg).unwrap();
+        let mut searched = search.each_scaled(4, |_| {});
+        searched.extend(search.without_boundaries().unwrap().each_scaled(4, |_| {}));
+        for seed in 0..16 {
+            let duel = Corpus::for_duel(&cfg, seed, 4).unwrap();
+            duel.each_scaled(4, |frame| {
+                assert!(!searched.contains(&frame_key(frame)), "{seed}: {frame:?}");
+            });
+        }
     }
 
     #[test]
@@ -679,7 +719,7 @@ mod tests {
         };
         let search = Corpus::generate(&cfg).unwrap();
         assert_eq!(search.frames, Corpus::generate(&cfg).unwrap().frames);
-        let duel = Corpus::for_duel(&cfg, cfg.seed).unwrap();
+        let duel = Corpus::for_duel(&cfg, cfg.seed, 1).unwrap();
         fs::remove_dir_all(dir).unwrap();
         assert_eq!(search.custom_count, 1);
         assert_eq!(search.frames[0], b"-0");

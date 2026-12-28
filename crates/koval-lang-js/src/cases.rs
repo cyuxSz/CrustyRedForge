@@ -110,7 +110,17 @@ impl Job {
     }
 }
 
-/// Changes every text of `value` with `change`, except the names of shared values.
+/// Whether the driver would read `text`, as it is or without the escapes of [`mutate`], as the name
+/// of a shared value.
+fn names_shared(text: &str, shared: &Map<String, Value>) -> bool {
+    text.strip_prefix('$').is_some_and(|name| {
+        shared.contains_key(name)
+            || shared.contains_key(&name.replace("\u{E000}\u{E000}", "\u{E000}"))
+    })
+}
+
+/// Changes every text of `value` with `change`, except the names of shared values. A text never
+/// becomes one of those names.
 fn change_texts(
     value: &mut Value,
     shared: &Map<String, Value>,
@@ -123,6 +133,9 @@ fn change_texts(
                 .is_some_and(|name| shared.contains_key(name))
             {
                 change(text);
+                while names_shared(text, shared) {
+                    text.push(' ');
+                }
             }
         }
         Value::Array(items) => {
@@ -289,6 +302,34 @@ mod tests {
         assert_eq!(job.calls(), 1 + FUZZED_CASES);
         assert!(job.cases.iter().all(|args| args[0] == "$docs"));
         assert!(job.cases[1..].iter().any(|args| args[1] != job.cases[0][1]));
+    }
+
+    #[test]
+    fn variations_never_become_the_name_of_a_shared_value() {
+        for json in [
+            r#"{"shared":{"q 7":[1,2]},"cases":[["$q"]]}"#,
+            r#"{"shared":{"b a":[1]},"cases":[["$a b"], ["$b a"]]}"#,
+            "{\"shared\":{\"\u{E000}\u{E000}\":[1]},\"cases\":[[\"$\u{E000}\"]]}",
+            "{\"shared\":{\"\u{E000}\":[1]},\"cases\":[[\"$\"]]}",
+        ] {
+            let cases = Cases::parse(json).unwrap();
+            for seed in 0..64 {
+                let (verify, bench) = (cases.verify_job(seed), cases.bench_job(seed, 8));
+                let varied = verify.cases[cases.cases.len()..].iter();
+                for (i, args) in varied.enumerate() {
+                    let original = &cases.cases[i % cases.cases.len()];
+                    assert!(
+                        args == original || !names_shared(args[0].as_str().unwrap(), &cases.shared)
+                    );
+                }
+                for (i, args) in bench.sample.iter().enumerate() {
+                    let original = &cases.cases[i % cases.cases.len()];
+                    assert!(
+                        args == original || !names_shared(args[0].as_str().unwrap(), &cases.shared)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

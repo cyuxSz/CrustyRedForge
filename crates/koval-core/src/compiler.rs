@@ -203,25 +203,34 @@ pub fn compiler_feedback(input: &str) -> String {
     redact_diagnostic(input, values)
 }
 
-pub(crate) fn compiler_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
-    #[cfg(target_os = "linux")]
-    {
-        // Raising a lower hard limit fails, and then no compiler would start.
-        static PRLIMIT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-        let limited = |limit: &Path, program: &std::ffi::OsStr| {
-            let mut cmd = Command::new(limit);
-            cmd.args(["--data=4294967296", "--fsize=4294967296", "--"])
-                .arg(program);
-            cmd
-        };
-        let usable = PRLIMIT.get_or_init(|| {
+#[cfg(target_os = "linux")]
+fn limited(limit: &Path, program: &std::ffi::OsStr) -> Command {
+    let mut cmd = Command::new(limit);
+    cmd.args(["--data=4294967296", "--fsize=4294967296", "--"])
+        .arg(program);
+    cmd
+}
+
+/// `prlimit`, if it can set the limits. Raising a lower hard limit fails, and then no compiler
+/// would start.
+#[cfg(target_os = "linux")]
+fn usable_prlimit() -> Option<&'static Path> {
+    static PRLIMIT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    PRLIMIT
+        .get_or_init(|| {
             crate::sandbox::resolve_exe_path("prlimit").filter(|limit| {
                 let probe = limited(limit, "/bin/true".as_ref());
                 run_supervised(probe, StdinSource::Null, true, &Limits::with_timeout(3000))
                     .is_ok_and(|out| out.status.success())
             })
-        });
-        if let Some(limit) = usable {
+        })
+        .as_deref()
+}
+
+pub(crate) fn compiler_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(limit) = usable_prlimit() {
             return limited(limit, program.as_ref());
         }
     }
@@ -684,17 +693,17 @@ fn can_clean(path: &Path) -> bool {
 /// inside `workspace_dir` without ever touching original user source files or SQLite `.db` files.
 pub fn clean_workspace(workspace_dir: &Path, keep_shared_cache: bool) -> CleanReport {
     let mut report = CleanReport::default();
+    if !workspace_dir.is_symlink() && !workspace_dir.exists() {
+        // A workspace that is gone has no marker, but its Blood cache can be somewhere else.
+        let external_blood_cache = blood_cache_dir_for_workspace(workspace_dir);
+        clean_blood_cache_dir(&external_blood_cache, keep_shared_cache, &mut report);
+        return report;
+    }
     if !can_clean(workspace_dir) {
         report.warning = Some(format!(
             "Skipped {}: no regular {WORKSPACE_MARKER} marker in a Koval workspace. Nothing removed.",
             workspace_dir.display()
         ));
-        return report;
-    }
-    if !workspace_dir.exists() {
-        // Still clean any external temp Blood cache associated with this workspace path.
-        let external_blood_cache = blood_cache_dir_for_workspace(workspace_dir);
-        clean_blood_cache_dir(&external_blood_cache, keep_shared_cache, &mut report);
         return report;
     }
     let _lock = match lock_workspace(workspace_dir) {
@@ -1397,7 +1406,9 @@ mod tests {
         let temp = crate::sandbox::PrivateDir::new("compiler").unwrap();
         let mut cmd = compiler_command("sh");
         #[cfg(target_os = "linux")]
-        if crate::sandbox::resolve_exe_path("prlimit").is_some() {
+        if usable_prlimit().is_none() {
+            assert_eq!(cmd.get_program(), "sh");
+        } else {
             assert!(cmd.get_args().any(|a| a == "--data=4294967296"));
             assert!(cmd.get_args().any(|a| a == "--fsize=4294967296"));
             assert!(
@@ -1517,6 +1528,15 @@ mod tests {
         let absent = tmp.path().join(".koval_tmp");
         assert!(clean_workspace(&absent, false).warning.is_none());
         assert!(!absent.exists(), "cleaning must not create a workspace");
+
+        // Also under another name, whose cache is outside when it was in a Git checkout.
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        let gone = tmp.path().join("my_builds");
+        let cache = blood_cache_dir_for_workspace(&gone);
+        assert!(!cache.starts_with(tmp.path()), "{}", cache.display());
+        fs::create_dir_all(cache.join("ws")).unwrap();
+        assert!(clean_workspace(&gone, false).warning.is_none());
+        assert!(!cache.exists() && !gone.exists());
     }
 
     #[test]

@@ -100,7 +100,7 @@ pub fn run(options: Options) -> Result<(), String> {
         profile: corpus_profile,
         ..Default::default()
     };
-    let corpus = Corpus::generate(&corpus_cfg).map_err(|e| format!("corpus error: {e}"))?;
+    let corpus = Corpus::for_search(&corpus_cfg).map_err(|e| format!("corpus error: {e}"))?;
     let base_code = read(&baseline, "baseline")?;
     let cand_code = read(&candidate, "candidate")?;
     let allow_unsafe = security_profile.allow_unsafe_rust();

@@ -191,7 +191,7 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
         {
             "name": "koval_evaluate_candidate",
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false },
-            "description": "Compile a Rust, Blood, Zig, C, C++, Go, or Rattle candidate, verify bit-for-bit (ASan+UBSan or ReleaseSafe in strict mode), benchmark it, and persist results to SQLite memory.",
+            "description": "Compile a Rust, Blood, Zig, C, C++, Go, or Rattle candidate, verify bit-for-bit (the extra checks of strict mode depend on the language: ASan+UBSan for C and C++, ReleaseSafe for Zig, while Go relies on its own memory safety), benchmark it, and persist results to SQLite memory.",
             "inputSchema": {
                 "type": "object",
                 "required": ["baseline_path", "candidate_code", "language", "backend"],
@@ -1251,7 +1251,7 @@ fn dispatch_tool(
                 state.cache_hits += 1;
                 true
             } else {
-                let corpus = Corpus::generate(&corpus_cfg)?;
+                let corpus = Corpus::for_search(&corpus_cfg)?;
                 let base_dir = ws.join(format!(
                     "baseline_{}_{}_{mode}",
                     std::process::id(),

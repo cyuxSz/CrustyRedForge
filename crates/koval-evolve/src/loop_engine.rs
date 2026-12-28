@@ -1298,6 +1298,9 @@ fn confirm_best(
         Err(error) => return Err(error),
     };
     while let Some(best) = results.first_mut() {
+        if is_cancelled() {
+            return Ok(());
+        }
         let Some(build) = &best.entry.build else {
             return Ok(());
         };
