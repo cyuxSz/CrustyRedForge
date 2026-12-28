@@ -238,7 +238,7 @@ fn copy_folder(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn fresh_folder(files: Option<&Path>) -> Result<PrivateDir, String> {
+pub(crate) fn fresh_folder(files: Option<&Path>) -> Result<PrivateDir, String> {
     let dir = PrivateDir::new("koval_program").map_err(|e| format!("creating a folder: {e}"))?;
     if let Some(files) = files {
         copy_folder(files, dir.path()).map_err(|e| format!("copying {}: {e}", files.display()))?;

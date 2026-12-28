@@ -263,6 +263,56 @@ fn two_builds_of_a_program_are_compared_with_their_own_files() {
 }
 
 #[test]
+#[ignore = "needs Valgrind and nm: run it with `-- --ignored`"]
+fn hotspots_name_the_function_that_does_the_work() {
+    let dir = work_dir("hotspots");
+    std::fs::write(
+        dir.join("main.rs"),
+        r#"
+#[inline(never)]
+fn heavy_work(n: u64) -> u64 {
+    (0..n).fold(7, |x, i| std::hint::black_box(x ^ i).wrapping_mul(31))
+}
+#[inline(never)]
+fn keeps_memory() -> Vec<u8> {
+    vec![1; 3_000_000]
+}
+fn main() {
+    println!("{} {}", heavy_work(3_000_000), keeps_memory().len());
+}
+"#,
+    )
+    .expect("source");
+    let program = format!("app{}", std::env::consts::EXE_SUFFIX);
+    let built = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .current_dir(&dir)
+        .args(["main.rs", "-O", "-o", &program])
+        .status()
+        .expect("run rustc");
+    assert!(built.success());
+    let out = koval(&dir, &["hotspots", "--program", &program, "--json"]);
+    assert!(out.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("only JSON");
+    let first = |what: &str| {
+        json[what]["spots"][0]["name"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    };
+    assert!(first("instructions").contains("heavy_work"), "{json}");
+    assert!(first("heap_at_peak").contains("keeps_memory"), "{json}");
+    assert!(json["file_bytes"]["total"].as_u64() > Some(0), "{json}");
+    assert_eq!(json["missing"].as_array().map(Vec::len), Some(0), "{json}");
+    let stripped = Command::new("strip").arg(dir.join(&program)).status();
+    assert!(stripped.expect("run strip").success());
+    let out = koval(&dir, &["hotspots", "--program", &program]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("without `strip`"), "{text}");
+    assert!(!text.contains("???"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_misspelled_option_is_refused_with_the_valid_values() {
     let dir = work_dir("typos");
     for (option, value, valid) in [

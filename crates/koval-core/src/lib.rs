@@ -11,6 +11,7 @@ pub mod duel;
 pub mod gate25;
 mod go;
 pub mod goal;
+pub mod hotspots;
 pub mod installer;
 pub mod legacy;
 pub mod oracle;

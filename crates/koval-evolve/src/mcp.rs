@@ -13,6 +13,7 @@ use koval_core::corpus::{Corpus, CorpusConfig, CorpusProfile};
 use koval_core::defaults;
 use koval_core::duel::DuelGround;
 use koval_core::goal::{Goal, Request};
+use koval_core::hotspots::find_hotspots;
 use koval_core::installer;
 use koval_core::oracle::{BaselineOracle, ScoreWeights, sha256_hex};
 use koval_core::program::{Case, ProgramConfig, Tolerance, compare_programs};
@@ -305,7 +306,7 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
                     "tolerance": { "type": "number", "minimum": 0, "description": "Largest difference between numbers in text: absolute up to 1, relative above" },
                     "byte_tolerance": { "type": "integer", "minimum": 0, "description": "Largest difference between bytes, for uncompressed pictures" },
                     "rounds": { "type": "integer", "minimum": 1, "default": defaults::PROGRAM_ROUNDS },
-                    "timeout_ms": { "type": "integer", "minimum": 1, "default": defaults::PROGRAM_TIMEOUT_MS }
+                    "timeout_ms": { "type": "integer", "minimum": 250, "default": defaults::PROGRAM_TIMEOUT_MS }
                 }
             }
         },
@@ -330,7 +331,25 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
                     "files_path": { "type": "string", "description": "Folder it needs. Every run starts in a new copy of it" },
                     "outputs": { "type": "array", "items": { "type": "string" }, "description": "Files it has to write, relative to that folder" },
                     "rounds": { "type": "integer", "minimum": 1, "default": defaults::PROGRAM_ROUNDS },
-                    "timeout_ms": { "type": "integer", "minimum": 1, "default": defaults::PROGRAM_TIMEOUT_MS }
+                    "timeout_ms": { "type": "integer", "minimum": 250, "default": defaults::PROGRAM_TIMEOUT_MS }
+                }
+            }
+        },
+        {
+            "name": "koval_hotspots",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
+            "description": "Show which functions of a program take the most work, memory and size, and the most each could save. Work and memory need Linux with Valgrind. It runs without a sandbox, so it needs allow_unsandboxed and a program the user trusts.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["program_path", "allow_unsandboxed"],
+                "properties": {
+                    "program_path": { "type": "string", "description": "Built with optimizations and with symbols" },
+                    "allow_unsandboxed": { "type": "boolean", "description": "Has to be true: the program runs as it is." },
+                    "top": { "type": "integer", "minimum": 1, "default": 10, "description": "Functions to show for each measure" },
+                    "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments of the program" },
+                    "stdin_path": { "type": "string", "description": "File it gets as its standard input" },
+                    "files_path": { "type": "string", "description": "Folder it needs. Every run starts in a new copy of it" },
+                    "timeout_ms": { "type": "integer", "minimum": 250, "default": defaults::PROGRAM_TIMEOUT_MS }
                 }
             }
         },
@@ -777,6 +796,17 @@ fn dispatch_tool(
         "koval_setup" => setup(args, state)?,
         "koval_compare_programs" => compare_two_programs(args)?,
         "koval_budget" => program_budget(args)?,
+        "koval_hotspots" => {
+            require_unsandboxed(args)?;
+            let program = PathBuf::from(args["program_path"].as_str().unwrap_or_default());
+            let report = find_hotspots(
+                &program,
+                &program_case(args),
+                count(args, "top", 10),
+                |_| {},
+            )?;
+            json!({ "summary": report.summary(), "report": report })
+        }
         "koval_compare_javascript" => compare_javascript(args)?,
         "koval_query_memory" => {
             let db = resolve_db(args);

@@ -23,7 +23,7 @@ jobs:
       - name: System compilers and isolation for candidates
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang gcc g++ lld time xz-utils bubblewrap
+          sudo apt-get install -y clang gcc g++ lld time xz-utils bubblewrap valgrind
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Blood, Forge, Zig and Go (pinned versions, SHA-256 checked)
@@ -41,7 +41,9 @@ jobs:
       - name: Every test
         env:
           KOVAL_REQUIRE_TOOLS: 1
-        run: cargo test --locked --workspace
+        run: |
+          cargo test --locked --workspace
+          cargo test --locked -p koval-cli --test cli -- --ignored
 
   windows:
     runs-on: windows-2025
