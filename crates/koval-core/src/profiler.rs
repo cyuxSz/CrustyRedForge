@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::contract::Language;
+use crate::program::Invocation;
 use crate::sandbox::{
     PrivateDir, RunPolicy, SandboxedRun, canonical, random_tag, resolve_exe_path,
 };
@@ -155,7 +156,7 @@ fn run_with_timeout(
     run_supervised(cmd, stdin, capture_stdout, &limits)
 }
 
-/// Collects Peak RSS + page faults (GNU `/usr/bin/time -v` on Linux, PowerShell `.PeakWorkingSet64` on Windows),
+/// Collects Peak RSS + page faults (GNU `/usr/bin/time -v` on Linux, the peak working set on Windows),
 /// Linux `perf stat` PMU counters, and `blood profile` summary for Blood candidates.
 #[allow(clippy::too_many_arguments)]
 pub fn collect_hardware_profile(
@@ -556,7 +557,10 @@ fn measure_windows_peak_rss_kb(
     let timeout_ms = timeout_ms.max(250);
     // `CreateProcess` looks for a relative program in other folders first.
     let binary = std::path::absolute(binary).ok()?;
-    let cmd = rss_command(&binary, &tmp_in.path, timeout_ms);
+    peak_from_script(rss_command(&binary, &tmp_in.path, timeout_ms), timeout_ms)
+}
+
+fn peak_from_script(cmd: Command, timeout_ms: u64) -> Option<u64> {
     // The script keeps the limit of the program; the rest is for PowerShell to start.
     let out = run_with_timeout(cmd, None, true, timeout_ms.saturating_add(45_000)).ok()?;
     if !out.status.success() {
@@ -567,6 +571,64 @@ fn measure_windows_peak_rss_kb(
         .rev()
         .find_map(|l| l.trim().parse::<u64>().ok())
         .filter(|&kb| kb > 0)
+}
+
+/// One argument the way Windows programs split their command line.
+fn quote_argument(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\u{b}', '"']) {
+        return arg.into();
+    }
+    let mut quoted = String::from('"');
+    let mut backslashes = 0;
+    for c in arg.chars() {
+        // Backslashes only count as an escape in front of a quote.
+        if c == '"' {
+            quoted.push_str(&"\\".repeat(backslashes + 1));
+        }
+        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+        quoted.push(c);
+    }
+    quoted.push_str(&"\\".repeat(backslashes));
+    quoted.push('"');
+    quoted
+}
+
+/// Peak memory in KB of one run of a program of the user, if it ends with `exit_code`, and what it
+/// printed where that can be known.
+pub(crate) fn measure_program_peak_kb(
+    program: &Invocation,
+    dir: &Path,
+    exit_code: i32,
+) -> Option<(u64, Option<Vec<u8>>)> {
+    let timeout_ms = program.timeout_ms.max(250);
+    if cfg!(windows) {
+        let empty = TempInputFile::create(b"")?;
+        let input = program.stdin.unwrap_or(&empty.path);
+        let line: Vec<String> = program.args.iter().map(|a| quote_argument(a)).collect();
+        let names: Vec<&str> = program.env.iter().map(|(key, _)| key.as_str()).collect();
+        let mut cmd = rss_command(program.program, input, timeout_ms);
+        cmd.envs(program.env.iter().map(|(key, value)| (key, value)))
+            .env("KOVAL_PEAK_ARGS", line.join(" "))
+            .env("KOVAL_PEAK_DIR", dir)
+            .env("KOVAL_PEAK_EXIT", exit_code.to_string())
+            .env("KOVAL_PEAK_KEEP", names.join(";"));
+        return peak_from_script(cmd, timeout_ms).map(|kb| (kb, None));
+    }
+    let time = Path::new("/usr/bin/time");
+    if !time.exists() {
+        return None;
+    }
+    let tag = random_tag();
+    let mut cmd = Command::new(time);
+    cmd.arg("-f")
+        .arg(format!("\n{tag} %M %R %F"))
+        .arg(program.program)
+        .args(program.args);
+    program.prepare(&mut cmd, dir);
+    let limits = Limits::with_timeout(timeout_ms);
+    let out = run_supervised(cmd, program.input().ok()?, true, &limits).ok()?;
+    let [rss, ..] = parse_time_report(&out.stderr, &tag)?;
+    (rss > 0 && out.status.code() == Some(exit_code)).then_some((rss, Some(out.stdout)))
 }
 
 /// Whether the peak memory of a short program can really be measured here. Tried once.
@@ -586,6 +648,21 @@ pub fn windows_peak_works() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arguments_reach_a_windows_program_as_they_are() {
+        for (arg, quoted) in [
+            ("plain", "plain"),
+            ("", "\"\""),
+            ("two words", "\"two words\""),
+            (r"C:\dir\", r"C:\dir\"),
+            (r"C:\my dir\", r#""C:\my dir\\""#),
+            (r#"say "hi""#, r#""say \"hi\"""#),
+            (r#"a\"b"#, r#""a\\\"b""#),
+        ] {
+            assert_eq!(quote_argument(arg), quoted);
+        }
+    }
 
     #[test]
     fn windows_rss_clears_both_environments() {

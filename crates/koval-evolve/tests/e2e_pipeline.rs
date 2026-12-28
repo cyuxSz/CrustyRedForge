@@ -108,7 +108,11 @@ fn mcp_tool_annotations_describe_side_effects() {
             hints["openWorldHint"],
             matches!(
                 name,
-                "koval_run_evolve" | "koval_run_arena" | "koval_setup" | "koval_ingest_reviews"
+                "koval_run_evolve"
+                    | "koval_run_arena"
+                    | "koval_setup"
+                    | "koval_ingest_reviews"
+                    | "koval_compare_programs"
             )
         );
     }
@@ -704,6 +708,29 @@ fn mcp_offers_what_the_console_offers_and_never_downloads_unseen() {
         js.contains("missing candidate_paths") || js.contains("no `js` module"),
         "{js}"
     );
+}
+
+#[test]
+fn mcp_compares_programs_only_with_permission_and_checks_the_goal() {
+    let mut state = McpServerState::default();
+    // Any program that ends by itself will do, and this system surely has a compiler.
+    let cargo = env!("CARGO");
+    let mut args = json!({
+        "before_path": cargo, "after_path": cargo, "args": ["--help"],
+        "rounds": 1, "allow_unsandboxed": false
+    });
+    let refused = call_mcp_tool(&mut state, "koval_compare_programs", args.clone());
+    assert!(refused.contains("ask the user"), "{refused}");
+    args["allow_unsandboxed"] = true.into();
+    args["goal"] = "size".into();
+    args["min_gain"] = 50.into();
+    let compared = call_mcp_tool(&mut state, "koval_compare_programs", args.clone());
+    let compared: serde_json::Value = serde_json::from_str(&compared).expect("a report");
+    assert_eq!(compared["report"]["identical"], true, "{compared}");
+    assert_eq!(compared["accepted"], false, "{compared}");
+    args["goal"] = "sped".into();
+    let refused = call_mcp_tool(&mut state, "koval_compare_programs", args);
+    assert!(refused.contains("goal"), "{refused}");
 }
 
 #[test]

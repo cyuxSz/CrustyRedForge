@@ -243,10 +243,21 @@ impl ArenaReport {
             name(&self.best_by_goal.memory),
             name(&self.best_by_goal.size)
         ));
-        let failures = self.failures();
-        if !failures.is_empty() {
-            md.push_str("\nNot verified:\n\n");
-            for failure in failures {
+        let over_a_limit = self
+            .entries
+            .iter()
+            .filter(|e| e.gate1_passed)
+            .filter_map(|e| Some(format!("{}: {}", e.id, e.error.as_ref()?)))
+            .collect();
+        for (title, reasons) in [
+            ("Not verified", self.failures()),
+            ("Correct, but cannot win", over_a_limit),
+        ] {
+            if reasons.is_empty() {
+                continue;
+            }
+            md.push_str(&format!("\n{title}:\n\n"));
+            for failure in reasons {
                 // One line each: compiler output spans many lines and would break the list.
                 let line = failure
                     .split_whitespace()
@@ -780,7 +791,7 @@ pub fn run_arena_live(
                     art.budget_warnings,
                     art.warning_count,
                 );
-                let duel = duel_ground.settle(
+                let settled = duel_ground.settle_with_details(
                     &mut report,
                     &gate1_binary,
                     &art.binary_path,
@@ -789,6 +800,7 @@ pub fn run_arena_live(
                     &oracle.baseline_telemetry,
                     &cfg.weights,
                 );
+                let (duel, limit_broken) = settled.map(|(duel, d)| (duel, d.limit_broken)).unzip();
                 let speedup = duel.as_ref().map(|d| d.speedup.median);
                 let speedup_per_1k = speedup_per_1k(speedup, entry_tok_total);
                 if report.score_delta > 0.0 {
@@ -834,7 +846,7 @@ pub fn run_arena_live(
                         .telemetry
                         .as_ref()
                         .and_then(|t| t.hw.blood_profile_summary.clone()),
-                    error: report.gate1.failure_reason,
+                    error: report.gate1.failure_reason.or(limit_broken.flatten()),
                 });
             }
             Err((err_str, repairs)) => {
@@ -937,7 +949,7 @@ fn confirm_winner(
         }
         let mut finalist = finalists.swap_remove(index);
         let report = &mut finalist.report;
-        best.duel = ground.settle(
+        let settled = ground.settle_with_details(
             report,
             &finalist.checked_bin,
             &finalist.release_bin,
@@ -946,8 +958,14 @@ fn confirm_winner(
             &oracle.baseline_telemetry,
             &cfg.weights,
         );
+        let (duel, limit_broken) = settled.map(|(duel, d)| (duel, d.limit_broken)).unzip();
+        best.duel = duel;
         best.gate1_passed = report.gate1.passed;
-        best.error.clone_from(&report.gate1.failure_reason);
+        best.error = report
+            .gate1
+            .failure_reason
+            .clone()
+            .or(limit_broken.flatten());
         best.score_delta = report.score_delta;
         best.speedup = best.duel.as_ref().map(|d| d.speedup.median);
         best.speedup_per_1k_tokens = speedup_per_1k(

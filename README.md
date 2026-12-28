@@ -226,14 +226,25 @@ cargo run --release -p koval-cli -- evaluate \
   --candidate examples/kernels/blood_candidate/src/main.blood \
   --security-profile strict
 
-# 8. Reclaim build artifacts & orphaned Blood v1/ws stores safely
+# 8. Compare two builds of any program with its own arguments and files
+cargo run --release -p koval-cli -- program \
+  --before old/app --after new/app \
+  --files example/ --output result.txt --startup-arg=--version \
+  --goal memory --min-gain 30 --max-slower 5 \
+  -- --input example.txt
+
+# 9. Reclaim build artifacts & orphaned Blood v1/ws stores safely
 cargo run --release -p koval-cli -- clean --workdir .koval_tmp --keep-shared-cache
 
-# 9. Launch native egui GPU interface
+# 10. Launch native egui GPU interface
 cargo run --release -p koval-ui
 ```
 
-It prints a short summary. Add `--json` for the full result.
+`evaluate` and `program` print a short summary. Add `--json` for the full result.
+
+`program` runs both builds as they are, without the sandbox, so only use it with programs you trust. They get a clean environment (`--pass-env NAME` adds a variable) and a new copy of `--files` on every run. Only the exit code, what they print to standard output and the files named with `--output` are compared. What a program leaves running is ended after each run on Linux, not on Windows. Peak memory is that of the largest process on Linux and that of the program itself on Windows.
+
+`--goal` also works in `evolve`, `arena`, `evaluate` and `sweep`. With `speed`, `memory` or `size`, the other two may get at most 10% worse unless `--max-slower`, `--max-more-memory` or `--max-larger` say otherwise. No limit in time below 2% can be proven, so that is the smallest one that counts. Changes in memory below 5%, or below 256 KB in a small program, count as noise.
 
 ---
 
@@ -245,7 +256,7 @@ KOVAL exposes a strict **JSON-RPC 2.0 MCP** server over `stdin`/`stdout` with ca
 cargo run --release -p koval-cli -- mcp --db koval_memory.db
 ```
 
-- **MCP Tools (12):** `koval_doctor`, `koval_evaluate_candidate`, `koval_run_evolve`, `koval_run_arena`, `koval_gate25_sweep`, `koval_record_rule`, `koval_ingest_reviews`, `koval_query_memory`, `koval_clean_workspace`, `koval_modules`, `koval_setup` (shows the plan first and installs only what was shown and confirmed), `koval_compare_javascript`.
+- **MCP Tools (13):** `koval_doctor`, `koval_compare_programs`, `koval_evaluate_candidate`, `koval_run_evolve`, `koval_run_arena`, `koval_gate25_sweep`, `koval_record_rule`, `koval_ingest_reviews`, `koval_query_memory`, `koval_clean_workspace`, `koval_modules`, `koval_setup` (shows the plan first and installs only what was shown and confirmed), `koval_compare_javascript`.
 - **Agent Contract:** Read [`AGENTS.md`](AGENTS.md) for the verified multi-language rules (`Rust`, `Blood v0.0.24` with `caps: [.Stdio]`, `Zig 0.14`, `C17/C++20 ASan+UBSan`, `Rattle`, 12-category Gate 1.5 invariants, Gate 2.5 PGO sweep, branchless digital-logic/SWAR patterns, and framed ABI [`contracts/abi_spec.md`](contracts/abi_spec.md)).
 
 ### Cloud & Devcontainers

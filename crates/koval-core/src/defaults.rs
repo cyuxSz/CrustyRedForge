@@ -11,3 +11,5 @@ pub const BENCH_SCALE: usize = 1;
 pub const TIMEOUT_MS: u64 = 15_000;
 pub const JS_ROUNDS: usize = 11;
 pub const JS_TIMEOUT_MS: u64 = 60_000;
+pub const PROGRAM_ROUNDS: usize = 11;
+pub const PROGRAM_TIMEOUT_MS: u64 = 60_000;

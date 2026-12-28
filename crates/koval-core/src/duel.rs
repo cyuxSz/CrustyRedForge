@@ -26,13 +26,16 @@ const LARGE_SCALE: usize = 4;
 /// Longest run of the big input when the caller asks for more than [`LARGE_SCALE`].
 const LARGE_RUN_MS: f64 = 2000.0;
 /// Memory is measured this many times on each side.
-const MEMORY_ROUNDS: usize = 3;
+pub(crate) const MEMORY_ROUNDS: usize = 3;
 /// Above this the startup of a process no longer matters and one size is enough.
 const LONG_RUN_MS: f64 = 250.0;
 /// Speed differences below this are not worth a rewrite even when they are real.
 const MIN_EFFECT: f64 = 0.02;
-/// Peak RSS moves by a few pages between identical runs.
+/// Peak RSS moves between identical runs, by this part of it in a large program.
 const RSS_NOISE: f64 = 0.05;
+/// A small program moves more. Sixty runs of one that needs 2 MB went from 1884 to 2244 KB, and the
+/// middle of three runs differed by up to 224 KB from the middle of other three.
+const RSS_NOISE_KB: f64 = 256.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,7 +75,7 @@ pub struct Spread {
 }
 
 impl Spread {
-    fn of(mut values: Vec<u64>) -> Option<Self> {
+    pub(crate) fn of(mut values: Vec<u64>) -> Option<Self> {
         values.sort_unstable();
         Some(Self {
             low: *values.first()?,
@@ -106,6 +109,9 @@ pub struct DuelDetails {
     /// Memory requests, when they can be counted. They explain a result and do not score.
     #[serde(default)]
     pub heap_requests: Option<Sides<u64>>,
+    /// The limit of the goal this candidate breaks, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_broken: Option<String>,
 }
 
 /// Speedup of a candidate from times taken in turns, one pair per round.
@@ -170,17 +176,17 @@ pub fn verdict(speedup: &Interval) -> Verdict {
 
 /// Times of both programs on one input, in the order they were paired.
 #[derive(Default)]
-struct Paired {
-    baseline: Vec<f64>,
-    candidate: Vec<f64>,
+pub(crate) struct Paired {
+    pub baseline: Vec<f64>,
+    pub candidate: Vec<f64>,
 }
 
 impl Paired {
-    fn speedup(&self) -> Interval {
+    pub(crate) fn speedup(&self) -> Interval {
         paired_speedup(&self.baseline, &self.candidate)
     }
 
-    fn medians(&self) -> (f64, f64) {
+    pub(crate) fn medians(&self) -> (f64, f64) {
         let of = |times: &[f64]| {
             let mut sorted = times.to_vec();
             sorted.sort_by(f64::total_cmp);
@@ -368,6 +374,7 @@ impl DuelGround {
             peak_memory_kb: self.compare_memory(release_bin, language),
             held_out_examples: self.corpus.held_out,
             heap_requests: None,
+            limit_broken: None,
         };
         let duel = Duel {
             seed: self.corpus.seed,
@@ -447,9 +454,10 @@ impl DuelGround {
     ) -> Option<(Duel, DuelDetails)> {
         let telemetry = report.telemetry.as_ref()?;
         match self.duel_with_details(checked_bin, release_bin, language, strict) {
-            Ok((duel, details)) => {
-                let telemetry = with_duel_memory(baseline, telemetry, &details);
-                report.score_delta = proven_score(baseline, &telemetry, &duel, weights);
+            Ok((duel, mut details)) => {
+                let (base, cand) = with_duel_memory(baseline, telemetry, &details);
+                details.limit_broken = weights.limits.broken(&base, &cand, &duel);
+                report.score_delta = proven_score(&base, &cand, &duel, weights);
                 Some((duel, details))
             }
             Err(reason) => {
@@ -462,25 +470,24 @@ impl DuelGround {
     }
 }
 
-/// The candidate with the memory change its duel measured several times, instead of the single
-/// measurement of the search. The inputs differ, so what carries over is the ratio.
+/// Both programs with the memory their duel measured several times, instead of the single
+/// measurement of the search. The inputs differ, so neither side can keep the old figure: what is
+/// noise depends on the real size of the change.
 pub fn with_duel_memory(
     baseline: &Telemetry,
     candidate: &Telemetry,
     details: &DuelDetails,
-) -> Telemetry {
-    let mut counted = candidate.clone();
-    if let Some(memory) = &details.peak_memory_kb
-        && baseline.hw.peak_rss_kb > 0
-        && memory.baseline.median > 0
-    {
-        let ratio = memory.candidate.median as f64 / memory.baseline.median as f64;
-        counted.hw.peak_rss_kb = (baseline.hw.peak_rss_kb as f64 * ratio).round() as u64;
+) -> (Telemetry, Telemetry) {
+    let (mut base, mut cand) = (baseline.clone(), candidate.clone());
+    if let Some(memory) = &details.peak_memory_kb {
+        base.hw.peak_rss_kb = memory.baseline.median;
+        cand.hw.peak_rss_kb = memory.candidate.median;
     }
-    counted
+    (base, cand)
 }
 
-/// Score that only counts differences larger than the noise. An unchanged program scores zero.
+/// Score that only counts differences larger than the noise. An unchanged program scores zero, and
+/// one that breaks a limit scores below it.
 pub fn proven_score(
     baseline: &Telemetry,
     candidate: &Telemetry,
@@ -495,12 +502,17 @@ pub fn proven_score(
     if !rss_differs(baseline.hw.peak_rss_kb, candidate.hw.peak_rss_kb) {
         counted.hw.peak_rss_kb = baseline.hw.peak_rss_kb;
     }
-    compute_score_delta_with_quality(baseline, &counted, weights, candidate.warning_count)
+    let score =
+        compute_score_delta_with_quality(baseline, &counted, weights, candidate.warning_count);
+    if weights.limits.broken(baseline, candidate, duel).is_some() {
+        return score.min(0.0) - 1.0;
+    }
+    score
 }
 
 /// Whether peak memory changed by more than two runs of one program differ.
 pub fn rss_differs(base: u64, cand: u64) -> bool {
-    base == 0 || base.abs_diff(cand) as f64 > base as f64 * RSS_NOISE
+    base == 0 || base.abs_diff(cand) as f64 > (base as f64 * RSS_NOISE).max(RSS_NOISE_KB)
 }
 
 impl std::fmt::Display for Duel {
@@ -586,6 +598,14 @@ mod tests {
         let spread = Spread::of(vec![9000, 1500, 1510]).unwrap();
         assert_eq!((spread.low, spread.median, spread.high), (1500, 1510, 9000));
         assert!(Spread::of(vec![]).is_none());
+    }
+
+    #[test]
+    fn a_small_program_needs_a_larger_change_of_memory() {
+        // Measured with two copies of the same program.
+        assert!(!rss_differs(2020, 2244) && !rss_differs(2204, 2076));
+        assert!(rss_differs(2340, 1872) && rss_differs(1000, 2000));
+        assert!(!rss_differs(100_000, 104_000) && rss_differs(100_000, 106_000));
     }
 
     #[test]

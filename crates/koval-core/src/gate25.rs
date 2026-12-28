@@ -718,6 +718,7 @@ impl Sweep<'_> {
             &self.cfg.weights,
         );
         let (duel, details) = settled.unzip();
+        let limit_broken = details.as_ref().and_then(|d| d.limit_broken.clone());
         let telemetry = report.telemetry.as_ref();
         Gate25VariantResult {
             gate1_passed: report.gate1.passed,
@@ -734,7 +735,11 @@ impl Sweep<'_> {
             duel,
             details,
             output_sha256: Some(report.gate1.output_sha256),
-            notes: report.gate1.failure_reason.or_else(|| Some(note.into())),
+            notes: report
+                .gate1
+                .failure_reason
+                .or(limit_broken)
+                .or_else(|| Some(note.into())),
             ..blank
         }
     }
@@ -763,7 +768,9 @@ impl Sweep<'_> {
                 Language::Rust,
                 !self.allow_unsafe,
             ) {
-                Ok(duel) if confirms(&variants[i], &duel) => return Ok(i),
+                Ok(duel) if confirms(&variants[i], &duel, &self.cfg.weights.limits) => {
+                    return Ok(i);
+                }
                 Ok(duel) => format!("the gain did not repeat in a second duel ({duel})"),
                 Err(reason) => {
                     variants[i].gate1_passed = false;
@@ -778,10 +785,13 @@ impl Sweep<'_> {
 }
 
 /// Whether a second duel supports a win: as fast again if speed was the reason, and not slower if
-/// it won by memory or size.
-fn confirms(variant: &Gate25VariantResult, again: &Duel) -> bool {
-    match &variant.duel {
-        Some(first) if first.verdict == Verdict::Faster => again.verdict == Verdict::Faster,
+/// it won by memory or size, or by no more than the limit when there is one.
+fn confirms(variant: &Gate25VariantResult, again: &Duel, limits: &crate::goal::Limits) -> bool {
+    match (&variant.duel, limits.slower) {
+        (_, Some(_)) => limits.allows_time(again),
+        (Some(first), None) if first.verdict == Verdict::Faster => {
+            again.verdict == Verdict::Faster && limits.allows_time(again)
+        }
         _ => again.verdict != Verdict::Slower,
     }
 }

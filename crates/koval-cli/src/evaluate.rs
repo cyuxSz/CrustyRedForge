@@ -1,5 +1,6 @@
 //! `koval evaluate`: one candidate against its original.
 
+use crate::goal::GoalOptions;
 use crate::{parse_backend, parse_corpus_profile, parse_security_profile, warn_about_isolation};
 use koval_core::adapters::adapter_for;
 use koval_core::compiler::{ToolchainStatus, compile_candidate_with_toolchain, lock_workspace};
@@ -7,7 +8,8 @@ use koval_core::contract::{Language, SecurityProfile, validate_source};
 use koval_core::corpus::{Corpus, CorpusConfig, CorpusProfile};
 use koval_core::defaults;
 use koval_core::duel::{Duel, DuelDetails, DuelGround, Verdict};
-use koval_core::oracle::{BaselineOracle, EvalReport, ScoreWeights, sha256_hex};
+use koval_core::oracle::{BaselineOracle, EvalReport, sha256_hex};
+use koval_core::program::change;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -40,6 +42,8 @@ pub struct Options {
     /// Folder with your own examples, one input per file
     #[arg(long)]
     corpus_dir: Option<PathBuf>,
+    #[command(flatten)]
+    goal: GoalOptions,
     /// Print the full result as JSON instead of a summary
     #[arg(long)]
     json: bool,
@@ -81,8 +85,10 @@ pub fn run(options: Options) -> Result<(), String> {
         security_profile,
         corpus_profile,
         corpus_dir,
+        goal,
         json,
     } = options;
+    let weights = goal.weights()?;
     let cand_lang = Language::from_path(&candidate);
     let backend = backend
         .as_deref()
@@ -160,7 +166,7 @@ pub fn run(options: Options) -> Result<(), String> {
         &corpus,
         1,
         bench_runs,
-        &ScoreWeights::default(),
+        &weights,
         gate1,
         cand_art.budget_warnings.clone(),
         cand_art.warning_count,
@@ -183,11 +189,12 @@ pub fn run(options: Options) -> Result<(), String> {
             cand_lang,
             !allow_unsafe,
             &oracle.baseline_telemetry,
-            &ScoreWeights::default(),
+            &weights,
         )
     } else {
         None
     };
+    let limit_broken = settled.as_ref().and_then(|(_, d)| d.limit_broken.clone());
     if json {
         let (duel, duel_details) = settled.unzip();
         let out = serde_json::json!({
@@ -229,16 +236,9 @@ pub fn run(options: Options) -> Result<(), String> {
                 .unwrap_or("unknown failure")
         ));
     }
-    Ok(())
-}
-
-/// `a -> b (-12.3%)`.
-fn change(before: u64, after: u64, unit: &str) -> String {
-    if before == 0 {
-        return format!("{before} -> {after} {unit}");
-    }
-    let percent = (after as f64 / before as f64 - 1.0) * 100.0;
-    format!("{before} -> {after} {unit} ({percent:+.1}%)")
+    limit_broken.map_or(Ok(()), |reason| {
+        Err(format!("the candidate breaks a limit: {reason}"))
+    })
 }
 
 fn summary(
@@ -297,16 +297,8 @@ fn summary(
         "Score    {:+.1} (above zero is better than the original)",
         report.score_delta
     ));
-    lines.join("\n")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_change_shows_both_figures_and_never_divides_by_zero() {
-        assert_eq!(change(200, 150, "KB"), "200 -> 150 KB (-25.0%)");
-        assert_eq!(change(0, 150, "KB"), "0 -> 150 KB");
+    if let Some(reason) = settled.and_then(|(_, details)| details.limit_broken.as_ref()) {
+        lines.push(format!("Limit    {reason}"));
     }
+    lines.join("\n")
 }

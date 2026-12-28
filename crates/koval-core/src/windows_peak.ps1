@@ -40,6 +40,11 @@ $info.EnvironmentVariables['SystemRoot'] = $env:SystemRoot
 $info.EnvironmentVariables['LANG'] = 'C'
 $info.EnvironmentVariables['LC_ALL'] = 'C'
 $info.EnvironmentVariables['TZ'] = 'UTC'
+foreach ($name in "$env:KOVAL_PEAK_KEEP".Split(';')) {
+    if ($name) { $info.EnvironmentVariables[$name] = [Environment]::GetEnvironmentVariable($name) }
+}
+$info.Arguments = "$env:KOVAL_PEAK_ARGS"
+if ($env:KOVAL_PEAK_DIR) { $info.WorkingDirectory = $env:KOVAL_PEAK_DIR }
 
 $source = [System.IO.File]::OpenRead($env:KOVAL_PEAK_INPUT)
 $clock.Restart()
@@ -61,6 +66,6 @@ if (-not $arrived) {
     try { $process.Kill() } catch {}
     exit 124
 }
-if ($process.ExitCode -ne 0) { exit 1 }
+if ($process.ExitCode -ne [int]"$env:KOVAL_PEAK_EXIT") { exit 1 }
 if ($native) { $peak = [math]::Max($peak, $native::Peak($handle)) }
 [Console]::Out.WriteLine([math]::Floor($peak / 1024))

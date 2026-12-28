@@ -20,6 +20,9 @@ pub struct ScoreWeights {
     pub memory: f64,
     pub cpu_cycles: f64,
     pub binary_size: f64,
+    /// Lines a winner may not cross.
+    #[serde(default)]
+    pub limits: crate::goal::Limits,
 }
 
 impl Default for ScoreWeights {
@@ -29,6 +32,7 @@ impl Default for ScoreWeights {
             memory: 35.0,
             cpu_cycles: 10.0,
             binary_size: 10.0,
+            limits: Default::default(),
         }
     }
 }
@@ -179,7 +183,7 @@ fn frame_position(mut wire: &[u8], mut offset: usize) -> Option<(usize, &'static
     None
 }
 
-fn first_difference(expected: &[u8], actual: &[u8]) -> usize {
+pub(crate) fn first_difference(expected: &[u8], actual: &[u8]) -> usize {
     expected
         .iter()
         .zip(actual)
