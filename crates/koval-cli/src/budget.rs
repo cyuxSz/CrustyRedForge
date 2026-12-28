@@ -17,6 +17,9 @@ pub struct Options {
     /// Save what the program needs now as the new mark, instead of checking it
     #[arg(long)]
     save: bool,
+    /// With --save, also forget the first mark. Without it small increases still add up
+    #[arg(long, requires = "save")]
+    restart: bool,
     /// Most size it may add to the mark, in percent
     #[arg(long, value_name = "PERCENT", default_value_t = DEFAULT_LARGER_PCT)]
     max_larger: f64,
@@ -45,13 +48,13 @@ pub fn run(options: Options) -> Result<(), String> {
     };
     let case = Case::from(options.case);
     eprintln!("Measuring the size, the memory and the time of the program");
-    let now = Mark::take(&options.program, &case, options.rounds)?;
+    let mut now = Mark::take(&options.program, &case, options.rounds)?;
     let show = |json: serde_json::Result<String>, summary: String| {
         println!("{}", if options.json { json? } else { summary });
         Ok::<(), serde_json::Error>(())
     };
     let Some(old) = old else {
-        now.save(&options.mark)?;
+        now.save(&options.mark, options.restart)?;
         return show(serde_json::to_string_pretty(&now), now.summary()).map_err(|e| e.to_string());
     };
     let budget = Budget {

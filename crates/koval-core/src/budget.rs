@@ -28,6 +28,9 @@ pub struct Mark {
     pub peak_memory_kb: Option<Spread>,
     /// Median time in milliseconds, with the interval that holds it.
     pub time_ms: Interval,
+    /// The mark that started this file. Saving again keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<Box<Mark>>,
 }
 
 /// Accepted growth in percent.
@@ -125,6 +128,7 @@ impl Mark {
             binary_bytes,
             peak_memory_kb: peaks.and_then(Spread::of),
             time_ms: median_interval(times),
+            first: None,
         })
     }
 
@@ -135,10 +139,16 @@ impl Mark {
             .map_err(|e| format!("{} is not a mark of KOVAL: {e}", path.display()))
     }
 
-    pub fn save(&self, path: &Path) -> Result<(), String> {
+    /// Replaces the mark in `path`. The first one stays inside, unless `restart` is set or it was
+    /// taken in another way.
+    pub fn save(&mut self, path: &Path, restart: bool) -> Result<(), String> {
         // A mistyped path must not cost somebody a file.
         if path.exists() {
-            Self::load(path).map_err(|e| format!("it was not replaced: {e}"))?;
+            let mut old = Self::load(path).map_err(|e| format!("it was not replaced: {e}"))?;
+            let first = old.first.take().unwrap_or_else(|| Box::new(old));
+            let same = (&first.platform, &first.case_sha256, first.exit_code)
+                == (&self.platform, &self.case_sha256, self.exit_code);
+            self.first = Some(first).filter(|_| same && !restart);
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         std::fs::write(path, json + "\n")
@@ -171,6 +181,32 @@ impl Mark {
         if self.peak_memory_kb.as_ref().is_some_and(damaged) {
             return Err("the mark is damaged: its memory is not in order".into());
         }
+        match (&self.peak_memory_kb, &now.peak_memory_kb) {
+            (Some(_), None) => return Err("memory cannot be measured here any more".into()),
+            (None, Some(_)) => {
+                return Err("the mark has no memory in it; save it again here".into());
+            }
+            _ => {}
+        }
+        let mut exceeded = self.over(&now, budget);
+        if exceeded.is_empty()
+            && let Some(first) = &self.first
+        {
+            // Small steps that fit one by one can add up.
+            exceeded = first.over(&now, budget);
+            for why in &mut exceeded {
+                why.push_str(" since the first mark; `--save --restart` accepts it");
+            }
+        }
+        Ok(BudgetReport {
+            mark: self.clone(),
+            now,
+            exceeded,
+        })
+    }
+
+    /// One line for each measure that grew more than the budget and the noise.
+    fn over(&self, now: &Self, budget: &Budget) -> Vec<String> {
         let over = |before: f64, after: f64, limit: f64| (after - before) * 100.0 > limit * before;
         let mut exceeded = Vec::new();
         let (before, after) = (self.binary_bytes, now.binary_bytes);
@@ -181,29 +217,21 @@ impl Mark {
                 budget.larger
             ));
         }
-        match (&self.peak_memory_kb, &now.peak_memory_kb) {
-            (Some(before), Some(after)) => {
-                // Every new run has to be above every old one, or it may be noise.
-                if after.low > before.high
-                    && rss_differs(before.median, after.median)
-                    && over(
-                        before.median as f64,
-                        after.median as f64,
-                        budget.more_memory,
-                    )
-                {
-                    exceeded.push(format!(
-                        "memory: {}, the limit is +{}%",
-                        change(before.median, after.median, "KB"),
-                        budget.more_memory
-                    ));
-                }
-            }
-            (Some(_), None) => return Err("memory cannot be measured here any more".into()),
-            (None, Some(_)) => {
-                return Err("the mark has no memory in it; save it again here".into());
-            }
-            (None, None) => {}
+        // The middle run has to be above every old one, or it may be noise.
+        if let (Some(before), Some(after)) = (&self.peak_memory_kb, &now.peak_memory_kb)
+            && after.median > before.high
+            && rss_differs(before.median, after.median)
+            && over(
+                before.median as f64,
+                after.median as f64,
+                budget.more_memory,
+            )
+        {
+            exceeded.push(format!(
+                "memory: {}, the limit is +{}%",
+                change(before.median, after.median, "KB"),
+                budget.more_memory
+            ));
         }
         if let Some(limit) = budget.slower
             && now.time_ms.low > self.time_ms.high
@@ -214,11 +242,7 @@ impl Mark {
                 self.time_ms.median, now.time_ms.median
             ));
         }
-        Ok(BudgetReport {
-            mark: self.clone(),
-            now,
-            exceeded,
-        })
+        exceeded
     }
 
     fn lines(&self) -> [String; 3] {
@@ -276,6 +300,7 @@ mod tests {
                 median: time[1],
                 high: time[2],
             },
+            first: None,
         }
     }
 
@@ -293,11 +318,14 @@ mod tests {
             over(mark(1011, [9900, 10_000, 10_100], [9.0; 3]), &usual),
             1
         );
-        // One run as low as before may be noise, however large the median.
+        // One low run does not hide the others.
         assert_eq!(
-            over(mark(1000, [10_050, 12_000, 13_000], [9.0; 3]), &usual),
-            0
+            over(mark(1000, [10_000, 12_000, 13_000], [9.0; 3]), &usual),
+            1
         );
+        let unsteady = mark(1000, [9900, 10_000, 13_000], [9.0; 3]);
+        let now = mark(1000, [12_000; 3], [9.0; 3]);
+        assert!(unsteady.check(now, &usual).unwrap().exceeded.is_empty());
         assert_eq!(
             over(mark(1000, [11_000, 12_000, 13_000], [9.0; 3]), &usual),
             1
@@ -330,6 +358,27 @@ mod tests {
     }
 
     #[test]
+    fn small_steps_add_up_even_when_the_mark_is_saved_again() {
+        let dir = crate::sandbox::PrivateDir::new("koval_budget").unwrap();
+        let path = dir.path().join("mark.json");
+        let at = |kb: u64| mark(1000, [kb; 3], [10.0; 3]);
+        let check = |kb: u64| {
+            let old = Mark::load(&path).unwrap();
+            old.check(at(kb), &Budget::default()).unwrap().exceeded
+        };
+        at(2048).save(&path, false).unwrap();
+        assert!(check(2248).is_empty());
+        at(2248).save(&path, false).unwrap();
+        let why = check(2448);
+        assert!(why.len() == 1 && why[0].contains("since the first mark"));
+        // Saving once more does not hide it, and saying so does.
+        at(2448).save(&path, false).unwrap();
+        assert_eq!(check(2448).len(), 1);
+        at(2448).save(&path, true).unwrap();
+        assert!(check(2448).is_empty());
+    }
+
+    #[test]
     fn a_mark_notices_other_files_and_never_replaces_something_else() {
         let dir = crate::sandbox::PrivateDir::new("koval_budget").unwrap();
         let files = dir.path().join("files");
@@ -347,12 +396,12 @@ mod tests {
         assert_ne!(first, print("two"));
         assert_eq!(first, print("one"));
 
-        let new = mark(1, [1; 3], [1.0; 3]);
+        let mut new = mark(1, [1; 3], [1.0; 3]);
         let path = dir.path().join("mark.json");
-        new.save(&path).unwrap();
-        new.save(&path).unwrap();
+        new.save(&path, false).unwrap();
+        new.save(&path, false).unwrap();
         std::fs::write(&path, "[package]").unwrap();
-        assert!(new.save(&path).unwrap_err().contains("not replaced"));
+        assert!(new.save(&path, false).unwrap_err().contains("not replaced"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[package]");
     }
 

@@ -220,7 +220,9 @@ impl ScoreWeights {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::duel::{Interval, Verdict, proven_score, verdict};
+    use crate::duel::{
+        DuelDetails, Interval, Sides, Spread, Verdict, proven_score, verdict, with_duel_memory,
+    };
 
     fn telemetry(rss: u64, bytes: u64) -> Telemetry {
         let mut t = Telemetry {
@@ -247,6 +249,33 @@ mod tests {
             speedup,
             compute_speedup: None,
         }
+    }
+
+    #[test]
+    fn a_limit_of_memory_uses_the_sizes_that_the_duel_measured() {
+        let kb = |kb| Spread::of(vec![kb; 3]).unwrap();
+        let details = DuelDetails {
+            decided_by: String::new(),
+            scale: 1,
+            baseline_ms: 1.0,
+            candidate_ms: 1.0,
+            peak_memory_kb: Some(Sides {
+                baseline: kb(4096),
+                candidate: kb(4608),
+            }),
+            held_out_examples: 0,
+            heap_requests: None,
+            limit_broken: None,
+        };
+        let limits = Limits {
+            more_memory: Some(10.0),
+            ..Default::default()
+        };
+        // The search used a smaller input, where 12.5% more would be inside the noise.
+        let search = telemetry(2048, 1000);
+        let (base, cand) = with_duel_memory(&search, &search, &details);
+        let broken = limits.broken(&base, &cand, &duel(1.1, 1.2, 1.3));
+        assert!(broken.unwrap().contains("12.5% more memory"));
     }
 
     #[test]

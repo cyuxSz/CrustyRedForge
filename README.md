@@ -253,7 +253,7 @@ cargo run --release -p koval-ui
 
 By default every byte has to be the same. For pictures (PNG, PPM and PGM), `--picture-max 2 --picture-average 0.1` accepts colors up to 2 levels of 255 away and 0.1 on average, and shows how far apart they really were. `--picture-max 0` accepts only another compression of the same pixels. The size, the kind of color, the gamma and the color profile always have to match.
 
-`budget` keeps its mark in `koval-mark.json`. By default a build may be 1% larger and use 5% more memory, and memory only counts when every new run is above every old one. Time is shown, but it depends on the machine and only counts with `--max-slower`.
+`budget` keeps its mark in `koval-mark.json`. By default a build may be 1% larger and use 5% more memory, and memory only counts when the middle run is above every old one and beyond the noise. Saving again keeps the first mark, and every check compares with both, so small increases cannot add up unnoticed; `--save --restart` accepts them. Time is shown, but it depends on the machine and only counts with `--max-slower`.
 
 `hotspots` counts instructions and heap with Valgrind on Linux, and reads the size of each function with `nm`. The program needs its symbols. It counts work, not time spent waiting.
 

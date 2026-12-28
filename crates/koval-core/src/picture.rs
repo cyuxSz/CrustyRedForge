@@ -3,11 +3,12 @@
 //! Compares two pictures by their pixels. Two files with the same pixels can be compressed in
 //! different ways, and a change of rounding can move a color by one level.
 
+use crate::oracle::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 
 /// Room for the pixels of one picture. A small file can ask for much more than its size.
-const MAX_PIXEL_BYTES: usize = 512 * 1024 * 1024;
+const MAX_PIXEL_BYTES: usize = 256 * 1024 * 1024;
 
 /// How far apart two pictures may be, in levels of 0 to 255 for each color of a pixel. Pictures of
 /// 16 bits use the same scale, with fractions.
@@ -50,28 +51,16 @@ struct Picture {
 }
 
 fn read_png(file: &[u8]) -> Result<Picture, String> {
-    let limits = png::Limits {
-        bytes: MAX_PIXEL_BYTES,
-    };
-    let mut decoder = png::Decoder::new_with_limits(Cursor::new(file), limits);
+    // The limit of the library, 64 MB, covers the profile and the other notes of the file.
+    let mut decoder = png::Decoder::new(Cursor::new(file));
     // Palettes become colors, and less than 8 bits become 8.
     decoder.set_transformations(png::Transformations::EXPAND);
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
     let info = reader.info();
-    if info.animation_control.is_some_and(|a| a.num_frames > 1) {
+    // Even one frame can be another picture than the one that is read here.
+    if info.animation_control.is_some() {
         return Err("it is an animation".into());
     }
-    let meaning = format!(
-        "{:?}",
-        (
-            &info.gama_chunk,
-            &info.chrm_chunk,
-            &info.srgb,
-            &info.icc_profile,
-            &info.coding_independent_code_points,
-            &info.exif_metadata,
-        )
-    );
     let (width, height) = (info.width, info.height);
     let bytes = reader
         .output_buffer_size()
@@ -82,6 +71,20 @@ fn read_png(file: &[u8]) -> Result<Picture, String> {
     samples.truncate(frame.buffer_size());
     // The pixels may be complete in a file that is cut later.
     reader.finish().map_err(|e| e.to_string())?;
+    // Some of this can come after the pixels.
+    let info = reader.info();
+    let digest = |bytes: &Option<std::borrow::Cow<[u8]>>| bytes.as_deref().map(sha256_hex);
+    let meaning = format!(
+        "{:?}",
+        (
+            &info.gama_chunk,
+            &info.chrm_chunk,
+            &info.srgb,
+            &info.coding_independent_code_points,
+            digest(&info.icc_profile),
+            digest(&info.exif_metadata),
+        )
+    );
     Ok(Picture {
         width,
         height,
@@ -118,7 +121,13 @@ fn read_pnm(file: &[u8], channels: usize) -> Option<Picture> {
     let expected = (width as usize)
         .checked_mul(height as usize)?
         .checked_mul(channels * if full > 255 { 2 } else { 1 })?;
-    (samples.len() == expected).then(|| Picture {
+    let fits = if full > 255 {
+        let (pairs, _) = samples.as_chunks::<2>();
+        pairs.iter().all(|pair| u16::from_be_bytes(*pair) <= full)
+    } else {
+        samples.iter().all(|sample| u16::from(*sample) <= full)
+    };
+    (samples.len() == expected && fits).then(|| Picture {
         width,
         height,
         channels,
@@ -126,6 +135,16 @@ fn read_pnm(file: &[u8], channels: usize) -> Option<Picture> {
         meaning: String::new(),
         samples: samples.to_vec(),
     })
+}
+
+/// Whether the file says that it is one of the pictures this can read.
+pub(crate) fn is_picture(file: &[u8]) -> bool {
+    file.starts_with(b"\x89PNG") || file.starts_with(b"P5") || file.starts_with(b"P6")
+}
+
+/// Why a picture cannot be compared, if it cannot.
+pub(crate) fn check_picture(file: &[u8]) -> Result<(), String> {
+    read(file).map(|_| ())
 }
 
 fn read(file: &[u8]) -> Result<Picture, String> {
@@ -235,6 +254,28 @@ mod tests {
         file
     }
 
+    /// The same file with a note after the pixels that says which side is up.
+    fn with_orientation(file: &[u8], side: u8) -> Vec<u8> {
+        let exif = [
+            &b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0"[..],
+            &[side],
+            &[0; 6],
+        ]
+        .concat();
+        let mut end = Vec::new();
+        let mut encoder = png::Encoder::new(&mut end, 1, 1);
+        encoder.set_color(png::ColorType::Grayscale);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_chunk(png::chunk::ChunkType(*b"eXIf"), &exif)
+            .unwrap();
+        drop(writer);
+        let at = end.windows(4).position(|name| name == b"eXIf").unwrap() - 4;
+        let chunk = &end[at..at + 12 + exif.len()];
+        let (body, tail) = file.split_at(file.len() - 12);
+        [body, chunk, tail].concat()
+    }
+
     const LIMITS: PictureLimits = PictureLimits {
         largest: 2.0,
         average: Some(0.5),
@@ -286,6 +327,8 @@ mod tests {
             before[..before.len() - 12].to_vec(),
             b"P6 2 1 255\n0123456".to_vec(),
             b"text".to_vec(),
+            png((2, 1), &[10; 6], |e| e.set_animated(1, 0).unwrap()),
+            with_orientation(&before, 6),
         ] {
             assert!(any.compare(&before, &other).is_err(), "{other:02x?}");
         }
@@ -311,5 +354,11 @@ mod tests {
         let percent = LIMITS.compare(b"P5 1 1 100\n\x32", b"P5 1 1 100\n\x33");
         assert!(percent.unwrap_err().contains("2.55"));
         assert!(LIMITS.compare(b"P5 0 0 255\n", b"P5 0 0 255\n").is_err());
+        assert!(
+            check_picture(b"P5 1 1 100\n\x65").is_err(),
+            "above its own maximum"
+        );
+        let turned = with_orientation(&deep(0), 6);
+        assert!(LIMITS.compare(&turned, &turned).is_ok());
     }
 }

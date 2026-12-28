@@ -324,6 +324,7 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
                     "program_path": { "type": "string" },
                     "mark_path": { "type": "string", "description": "File with the mark" },
                     "save": { "type": "boolean", "default": false, "description": "Replace the mark with what the program needs now, instead of checking it" },
+                    "restart": { "type": "boolean", "default": false, "description": "With save, also forget the first mark. Every check compares with it too, so small increases add up. Only if the user accepts the growth" },
                     "allow_unsandboxed": { "type": "boolean", "description": "Has to be true: the program runs as it is." },
                     "max_larger": { "type": "number", "minimum": 0, "default": DEFAULT_LARGER_PCT, "description": "Most size it may add, in percent" },
                     "max_more_memory": { "type": "number", "minimum": 0, "default": DEFAULT_MORE_MEMORY_PCT, "description": "Most memory it may add, in percent" },
@@ -627,9 +628,9 @@ fn program_budget(args: &Value) -> Result<Value, String> {
     let save = args["save"] == true;
     let old = (!save).then(|| Mark::load(&mark)).transpose()?;
     let rounds = count(args, "rounds", defaults::PROGRAM_ROUNDS);
-    let now = Mark::take(&path("program_path"), &program_case(args), rounds)?;
+    let mut now = Mark::take(&path("program_path"), &program_case(args), rounds)?;
     let Some(old) = old else {
-        now.save(&mark)?;
+        now.save(&mark, args["restart"] == true)?;
         return Ok(json!({ "saved": now }));
     };
     let budget = Budget {

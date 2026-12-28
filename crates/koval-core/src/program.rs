@@ -10,7 +10,7 @@ use crate::duel::{
     Duel, MEMORY_ROUNDS, Paired, Sides, Spread, Verdict, proven_score, rss_differs, verdict,
 };
 use crate::oracle::{ScoreWeights, Telemetry, first_difference};
-use crate::picture::{PictureDifference, PictureLimits};
+use crate::picture::{PictureDifference, PictureLimits, check_picture, is_picture};
 use crate::profiler::measure_program_peak_kb;
 use crate::sandbox::PrivateDir;
 use crate::supervisor::{DEFAULT_MAX_STDOUT_BYTES, Limits, StdinSource, run_supervised};
@@ -423,10 +423,14 @@ impl Tolerance {
                 continue;
             }
             found.identical = false;
-            if self.accepts(before, after) {
+            // The bytes of a picture can be close when its colors are not.
+            let pictures = self
+                .pictures
+                .filter(|_| is_picture(before) || !self.accepts(before, after));
+            if pictures.is_none() && self.accepts(before, after) {
                 continue;
             }
-            let why = match self.pictures.map(|limits| limits.compare(before, after)) {
+            let why = match pictures.map(|limits| limits.compare(before, after)) {
                 Some(Ok(gap)) => {
                     found = found.and(Match {
                         identical: false,
@@ -620,6 +624,13 @@ pub fn compare_programs(
                 .into(),
         );
     }
+    if cfg.tolerance.pictures.is_some() {
+        for (name, content) in &expected.parts {
+            if is_picture(content) {
+                check_picture(content).map_err(|e| format!("the original: {name}: {e}"))?;
+            }
+        }
+    }
     report.exit_code = expected.exit_code;
     let comparison = Comparison {
         tolerance: cfg.tolerance,
@@ -810,6 +821,22 @@ mod tests {
         assert!(bytes.accepts(&[200, 10], &[202, 9]) && !numbers.accepts(&[200, 10], &[202, 9]));
         assert!(!bytes.accepts(&[200, 10], &[203, 10]) && !bytes.accepts(&[1], &[1, 1]));
         assert!(!Tolerance::default().accepts(b"1", b"2"));
+    }
+
+    #[test]
+    fn the_limits_of_a_picture_decide_over_its_bytes() {
+        let answer = |level: &[u8]| Answer {
+            exit_code: 0,
+            parts: vec![("stdout".into(), [b"P5 1 1 1\n", level].concat())],
+        };
+        let mut tolerance = Tolerance {
+            bytes: Some(1),
+            ..Default::default()
+        };
+        let (black, white) = (answer(&[0]), answer(&[1]));
+        assert!(tolerance.compare(&black, &white).is_ok());
+        tolerance.pictures = Some(PictureLimits::default());
+        assert!(tolerance.compare(&black, &white).is_err());
     }
 
     #[test]
