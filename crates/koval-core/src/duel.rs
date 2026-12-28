@@ -455,9 +455,9 @@ impl DuelGround {
         let telemetry = report.telemetry.as_ref()?;
         match self.duel_with_details(checked_bin, release_bin, language, strict) {
             Ok((duel, mut details)) => {
-                let telemetry = with_duel_memory(baseline, telemetry, &details);
-                details.limit_broken = weights.limits.broken(baseline, &telemetry, &duel);
-                report.score_delta = proven_score(baseline, &telemetry, &duel, weights);
+                let (base, cand) = with_duel_memory(baseline, telemetry, &details);
+                details.limit_broken = weights.limits.broken(&base, &cand, &duel);
+                report.score_delta = proven_score(&base, &cand, &duel, weights);
                 Some((duel, details))
             }
             Err(reason) => {
@@ -470,22 +470,20 @@ impl DuelGround {
     }
 }
 
-/// The candidate with the memory change its duel measured several times, instead of the single
-/// measurement of the search. The inputs differ, so what carries over is the ratio.
+/// Both programs with the memory their duel measured several times, instead of the single
+/// measurement of the search. The inputs differ, so neither side can keep the old figure: what is
+/// noise depends on the real size of the change.
 pub fn with_duel_memory(
     baseline: &Telemetry,
     candidate: &Telemetry,
     details: &DuelDetails,
-) -> Telemetry {
-    let mut counted = candidate.clone();
-    if let Some(memory) = &details.peak_memory_kb
-        && baseline.hw.peak_rss_kb > 0
-        && memory.baseline.median > 0
-    {
-        let ratio = memory.candidate.median as f64 / memory.baseline.median as f64;
-        counted.hw.peak_rss_kb = (baseline.hw.peak_rss_kb as f64 * ratio).round() as u64;
+) -> (Telemetry, Telemetry) {
+    let (mut base, mut cand) = (baseline.clone(), candidate.clone());
+    if let Some(memory) = &details.peak_memory_kb {
+        base.hw.peak_rss_kb = memory.baseline.median;
+        cand.hw.peak_rss_kb = memory.candidate.median;
     }
-    counted
+    (base, cand)
 }
 
 /// Score that only counts differences larger than the noise. An unchanged program scores zero, and
