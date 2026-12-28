@@ -1099,12 +1099,12 @@ impl<'a> Confirmed<'a> {
         telemetry: &Telemetry,
         (duel, mut details): (Duel, DuelDetails),
     ) -> Self {
-        let measured = with_duel_memory(baseline, telemetry, &details);
-        details.limit_broken = cfg.weights.limits.broken(baseline, &measured, &duel);
+        let (base, measured) = with_duel_memory(baseline, telemetry, &details);
+        details.limit_broken = cfg.weights.limits.broken(&base, &measured, &duel);
         Self {
             entry,
-            score: proven_score(baseline, &measured, &duel, &cfg.weights),
-            rank: finalist_rank(&cfg.weights, baseline, &measured, &duel),
+            score: proven_score(&base, &measured, &duel, &cfg.weights),
+            rank: finalist_rank(&cfg.weights, &base, &measured, &duel),
             duel,
             details: Some(details),
         }
@@ -1347,15 +1347,13 @@ fn record_rule(
         return Ok(());
     }
     let baseline = &oracle.baseline_telemetry;
-    let base = baseline.hw.peak_rss_kb;
-    let rss = result
-        .details
-        .as_ref()
-        .map_or(build.telemetry.hw.peak_rss_kb, |details| {
-            with_duel_memory(baseline, &build.telemetry, details)
-                .hw
-                .peak_rss_kb
-        });
+    let (base, rss) = result.details.as_ref().map_or(
+        (baseline.hw.peak_rss_kb, build.telemetry.hw.peak_rss_kb),
+        |details| {
+            let (base, cand) = with_duel_memory(baseline, &build.telemetry, details);
+            (base.hw.peak_rss_kb, cand.hw.peak_rss_kb)
+        },
+    );
     let rss_pct = if base > 0 && rss > 0 {
         100.0 * (1.0 - rss as f64 / base as f64)
     } else {

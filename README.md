@@ -251,7 +251,7 @@ cargo run --release -p koval-ui
 
 `program` runs both builds as they are, without the sandbox, so only use it with programs you trust. They get a clean environment (`--pass-env NAME` adds a variable) and a new copy of `--files` on every run. Only the exit code, what they print to standard output and the files named with `--output` are compared. What a program leaves running is ended after each run on Linux, not on Windows. Peak memory is that of the largest process on Linux and that of the program itself on Windows.
 
-`budget` keeps its mark in `koval-mark.json`. By default a build may be 1% larger and use 5% more memory, and memory only counts when every new run is above every old one. Time is shown, but it depends on the machine and only counts with `--max-slower`.
+`budget` keeps its mark in `koval-mark.json`. By default a build may be 1% larger and use 5% more memory, and memory only counts when the middle run is above every old one and beyond the noise. Saving again keeps the first mark, and every check compares with both, so small increases cannot add up unnoticed; `--save --restart` accepts them. Time is shown, but it depends on the machine and only counts with `--max-slower`.
 
 `hotspots` counts instructions and heap with Valgrind on Linux, and reads the size of each function with `nm`. The program needs its symbols. It counts work, not time spent waiting.
 
