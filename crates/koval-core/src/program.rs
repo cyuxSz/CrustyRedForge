@@ -142,7 +142,12 @@ impl Prepared<'_> {
         run_once(program, self.files.as_deref(), &self.case.outputs)
     }
 
-    /// Peak memory in KB, if the run also gave the expected answer. Windows cannot tell what it printed.
+    pub(crate) fn peak_kb(&self, program: &Invocation, exit_code: i32) -> Option<u64> {
+        let dir = fresh_folder(self.files.as_deref()).ok()?;
+        measure_program_peak_kb(program, dir.path(), exit_code).map(|(kb, _)| kb)
+    }
+
+    /// The same, if the run also gave the expected answer. Windows cannot tell what it printed.
     fn checked_peak_kb(
         &self,
         program: &Invocation,

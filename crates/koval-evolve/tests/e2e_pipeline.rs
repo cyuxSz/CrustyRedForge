@@ -102,7 +102,9 @@ fn mcp_tool_annotations_describe_side_effects() {
         );
         let clean = name == "koval_clean_workspace";
         assert_eq!(hints["readOnlyHint"], read);
-        assert_eq!(hints["destructiveHint"], clean);
+        // Saving a mark replaces the one before.
+        let replaces = name == "koval_budget";
+        assert_eq!(hints["destructiveHint"], clean || replaces);
         assert_eq!(hints["idempotentHint"], read || clean);
         assert_eq!(
             hints["openWorldHint"],
@@ -113,6 +115,7 @@ fn mcp_tool_annotations_describe_side_effects() {
                     | "koval_setup"
                     | "koval_ingest_reviews"
                     | "koval_compare_programs"
+                    | "koval_budget"
             )
         );
     }
@@ -728,6 +731,18 @@ fn mcp_compares_programs_only_with_permission_and_checks_the_goal() {
     let compared: serde_json::Value = serde_json::from_str(&compared).expect("a report");
     assert_eq!(compared["report"]["identical"], true, "{compared}");
     assert_eq!(compared["accepted"], false, "{compared}");
+    let mark = std::env::temp_dir().join(format!("koval_mark_{}.json", std::process::id()));
+    let mut budget = json!({
+        "program_path": cargo, "mark_path": mark, "args": ["--help"],
+        "rounds": 1, "allow_unsandboxed": true, "save": true
+    });
+    let saved = call_mcp_tool(&mut state, "koval_budget", budget.clone());
+    assert!(saved.contains("binary_bytes"), "{saved}");
+    budget["save"] = false.into();
+    budget["max_more_memory"] = 100.into();
+    let checked = call_mcp_tool(&mut state, "koval_budget", budget);
+    let _ = std::fs::remove_file(&mark);
+    assert!(checked.contains("\"within_budget\": true"), "{checked}");
     args["goal"] = "sped".into();
     let refused = call_mcp_tool(&mut state, "koval_compare_programs", args);
     assert!(refused.contains("goal"), "{refused}");

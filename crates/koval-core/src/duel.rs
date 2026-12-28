@@ -126,7 +126,7 @@ pub fn paired_speedup(baseline: &[f64], candidate: &[f64]) -> Interval {
 }
 
 /// Interval of the median from order statistics: it assumes nothing about how times spread.
-fn median_interval(mut ratios: Vec<f64>) -> Interval {
+pub(crate) fn median_interval(mut ratios: Vec<f64>) -> Interval {
     ratios.sort_by(f64::total_cmp);
     let n = ratios.len();
     // Start at the mode to avoid underflow. The central mass is the same for 2m-1 and 2m.
