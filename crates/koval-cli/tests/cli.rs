@@ -99,7 +99,8 @@ fn evaluate_prints_a_summary_and_json_only_when_asked() {
     assert!(out.status.success(), "{stderr}");
     for line in [
         "Answers  identical",
-        "(9 of yours)",
+        // The duel keeps two of the nine for itself.
+        "(7 of yours)",
         "Time ",
         "Memory ",
         "Size ",
