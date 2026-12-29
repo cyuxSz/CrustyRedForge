@@ -536,7 +536,7 @@ pub fn main() !void {
 /// Tests that need a missing tool return early. CI sets this variable so that none of them can.
 #[test]
 fn required_tools_are_installed() {
-    if std::env::var_os("KOVAL_REQUIRE_TOOLS").is_none() {
+    if koval_core::legacy::env_var("REQUIRE_TOOLS").is_none() {
         return;
     }
     let tc = ToolchainStatus::detect();

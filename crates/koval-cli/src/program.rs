@@ -2,6 +2,7 @@
 
 use crate::goal::GoalOptions;
 use koval_core::defaults;
+use koval_core::picture::PictureLimits;
 use koval_core::program::{Case, ProgramConfig, Tolerance, compare_programs};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -61,6 +62,12 @@ pub struct Options {
     /// Accept bytes that differ by this much, for uncompressed pictures
     #[arg(long, value_name = "NUMBER")]
     byte_tolerance: Option<u8>,
+    /// Accept PNG, PPM and PGM pictures whose colors differ by this much, from 0 to 255. With 0 the pixels have to be the same and only the compression may change
+    #[arg(long, value_name = "LEVELS")]
+    picture_max: Option<f64>,
+    /// Also limit the average difference of the pictures
+    #[arg(long, value_name = "LEVELS", requires = "picture_max")]
+    picture_average: Option<f64>,
     /// Times each program is timed, at least 6
     #[arg(long, default_value_t = defaults::PROGRAM_ROUNDS)]
     rounds: usize,
@@ -81,6 +88,10 @@ pub fn run(options: Options) -> Result<(), String> {
         tolerance: Tolerance {
             numbers: options.tolerance,
             bytes: options.byte_tolerance,
+            pictures: options.picture_max.map(|largest| PictureLimits {
+                largest,
+                average: options.picture_average,
+            }),
         },
         rounds: options.rounds,
     };

@@ -12,8 +12,8 @@ use koval_core::oracle::ScoreWeights;
 use koval_core::sandbox::sandbox_status;
 use koval_evolve::ai_client::AiConfig;
 use koval_evolve::loop_engine::{
-    EvaluatedCandidate, GenerationSummary, LoopConfig, LoopOutcome, OutputLanguage, ProgressEvent,
-    SecurityProfile, run_evolution_loop_cancellable,
+    EvaluatedCandidate, GenerationSummary, LoopConfig, LoopOutcome, LoopStatus, OutputLanguage,
+    ProgressEvent, SecurityProfile, run_evolution_loop_cancellable,
 };
 use koval_evolve::memory::{DeadEnd, EvolutionaryMemory, LearnedRule};
 use std::path::PathBuf;
@@ -301,6 +301,19 @@ impl KovalApp {
     }
 }
 
+/// Why a finished search has no confirmed champion.
+fn unconfirmed_message(status: LoopStatus) -> &'static str {
+    match status {
+        LoopStatus::Cancelled => "STOPPED BEFORE CONFIRMING A CHAMPION: the original stays",
+        LoopStatus::OutputLanguageNotMet => {
+            "NO VERSION IN THE REQUESTED LANGUAGE WAS CONFIRMED: the original stays"
+        }
+        LoopStatus::NoImprovement | LoopStatus::Completed => {
+            "NO GAIN BEYOND THE NOISE: the original stays"
+        }
+    }
+}
+
 fn load_memory(db_path: &str) -> (Vec<LearnedRule>, Vec<DeadEnd>) {
     match EvolutionaryMemory::open(std::path::Path::new(db_path)) {
         Ok(m) => (
@@ -492,7 +505,12 @@ impl eframe::App for KovalApp {
                             .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
                             .corner_radius(CornerRadius::same(2));
                             if ui.add_enabled(!self.running && !self.arena.running(), clean_btn).clicked() {
-                                let rep = clean_workspace(std::path::Path::new(".koval_tmp"), true);
+                                // The arena builds in a workspace of its own inside this one.
+                                let arena = clean_workspace(std::path::Path::new(".koval_tmp/arena"), true);
+                                let mut rep = clean_workspace(std::path::Path::new(".koval_tmp"), true);
+                                rep.reclaimed_bytes += arena.reclaimed_bytes;
+                                rep.removed_dirs += arena.removed_dirs;
+                                rep.removed_files += arena.removed_files;
                                 let mb = (rep.reclaimed_bytes as f64) / (1024.0 * 1024.0);
                                 self.status_line = format!(
                                     "CLEAN — reclaimed {:.2} MiB ({} dirs, {} files; shared cache kept).",
@@ -598,7 +616,7 @@ impl KovalApp {
                 if let Some(out) = &self.outcome {
                     let confirmed = match &out.confirmation {
                         Some(duel) => format!("CHAMPION CONFIRMED ON UNSEEN INPUTS: {duel} (95%)"),
-                        None => "NO GAIN BEYOND THE NOISE: the original stays".to_string(),
+                        None => unconfirmed_message(out.status).to_string(),
                     };
                     for text in std::iter::once(&confirmed).chain(&out.discarded_finalists) {
                         ui.label(

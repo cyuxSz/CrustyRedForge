@@ -47,18 +47,17 @@ $info.Arguments = "$env:KOVAL_PEAK_ARGS"
 if ($env:KOVAL_PEAK_DIR) { $info.WorkingDirectory = $env:KOVAL_PEAK_DIR }
 
 $source = [System.IO.File]::OpenRead($env:KOVAL_PEAK_INPUT)
+$sink = [System.IO.Stream]::Null
+if ($env:KOVAL_PEAK_STDOUT) { $sink = [System.IO.File]::Create($env:KOVAL_PEAK_STDOUT) }
 $clock.Restart()
 $process = [System.Diagnostics.Process]::Start($info)
 $handle = $process.Handle
 # Both copies run at once, so neither side can block on a full pipe.
-$output = $process.StandardOutput.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+$output = $process.StandardOutput.BaseStream.CopyToAsync($sink)
 $written = $source.CopyToAsync($process.StandardInput.BaseStream)
 # A program may end without reading everything, which is not an error here.
 try { $arrived = $written.Wait([int](Get-TimeLeft)) } catch { $arrived = $true }
-$peak = 0
 if ($arrived) {
-    # Without the native call this is the last moment the process is known to be alive.
-    try { $process.Refresh(); $peak = $process.PeakWorkingSet64 } catch {}
     try { $process.StandardInput.Close() } catch {}
     $arrived = $process.WaitForExit([int](Get-TimeLeft))
 }
@@ -67,5 +66,14 @@ if (-not $arrived) {
     exit 124
 }
 if ($process.ExitCode -ne [int]"$env:KOVAL_PEAK_EXIT") { exit 1 }
-if ($native) { $peak = [math]::Max($peak, $native::Peak($handle)) }
+if ($env:KOVAL_PEAK_STDOUT) {
+    # Something it left running may hold the pipe, and then nobody knows all it printed.
+    try { $complete = $output.Wait(500 + [int](Get-TimeLeft)) } catch { $complete = $false }
+    if (-not $complete) { exit 1 }
+    $sink.Dispose()
+}
+# A program can grow until its last moment, so a figure from before it ended is not its peak.
+$peak = 0
+if ($native) { $peak = $native::Peak($handle) }
+if ($peak -le 0) { exit 1 }
 [Console]::Out.WriteLine([math]::Floor($peak / 1024))

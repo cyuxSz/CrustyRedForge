@@ -416,9 +416,13 @@ fn baseline_policy(language: Language) -> Result<RunPolicy, String> {
     Ok(policy)
 }
 
+/// Room for the larger run of the original. Its answer can grow faster than its input, so the
+/// estimate only raises the usual limit.
 fn scaled_policy(policy: RunPolicy, bytes: usize, scale: usize) -> Result<RunPolicy, String> {
     let expected = bytes.checked_mul(scale).ok_or("output size overflow")?;
-    Ok(policy.expecting_stdout(expected))
+    let mut scaled = policy.expecting_stdout(expected);
+    scaled.max_stdout_bytes = scaled.max_stdout_bytes.max(policy.max_stdout_bytes);
+    Ok(scaled)
 }
 
 impl BaselineOracle {
@@ -1132,6 +1136,9 @@ mod tests {
         assert_eq!(scaled.max_stdout_bytes, 641 * mib);
         assert_eq!(policy.expecting_stdout(10).max_stdout_bytes, mib + 20);
         assert!(scaled_policy(policy, usize::MAX, 2).is_err());
+        // Frame `i` answers `i` bytes: 528,896 bytes become 8,407,040 with four times the input.
+        let growing = scaled_policy(policy, 528_896, 4).unwrap();
+        assert_eq!(growing.max_stdout_bytes, policy.max_stdout_bytes);
     }
 
     #[test]

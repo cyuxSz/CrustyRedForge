@@ -220,7 +220,11 @@ struct Sandbox {
 pub fn resolve_exe_path(name: &str) -> Option<PathBuf> {
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
-            let cand = dir.join(name);
+            // On Windows the file of `node` is `node.exe`.
+            let mut cand = dir.join(name);
+            if cfg!(windows) && cand.extension().is_none() {
+                cand.set_extension("exe");
+            }
             if cand.is_file() {
                 return Some(std::path::absolute(&cand).unwrap_or(cand));
             }

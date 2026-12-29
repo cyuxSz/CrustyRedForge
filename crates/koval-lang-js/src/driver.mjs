@@ -23,6 +23,7 @@ const { isArray } = Array;
 const unbound = (method) => Function.prototype.call.bind(method);
 const mapForEach = unbound(Map.prototype.forEach);
 const setForEach = unbound(Set.prototype.forEach);
+const symbolText = unbound(Symbol.prototype.toString);
 
 const BUILT_INS = [
   Object, Function, Array, String, Number, Boolean, Symbol, Map, Set, WeakMap, WeakSet, RegExp,
@@ -139,6 +140,9 @@ if (typeof kernel !== "function") fail("the kernel must have a function as its d
 class Thrown {
   constructor(error) {
     this.kind = error?.constructor?.name ?? typeof error;
+    // The text of an error object belongs to the engine; a thrown primitive belongs to the kernel.
+    this.isPrimitive = error === null || (typeof error !== "object" && typeof error !== "function");
+    if (this.isPrimitive) this.value = error;
   }
 }
 
@@ -151,7 +155,10 @@ function call(args) {
 }
 
 function outcome(value) {
-  return value instanceof Thrown ? `throws ${value.kind}` : encode(value);
+  if (!(value instanceof Thrown)) return encode(value);
+  if (!value.isPrimitive) return `throws ${value.kind}`;
+  const thrown = value.value;
+  return `throws ${typeof thrown} ${typeof thrown === "symbol" ? symbolText(thrown) : encode(thrown)}`;
 }
 
 // Each variation comes from example i modulo the number of examples.

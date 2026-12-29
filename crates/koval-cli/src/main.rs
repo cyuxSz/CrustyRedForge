@@ -102,7 +102,7 @@ enum Commands {
         /// Relentless optimization mode: raises patience (8), lowers convergence delta (0.25), and runs up to max(generations, 25) rounds until convergence or Ctrl+C
         #[arg(long)]
         persistent: bool,
-        /// Security profile: `strict` (default, #![forbid(unsafe_code)] + ASan/UBSan/ReleaseSafe Gate 1) or `relaxed` (permits unsafe/SIMD max-perf while keeping Gate 1 bit-exact SHA-256)
+        /// Security profile: `strict` (default, no unsafe code, plus the checks each language has: ASan/UBSan in C and C++, ReleaseSafe in Zig) or `relaxed` (permits unsafe/SIMD max-perf while keeping Gate 1 bit-exact SHA-256)
         #[arg(long, default_value = "strict", value_parser = parse_security_profile)]
         security_profile: SecurityProfile,
         /// Target final output language after intermediate exploration: `auto` (default), `rust`, `blood`, `zig`, `c`, `cpp`, `rattle`, or `go`
@@ -418,7 +418,13 @@ fn entry_prefix(spec: &str) -> Option<(&str, &str)> {
 }
 
 fn parse_arena_entry(spec: &str) -> Result<ArenaSource, String> {
-    let (lang, backend, path) = if let Some((name, rest)) = entry_prefix(spec) {
+    // Only Windows has a drive `c:/`; anywhere else it is the prefix of C and an absolute path.
+    let absolute_c = spec
+        .strip_prefix("c:")
+        .filter(|path| !cfg!(windows) && path.starts_with('/'));
+    let (lang, backend, path) = if let Some(path) = absolute_c {
+        (Language::C, None, path)
+    } else if let Some((name, rest)) = entry_prefix(spec) {
         let lang = parse_language(name)?;
         match entry_prefix(rest) {
             Some((backend, path)) => (lang, Some(parse_backend(backend, lang)?), path),
@@ -1205,7 +1211,7 @@ mod tests {
 
     #[test]
     fn entry_preserves_drive_letters_with_and_without_prefixes() {
-        for path in [r"C:\ruta\a.rs", "c:/ruta/a.rs", r"D:\ruta\a.rs"] {
+        for path in [r"C:\ruta\a.rs", "C:/ruta/a.rs", r"D:\ruta\a.rs"] {
             assert_eq!(
                 parse_arena_entry(path).unwrap(),
                 (Language::Rust, None, path.into())
@@ -1219,6 +1225,12 @@ mod tests {
                 (Language::Rust, Some(Backend::Llvm), path.into())
             );
         }
+        let expected = if cfg!(windows) {
+            (Language::C, None, "c:/tmp/a.c".into())
+        } else {
+            (Language::C, None, "/tmp/a.c".into())
+        };
+        assert_eq!(parse_arena_entry("c:/tmp/a.c").unwrap(), expected);
         assert_eq!(
             parse_arena_entry("c:main.c").unwrap(),
             (Language::C, None, "main.c".into())

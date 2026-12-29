@@ -592,6 +592,17 @@ fn mcp_validates_security_ignores_notifications_and_caches_oracle() {
         r3.contains("\"oracle_cached\": false"),
         "another mode measures the original again: {r3}"
     );
+    // One of every four examples waits for the duel, here too.
+    let examples = tmp.join("examples");
+    std::fs::create_dir_all(&examples).expect("mkdir");
+    for i in 0..8 {
+        std::fs::write(examples.join(i.to_string()), format!("example {i}")).expect("write");
+    }
+    let mut with_examples = good_req(7);
+    with_examples["params"]["arguments"]["corpus_dir"] = json!(examples.to_string_lossy());
+    let reply = text(handle_jsonrpc_line(&with_examples.to_string(), &db, &mut state).unwrap());
+    let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["custom_examples"], 6, "{reply}");
     let clean = json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
         "params": {"name": "koval_clean_workspace"}});
     handle_jsonrpc_line(&clean.to_string(), &db, &mut state).unwrap();

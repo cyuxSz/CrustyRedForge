@@ -203,25 +203,34 @@ pub fn compiler_feedback(input: &str) -> String {
     redact_diagnostic(input, values)
 }
 
-pub(crate) fn compiler_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
-    #[cfg(target_os = "linux")]
-    {
-        // Raising a lower hard limit fails, and then no compiler would start.
-        static PRLIMIT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-        let limited = |limit: &Path, program: &std::ffi::OsStr| {
-            let mut cmd = Command::new(limit);
-            cmd.args(["--data=4294967296", "--fsize=4294967296", "--"])
-                .arg(program);
-            cmd
-        };
-        let usable = PRLIMIT.get_or_init(|| {
+#[cfg(target_os = "linux")]
+fn limited(limit: &Path, program: &std::ffi::OsStr) -> Command {
+    let mut cmd = Command::new(limit);
+    cmd.args(["--data=4294967296", "--fsize=4294967296", "--"])
+        .arg(program);
+    cmd
+}
+
+/// `prlimit`, if it can set the limits. Raising a lower hard limit fails, and then no compiler
+/// would start.
+#[cfg(target_os = "linux")]
+fn usable_prlimit() -> Option<&'static Path> {
+    static PRLIMIT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    PRLIMIT
+        .get_or_init(|| {
             crate::sandbox::resolve_exe_path("prlimit").filter(|limit| {
                 let probe = limited(limit, "/bin/true".as_ref());
                 run_supervised(probe, StdinSource::Null, true, &Limits::with_timeout(3000))
                     .is_ok_and(|out| out.status.success())
             })
-        });
-        if let Some(limit) = usable {
+        })
+        .as_deref()
+}
+
+pub(crate) fn compiler_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(limit) = usable_prlimit() {
             return limited(limit, program.as_ref());
         }
     }
@@ -579,64 +588,98 @@ const WORKSPACE_MARKER: &str = ".koval-workspace";
 /// Keep the handle alive for the whole run. Unlinking the file would allow a second lock.
 #[must_use]
 pub struct WorkspaceLock {
-    file: fs::File,
+    files: Vec<fs::File>,
 }
 
 /// A process being started copies every open file for a moment, and closing ours would leave the
 /// lock with that copy. Unlocking releases it for both.
 impl Drop for WorkspaceLock {
     fn drop(&mut self) {
-        let _ = self.file.unlock();
+        for file in &self.files {
+            let _ = file.unlock();
+        }
     }
 }
 
 const WORKSPACE_LOCK: &str = ".koval.lock";
 
 pub fn lock_workspace(path: &Path) -> Result<WorkspaceLock, String> {
-    let file = open_lock(path)?;
-    file.try_lock().map_err(|err| match err {
-        fs::TryLockError::WouldBlock => format!("workspace {} is already in use", path.display()),
-        fs::TryLockError::Error(e) => lock_failure(path, &e),
-    })?;
-    Ok(WorkspaceLock { file })
+    lock_with(path, |file| {
+        file.try_lock().map_err(|err| match err {
+            fs::TryLockError::WouldBlock => {
+                format!("workspace {} is already in use", path.display())
+            }
+            fs::TryLockError::Error(e) => lock_failure(path, &e),
+        })
+    })
 }
 
 /// Waits for its turn. For short jobs that several clients send to the same folder.
 pub fn wait_for_workspace(path: &Path) -> Result<WorkspaceLock, String> {
-    let file = open_lock(path)?;
-    file.lock().map_err(|e| lock_failure(path, &e))?;
-    Ok(WorkspaceLock { file })
+    lock_with(path, |file| file.lock().map_err(|e| lock_failure(path, &e)))
+}
+
+/// Also takes the lock of earlier versions in the folders that one of them may be using.
+fn lock_with(
+    path: &Path,
+    take: impl Fn(&fs::File) -> Result<(), String>,
+) -> Result<WorkspaceLock, String> {
+    init_workspace(path).map_err(|e| lock_failure(path, &e))?;
+    let old_name = path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(".redforge_"));
+    let shared = old_name
+        || [
+            crate::legacy::WORKSPACE_MARKER,
+            crate::legacy::WORKSPACE_LOCK,
+        ]
+        .iter()
+        .any(|name| path.join(name).exists());
+    let mut lock = WorkspaceLock { files: Vec::new() };
+    for name in [
+        Some(WORKSPACE_LOCK),
+        shared.then_some(crate::legacy::WORKSPACE_LOCK),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let file = open_lock(path, name)?;
+        take(&file)?;
+        lock.files.push(file);
+    }
+    Ok(lock)
 }
 
 fn lock_failure(path: &Path, error: &std::io::Error) -> String {
     format!("cannot lock workspace {}: {error}", path.display())
 }
 
-fn open_lock(path: &Path) -> Result<fs::File, String> {
-    init_workspace(path)
-        .and_then(|()| {
-            fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(path.join(WORKSPACE_LOCK))
-        })
-        .map_err(|e| lock_failure(path, &e))
-}
-
-/// Whether a run holds this folder now. Never creates the lock.
-fn is_in_use(path: &Path) -> bool {
+fn open_lock(path: &Path, name: &str) -> Result<fs::File, String> {
     fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(path.join(WORKSPACE_LOCK))
-        .is_ok_and(|file| match file.try_lock() {
-            Ok(()) => {
-                drop(WorkspaceLock { file });
-                false
-            }
-            Err(error) => matches!(error, fs::TryLockError::WouldBlock),
+        .create(true)
+        .truncate(false)
+        .open(path.join(name))
+        .map_err(|e| lock_failure(path, &e))
+}
+
+/// Whether a run of this version or an earlier one holds this folder now. Never creates the lock.
+fn is_in_use(path: &Path) -> bool {
+    [WORKSPACE_LOCK, crate::legacy::WORKSPACE_LOCK]
+        .iter()
+        .any(|name| {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path.join(name))
+                .is_ok_and(|file| match file.try_lock() {
+                    Ok(()) => {
+                        drop(WorkspaceLock { files: vec![file] });
+                        false
+                    }
+                    Err(error) => matches!(error, fs::TryLockError::WouldBlock),
+                })
         })
 }
 
@@ -684,17 +727,18 @@ fn can_clean(path: &Path) -> bool {
 /// inside `workspace_dir` without ever touching original user source files or SQLite `.db` files.
 pub fn clean_workspace(workspace_dir: &Path, keep_shared_cache: bool) -> CleanReport {
     let mut report = CleanReport::default();
+    if !workspace_dir.is_symlink() && !workspace_dir.exists() {
+        // A workspace that is gone has no marker, but its Blood cache can be somewhere else.
+        for cache in blood_cache_dirs(workspace_dir) {
+            clean_blood_cache_dir(&cache, keep_shared_cache, &mut report);
+        }
+        return report;
+    }
     if !can_clean(workspace_dir) {
         report.warning = Some(format!(
             "Skipped {}: no regular {WORKSPACE_MARKER} marker in a Koval workspace. Nothing removed.",
             workspace_dir.display()
         ));
-        return report;
-    }
-    if !workspace_dir.exists() {
-        // Still clean any external temp Blood cache associated with this workspace path.
-        let external_blood_cache = blood_cache_dir_for_workspace(workspace_dir);
-        clean_blood_cache_dir(&external_blood_cache, keep_shared_cache, &mut report);
         return report;
     }
     let _lock = match lock_workspace(workspace_dir) {
@@ -794,9 +838,10 @@ pub fn clean_workspace(workspace_dir: &Path, keep_shared_cache: bool) -> CleanRe
     }
 
     // Also sweep the external Blood v0.0.23+ cache when `workspace_dir` lives inside a git checkout.
-    let blood_cache = blood_cache_dir_for_workspace(workspace_dir);
-    if !cleaned_inline_blood_cache || blood_cache != workspace_dir.join(".blood_cache") {
-        clean_blood_cache_dir(&blood_cache, keep_shared_cache, &mut report);
+    for cache in blood_cache_dirs(workspace_dir) {
+        if !cleaned_inline_blood_cache || cache != workspace_dir.join(".blood_cache") {
+            clean_blood_cache_dir(&cache, keep_shared_cache, &mut report);
+        }
     }
 
     report
@@ -844,7 +889,15 @@ fn fnv1a_64_str(s: &str) -> u64 {
 /// Blood v0.0.24 rejects `BLOOD_CACHE_DIR` inside any git checkout, so workspaces inside a repo
 /// automatically map to a workspace-hashed directory in the cache of this account. The shared
 /// temporary directory is the last resort: other users could create that folder first.
+/// The cache of an earlier version keeps being used while it is the only one there.
 pub(crate) fn blood_cache_dir_for_workspace(workspace_dir: &Path) -> PathBuf {
+    let dirs = blood_cache_dirs(workspace_dir);
+    let existing = dirs.iter().find(|dir| dir.is_dir());
+    existing.unwrap_or(&dirs[0]).clone()
+}
+
+/// Every place where the cache of a workspace can be, the current one first.
+fn blood_cache_dirs(workspace_dir: &Path) -> Vec<PathBuf> {
     let abs = if workspace_dir.is_absolute() {
         workspace_dir.to_path_buf()
     } else {
@@ -855,11 +908,12 @@ pub(crate) fn blood_cache_dir_for_workspace(workspace_dir: &Path) -> PathBuf {
     let canonical = fs::canonicalize(&abs).unwrap_or(abs);
     if path_is_inside_git_checkout(&canonical) {
         let key = fnv1a_64_str(&canonical.to_string_lossy());
-        account_cache_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join(format!("koval_blood_cache_{key:016x}"))
+        let parent = account_cache_dir().unwrap_or_else(std::env::temp_dir);
+        ["koval", "redforge"]
+            .map(|name| parent.join(format!("{name}_blood_cache_{key:016x}")))
+            .into()
     } else {
-        canonical.join(".blood_cache")
+        vec![canonical.join(".blood_cache")]
     }
 }
 
@@ -1397,7 +1451,9 @@ mod tests {
         let temp = crate::sandbox::PrivateDir::new("compiler").unwrap();
         let mut cmd = compiler_command("sh");
         #[cfg(target_os = "linux")]
-        if crate::sandbox::resolve_exe_path("prlimit").is_some() {
+        if usable_prlimit().is_none() {
+            assert_eq!(cmd.get_program(), "sh");
+        } else {
             assert!(cmd.get_args().any(|a| a == "--data=4294967296"));
             assert!(cmd.get_args().any(|a| a == "--fsize=4294967296"));
             assert!(
@@ -1492,7 +1548,7 @@ mod tests {
         let tmp = crate::sandbox::PrivateDir::new("locks").unwrap();
         let root = tmp.path().join("busy");
         let guard = lock_workspace(&root).unwrap();
-        let _copy_in_a_starting_process = guard.file.try_clone().unwrap();
+        let _copy_in_a_starting_process = guard.files[0].try_clone().unwrap();
         let _other = lock_workspace(&tmp.path().join("other")).unwrap();
         let nested = root.join("evolve_1_0");
         let running = lock_workspace(&nested).unwrap();
@@ -1517,6 +1573,42 @@ mod tests {
         let absent = tmp.path().join(".koval_tmp");
         assert!(clean_workspace(&absent, false).warning.is_none());
         assert!(!absent.exists(), "cleaning must not create a workspace");
+
+        // Also under another name, whose cache is outside when it was in a Git checkout.
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        let gone = tmp.path().join("my_builds");
+        let cache = blood_cache_dir_for_workspace(&gone);
+        assert!(!cache.starts_with(tmp.path()), "{}", cache.display());
+        fs::create_dir_all(cache.join("ws")).unwrap();
+        assert!(clean_workspace(&gone, false).warning.is_none());
+        assert!(!cache.exists() && !gone.exists());
+
+        let caches = blood_cache_dirs(&gone);
+        fs::create_dir_all(caches[1].join("ws")).unwrap();
+        assert_eq!(blood_cache_dir_for_workspace(&gone), caches[1]);
+        fs::create_dir_all(caches[0].join("ws")).unwrap();
+        assert_eq!(blood_cache_dir_for_workspace(&gone), caches[0]);
+        clean_workspace(&gone, false);
+        assert!(caches.iter().all(|cache| !cache.exists()));
+    }
+
+    #[test]
+    fn clean_waits_for_a_run_of_an_earlier_version() {
+        let tmp = crate::sandbox::PrivateDir::new("old_locks").unwrap();
+        let root = tmp.path().join("builds");
+        let nested = root.join("evolve_1_0");
+        for dir in [&root, &nested] {
+            fs::create_dir_all(dir.join("baseline")).unwrap();
+            fs::write(dir.join(crate::legacy::WORKSPACE_MARKER), "").unwrap();
+            let old = fs::File::create(dir.join(crate::legacy::WORKSPACE_LOCK)).unwrap();
+            old.lock().unwrap();
+            assert!(clean_workspace(&root, false).warning.is_some());
+            assert!(dir.join("baseline").exists());
+            assert!(lock_workspace(dir).is_err());
+            old.unlock().unwrap();
+        }
+        assert!(clean_workspace(&root, false).warning.is_none());
+        assert!(!nested.exists() && !root.join("baseline").exists());
     }
 
     #[test]

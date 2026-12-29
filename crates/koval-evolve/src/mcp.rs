@@ -6,7 +6,9 @@ use crate::loop_engine::{LoopConfig, run_evolution_with_policy};
 use crate::memory::EvolutionaryMemory;
 use koval_core::adapters::adapter_for;
 use koval_core::arena::ArenaConfig;
-use koval_core::budget::{Budget, DEFAULT_LARGER_PCT, DEFAULT_MORE_MEMORY_PCT, Mark};
+use koval_core::budget::{
+    Budget, DEFAULT_LARGER_PCT, DEFAULT_MORE_MEMORY_PCT, Mark, mark_is_outside,
+};
 use koval_core::compiler::{ToolchainStatus, clean_workspace, compile_candidate_with_toolchain};
 use koval_core::contract::{Backend, CandidateProposal, Language, validate_candidate};
 use koval_core::corpus::{Corpus, CorpusConfig, CorpusProfile};
@@ -16,6 +18,7 @@ use koval_core::goal::{Goal, Request};
 use koval_core::hotspots::find_hotspots;
 use koval_core::installer;
 use koval_core::oracle::{BaselineOracle, ScoreWeights, sha256_hex};
+use koval_core::picture::PictureLimits;
 use koval_core::program::{Case, ProgramConfig, Tolerance, compare_programs};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -190,7 +193,7 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
         {
             "name": "koval_evaluate_candidate",
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false },
-            "description": "Compile a Rust, Blood, Zig, C, C++, Go, or Rattle candidate, verify bit-for-bit (ASan+UBSan or ReleaseSafe in strict mode), benchmark it, and persist results to SQLite memory.",
+            "description": "Compile a Rust, Blood, Zig, C, C++, Go, or Rattle candidate, verify bit-for-bit (the extra checks of strict mode depend on the language: ASan+UBSan for C and C++, ReleaseSafe for Zig, while Go relies on its own memory safety), benchmark it, and persist results to SQLite memory.",
             "inputSchema": {
                 "type": "object",
                 "required": ["baseline_path", "candidate_code", "language", "backend"],
@@ -304,7 +307,9 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
                     "outputs": { "type": "array", "items": { "type": "string" }, "description": "Files they write that have to be the same, relative to that folder" },
                     "startup_args": { "type": "array", "items": { "type": "string" }, "description": "Arguments of a run that only starts, for example --version" },
                     "tolerance": { "type": "number", "minimum": 0, "description": "Largest difference between numbers in text: absolute up to 1, relative above" },
-                    "byte_tolerance": { "type": "integer", "minimum": 0, "description": "Largest difference between bytes, for uncompressed pictures" },
+                    "byte_tolerance": { "type": "integer", "minimum": 0, "description": "Largest difference between bytes, for raw data" },
+                    "picture_max": { "type": "number", "minimum": 0, "maximum": 255, "description": "Largest difference between the colors of PNG, PPM and PGM pictures. With 0 only their compression may change" },
+                    "picture_average": { "type": "number", "minimum": 0, "maximum": 255, "description": "Largest average difference of the pictures. It needs picture_max" },
                     "rounds": { "type": "integer", "minimum": 1, "default": defaults::PROGRAM_ROUNDS },
                     "timeout_ms": { "type": "integer", "minimum": 250, "default": defaults::PROGRAM_TIMEOUT_MS }
                 }
@@ -349,7 +354,8 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
                     "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments of the program" },
                     "stdin_path": { "type": "string", "description": "File it gets as its standard input" },
                     "files_path": { "type": "string", "description": "Folder it needs. Every run starts in a new copy of it" },
-                    "timeout_ms": { "type": "integer", "minimum": 250, "default": defaults::PROGRAM_TIMEOUT_MS }
+                    "timeout_ms": { "type": "integer", "minimum": 250, "default": defaults::PROGRAM_TIMEOUT_MS, "description": "Longest the normal run may take" },
+                    "valgrind_timeout_ms": { "type": "integer", "minimum": 250, "default": defaults::VALGRIND_TIMEOUT_MS, "description": "Longest each of the two runs under Valgrind may take. The call does not return before they end" }
                 }
             }
         },
@@ -625,7 +631,9 @@ fn program_budget(args: &Value) -> Result<Value, String> {
     let save = args["save"] == true;
     let old = (!save).then(|| Mark::load(&mark)).transpose()?;
     let rounds = count(args, "rounds", defaults::PROGRAM_ROUNDS);
-    let mut now = Mark::take(&path("program_path"), &program_case(args), rounds)?;
+    let case = program_case(args);
+    mark_is_outside(&mark, &case)?;
+    let mut now = Mark::take(&path("program_path"), &case, rounds)?;
     let Some(old) = old else {
         now.save(&mark, args["restart"] == true)?;
         return Ok(json!({ "saved": now }));
@@ -649,6 +657,13 @@ fn compare_two_programs(args: &Value) -> Result<Value, String> {
     require_unsandboxed(args)?;
     let path = |key: &str| PathBuf::from(args[key].as_str().unwrap_or_default());
     let bytes = args["byte_tolerance"].as_u64().map(u8::try_from);
+    let average = args["picture_average"].as_f64();
+    let pictures = args["picture_max"]
+        .as_f64()
+        .map(|largest| PictureLimits { largest, average });
+    if average.is_some() && pictures.is_none() {
+        return Err("picture_average needs picture_max".into());
+    }
     let report = compare_programs(
         &ProgramConfig {
             before: path("before_path"),
@@ -660,6 +675,7 @@ fn compare_two_programs(args: &Value) -> Result<Value, String> {
                 bytes: bytes
                     .transpose()
                     .map_err(|_| "byte_tolerance goes up to 255")?,
+                pictures,
             },
             rounds: count(args, "rounds", defaults::PROGRAM_ROUNDS),
             weights: score_weights(args)?,
@@ -803,6 +819,9 @@ fn dispatch_tool(
                 &program,
                 &program_case(args),
                 count(args, "top", 10),
+                args["valgrind_timeout_ms"]
+                    .as_u64()
+                    .unwrap_or(defaults::VALGRIND_TIMEOUT_MS),
                 |_| {},
             )?;
             json!({ "summary": report.summary(), "report": report })
@@ -1240,7 +1259,7 @@ fn dispatch_tool(
                 state.cache_hits += 1;
                 true
             } else {
-                let corpus = Corpus::generate(&corpus_cfg)?;
+                let corpus = Corpus::for_search(&corpus_cfg)?;
                 let base_dir = ws.join(format!(
                     "baseline_{}_{}_{mode}",
                     std::process::id(),

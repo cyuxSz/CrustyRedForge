@@ -95,7 +95,7 @@ cargo run --release -p koval-cli -- ingest-reviews --file pr_reviews.json --targ
 
 # Limpiador interno (incluye Blood v1/ws), servidor MCP (12 herramientas) e interfaz GPU (egui)
 cargo run --release -p koval-cli -- clean --workdir .koval_tmp --keep-shared-cache
-cargo run --release -p koval-cli -- mcp --db koval_memory.db
+cargo run --release -p koval-cli -- mcp
 cargo run --release -p koval-ui
 ```
 

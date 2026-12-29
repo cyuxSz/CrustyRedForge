@@ -7,6 +7,9 @@ const OLD_DB: &str = "redforge_memory.db";
 /// Mark that earlier versions left in the folders they may clean.
 pub(crate) const WORKSPACE_MARKER: &str = ".redforge-workspace";
 
+/// Held by an earlier version while it uses the folder.
+pub(crate) const WORKSPACE_LOCK: &str = ".redforge.lock";
+
 /// Value of `KOVAL_<name>`, else of `REDFORGE_<name>`. An empty value counts as not set.
 pub fn env_var(name: &str) -> Option<String> {
     first_set(name, |key| std::env::var(key).ok())

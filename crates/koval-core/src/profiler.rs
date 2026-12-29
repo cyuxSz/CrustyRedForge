@@ -594,15 +594,17 @@ fn quote_argument(arg: &str) -> String {
 }
 
 /// Peak memory in KB of one run of a program of the user, if it ends with `exit_code`, and what it
-/// printed where that can be known.
+/// printed.
 pub(crate) fn measure_program_peak_kb(
     program: &Invocation,
     dir: &Path,
     exit_code: i32,
-) -> Option<(u64, Option<Vec<u8>>)> {
+) -> Option<(u64, Vec<u8>)> {
     let timeout_ms = program.timeout_ms.max(250);
     if cfg!(windows) {
         let empty = TempInputFile::create(b"")?;
+        let kept = crate::sandbox::PrivateDir::new("koval_peak").ok()?;
+        let printed = kept.path().join("stdout");
         let input = program.stdin.unwrap_or(&empty.path);
         let line: Vec<String> = program.args.iter().map(|a| quote_argument(a)).collect();
         let names: Vec<&str> = program.env.iter().map(|(key, _)| key.as_str()).collect();
@@ -610,9 +612,11 @@ pub(crate) fn measure_program_peak_kb(
         cmd.envs(program.env.iter().map(|(key, value)| (key, value)))
             .env("KOVAL_PEAK_ARGS", line.join(" "))
             .env("KOVAL_PEAK_DIR", dir)
+            .env("KOVAL_PEAK_STDOUT", &printed)
             .env("KOVAL_PEAK_EXIT", exit_code.to_string())
             .env("KOVAL_PEAK_KEEP", names.join(";"));
-        return peak_from_script(cmd, timeout_ms).map(|kb| (kb, None));
+        let kb = peak_from_script(cmd, timeout_ms)?;
+        return fs::read(&printed).ok().map(|stdout| (kb, stdout));
     }
     let time = Path::new("/usr/bin/time");
     if !time.exists() {
@@ -625,10 +629,13 @@ pub(crate) fn measure_program_peak_kb(
         .arg(program.program)
         .args(program.args);
     program.prepare(&mut cmd, dir);
-    let limits = Limits::with_timeout(timeout_ms);
+    let limits = Limits {
+        end_leftovers: true,
+        ..Limits::with_timeout(timeout_ms)
+    };
     let out = run_supervised(cmd, program.input().ok()?, true, &limits).ok()?;
     let [rss, ..] = parse_time_report(&out.stderr, &tag)?;
-    (rss > 0 && out.status.code() == Some(exit_code)).then_some((rss, Some(out.stdout)))
+    (rss > 0 && out.status.code() == Some(exit_code)).then_some((rss, out.stdout))
 }
 
 /// Whether the peak memory of a short program can really be measured here. Tried once.

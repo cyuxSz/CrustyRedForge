@@ -26,6 +26,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 ureq = { version = "2.12", features = ["json"] }
 clap = { version = "4.5", features = ["derive"] }
 ctrlc = "3.4"
+png = "0.18"
 eframe = "0.31"
 egui = "0.31"
 

@@ -20,7 +20,7 @@ const MIN_ROUNDS: usize = 6;
 pub struct Mark {
     /// System and processor. Marks of another one cannot be compared.
     pub platform: String,
-    /// Fingerprint of the arguments, the input, the files and the names of the outputs.
+    /// Fingerprint of the arguments, the input, the files, the passed variables and the names of the outputs.
     pub case_sha256: String,
     pub exit_code: i32,
     pub binary_bytes: u64,
@@ -60,21 +60,23 @@ pub struct BudgetReport {
     pub exceeded: Vec<String>,
 }
 
-/// Path and fingerprint of every file of a folder, in an order that never changes.
+/// Path of every folder and file, with the fingerprint of each file, in an order that never changes.
 fn folder_fingerprints(
     dir: &Path,
-    name: &str,
+    name: &Path,
     found: &mut Vec<String>,
 ) -> Result<(), std::io::Error> {
     let mut entries = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(std::fs::DirEntry::file_name);
     for entry in entries {
-        let name = format!("{name}/{}", entry.file_name().to_string_lossy());
+        let name = name.join(entry.file_name());
+        // Written with `{:?}`, two names that are not valid text stay different.
         if entry.file_type()?.is_dir() {
+            found.push(format!("{name:?} folder"));
             folder_fingerprints(&entry.path(), &name, found)?;
         } else {
             found.push(format!(
-                "{name} {}",
+                "{name:?} {}",
                 sha256_hex(&std::fs::read(entry.path())?)
             ));
         }
@@ -87,16 +89,59 @@ fn fingerprint(case: &Prepared) -> Result<String, String> {
     let input = input.map_err(|e| format!("reading the input: {e}"))?;
     let mut files = Vec::new();
     if let Some(dir) = &case.files {
-        folder_fingerprints(dir, "", &mut files).map_err(|e| format!("reading the files: {e}"))?;
+        folder_fingerprints(dir, Path::new(""), &mut files)
+            .map_err(|e| format!("reading the files: {e}"))?;
     }
-    let outputs: Vec<_> = case.case.outputs.iter().map(|p| p.display()).collect();
+    // Only what the user passes: the rest depends on the machine. The mark never shows a value.
+    let mut env: Vec<_> = case
+        .env
+        .iter()
+        .filter(|(name, _)| case.case.pass_env.contains(name))
+        .map(|(name, value)| (name, sha256_hex(value.as_encoded_bytes())))
+        .collect();
+    env.sort();
     let text = format!(
-        "{:?} {:?} {:?} {files:?}",
+        "{:?} {:?} {:?} {files:?} {env:?}",
         case.case.args,
-        outputs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        case.case.outputs,
         input.as_deref().map(sha256_hex)
     );
     Ok(sha256_hex(text.as_bytes()))
+}
+
+/// Writes next to `path` and then takes its place, so a full disk cannot cost the old file.
+fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
+    // A link stays a link: what changes is the file it names.
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let pending = path.with_file_name(name);
+    std::fs::write(&pending, text)
+        .and_then(|()| std::fs::rename(&pending, &path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&pending);
+        })
+}
+
+/// Fails when the mark is in the folder that every run copies: saving it would change the case.
+pub fn mark_is_outside(mark: &Path, case: &Case) -> Result<(), String> {
+    let Some(files) = &case.files else {
+        return Ok(());
+    };
+    let folder = match mark.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => Path::new("."),
+    };
+    let real = |dir: &Path| {
+        std::fs::canonicalize(dir).map_err(|e| format!("opening {}: {e}", dir.display()))
+    };
+    if real(folder)?.starts_with(real(files)?) {
+        return Err(format!(
+            "the mark {} is inside the folder of files, which is part of what it measures; keep it somewhere else",
+            mark.display()
+        ));
+    }
+    Ok(())
 }
 
 impl Mark {
@@ -145,13 +190,16 @@ impl Mark {
         // A mistyped path must not cost somebody a file.
         if path.exists() {
             let mut old = Self::load(path).map_err(|e| format!("it was not replaced: {e}"))?;
-            let first = old.first.take().unwrap_or_else(|| Box::new(old));
+            let old_memory = old.peak_memory_kb;
+            let mut first = old.first.take().unwrap_or_else(|| Box::new(old));
+            // Growth counts from the first mark that could measure memory.
+            first.peak_memory_kb = first.peak_memory_kb.or(old_memory).or(self.peak_memory_kb);
             let same = (&first.platform, &first.case_sha256, first.exit_code)
                 == (&self.platform, &self.case_sha256, self.exit_code);
             self.first = (same && !restart).then_some(first);
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(path, json + "\n")
+        replace_file(path, &(json + "\n"))
             .map_err(|e| format!("writing the mark {}: {e}", path.display()))
     }
 
@@ -169,7 +217,10 @@ impl Mark {
             ));
         }
         if self.case_sha256 != now.case_sha256 {
-            return Err("the mark was taken with other arguments, input, files or outputs".into());
+            return Err(
+                "the mark was taken with other arguments, input, files, variables or outputs"
+                    .into(),
+            );
         }
         if self.exit_code != now.exit_code {
             return Err(format!(
@@ -177,9 +228,15 @@ impl Mark {
                 now.exit_code, self.exit_code
             ));
         }
-        let damaged = |peak: &Spread| peak.low > peak.median || peak.median > peak.high;
-        if self.peak_memory_kb.as_ref().is_some_and(damaged) {
-            return Err("the mark is damaged: its memory is not in order".into());
+        for mark in std::iter::once(self).chain(self.first.as_deref()) {
+            let peak = mark.peak_memory_kb;
+            if peak.is_some_and(|peak| peak.low > peak.median || peak.median > peak.high) {
+                return Err("the mark is damaged: its memory is not in order".into());
+            }
+            let time = mark.time_ms;
+            if time.low > time.median || time.median > time.high {
+                return Err("the mark is damaged: its time is not in order".into());
+            }
         }
         match (&self.peak_memory_kb, &now.peak_memory_kb) {
             (Some(_), None) => return Err("memory cannot be measured here any more".into()),
@@ -379,6 +436,37 @@ mod tests {
     }
 
     #[test]
+    fn memory_counts_from_the_first_mark_that_has_it() {
+        let dir = crate::sandbox::PrivateDir::new("koval_budget").unwrap();
+        let path = dir.path().join("mark.json");
+        let at = |kb: u64| mark(1000, [kb; 3], [10.0; 3]);
+        let mut without = at(1);
+        without.peak_memory_kb = None;
+        without.save(&path, false).unwrap();
+        at(10_000).save(&path, false).unwrap();
+        at(10_400).save(&path, false).unwrap();
+        let old = Mark::load(&path).unwrap();
+        let report = old.check(at(10_800), &Budget::default()).unwrap();
+        assert!(report.exceeded.len() == 1 && report.exceeded[0].contains("since the first mark"));
+        // Nothing is left next to the mark.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn names_that_are_not_text_stay_different() {
+        use std::os::unix::ffi::OsStrExt;
+        let print = |name: &[u8]| {
+            let dir = crate::sandbox::PrivateDir::new("koval_budget").unwrap();
+            std::fs::write(dir.path().join(std::ffi::OsStr::from_bytes(name)), "x").unwrap();
+            let mut found = Vec::new();
+            folder_fingerprints(dir.path(), Path::new(""), &mut found).unwrap();
+            found
+        };
+        assert_ne!(print(b"a\xfe"), print(b"a\xfd"));
+    }
+
+    #[test]
     fn a_mark_notices_other_files_and_never_replaces_something_else() {
         let dir = crate::sandbox::PrivateDir::new("koval_budget").unwrap();
         let files = dir.path().join("files");
@@ -395,6 +483,21 @@ mod tests {
         let first = print("one");
         assert_ne!(first, print("two"));
         assert_eq!(first, print("one"));
+        std::fs::create_dir(files.join("empty")).unwrap();
+        assert_ne!(first, print("one"), "an empty folder also counts");
+        std::fs::remove_dir(files.join("empty")).unwrap();
+        let mut passes = case.clone();
+        passes.pass_env = vec!["PATH".into()];
+        let mut passes = passes.prepare().unwrap();
+        let with_path = fingerprint(&passes).unwrap();
+        assert_ne!(first, with_path);
+        let path = passes.env.iter_mut().find(|(name, _)| name == "PATH");
+        path.unwrap().1 = "other".into();
+        assert_ne!(with_path, fingerprint(&passes).unwrap());
+
+        assert!(mark_is_outside(&files.join("mark.json"), &case).is_err());
+        assert!(mark_is_outside(&files.join("sub/mark.json"), &case).is_err());
+        assert!(mark_is_outside(&dir.path().join("mark.json"), &case).is_ok());
 
         let mut new = mark(1, [1; 3], [1.0; 3]);
         let path = dir.path().join("mark.json");
@@ -425,6 +528,12 @@ mod tests {
         let mut damaged = old.clone();
         damaged.peak_memory_kb.as_mut().unwrap().low = 9999;
         assert!(damaged.check(old.clone(), &budget).is_err());
+        let mut unordered = old.clone();
+        unordered.time_ms.low = 9999.0;
+        assert!(unordered.check(old.clone(), &budget).is_err());
+        let mut inside = old.clone();
+        inside.first = Some(Box::new(unordered));
+        assert!(inside.check(old.clone(), &budget).is_err());
         let wrong = Budget {
             larger: f64::NAN,
             ..budget

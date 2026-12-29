@@ -286,16 +286,33 @@ fn staging_parent(home: &Path, method: Method) -> PathBuf {
     }
 }
 
+/// Creates something under a name nobody uses. An interrupted setup can leave its own behind, and
+/// a later process can get the same id.
+fn create_unused(
+    parent: &Path,
+    prefix: &str,
+    create: impl Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
+    let mut attempt = 0u32;
+    loop {
+        let path = parent.join(format!("{prefix}-{}-{attempt}", std::process::id()));
+        match create(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 1000 => {
+                attempt += 1;
+            }
+            result => return result.map(|()| path),
+        }
+    }
+}
+
 /// Downloads, verifies and installs. The file is not run or unpacked before its digest matches.
 pub fn install(plan: &Plan) -> Result<(), String> {
     let parent = staging_parent(&plan.home, plan.toolchain.method);
     fs::create_dir_all(&parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
-    let work = parent.join(format!(
-        ".setup-{}-{}",
-        plan.toolchain.id,
-        std::process::id()
-    ));
-    fs::create_dir(&work).map_err(|e| format!("creating {}: {e}", work.display()))?;
+    let work = create_unused(&parent, &format!(".setup-{}", plan.toolchain.id), |path| {
+        fs::create_dir(path)
+    })
+    .map_err(|e| format!("creating a work directory in {}: {e}", parent.display()))?;
     let result = install_from(plan, &work);
     // A failed rollback can leave the only copy of the old installation here.
     if result.is_ok() || matches!(work.join("previous").try_exists(), Ok(false)) {
@@ -402,7 +419,7 @@ fn install_archive(
         }
         Ok(_) => {
             if matches_release(staged, target).map_err(|e| e.to_string())? {
-                return link(&target.join(bin), bin_dir, work);
+                return link(&target.join(bin), bin_dir);
             }
             fs::rename(target, &previous).map_err(|e| e.to_string())?;
             true
@@ -413,7 +430,7 @@ fn install_archive(
     let result = fs::rename(staged, target)
         .map_err(|e| format!("moving into {}: {e}", target.display()))
         .and_then(|()| {
-            link(&target.join(bin), bin_dir, work).inspect_err(|_| {
+            link(&target.join(bin), bin_dir).inspect_err(|_| {
                 let _ = fs::rename(target, staged);
             })
         });
@@ -431,7 +448,7 @@ fn install_archive(
 
 /// Links `program` from `bin_dir`, replacing an older link but never a real file.
 #[cfg(unix)]
-fn link(program: &Path, bin_dir: &Path, work: &Path) -> Result<(), String> {
+fn link(program: &Path, bin_dir: &Path) -> Result<(), String> {
     let name = program.file_name().ok_or("program without a name")?;
     let at = bin_dir.join(name);
     fs::create_dir_all(bin_dir).map_err(|e| e.to_string())?;
@@ -440,20 +457,53 @@ fn link(program: &Path, bin_dir: &Path, work: &Path) -> Result<(), String> {
     {
         return Err(format!("{} exists and is not a link", at.display()));
     }
-    let pending = work.join("pending-link");
-    std::os::unix::fs::symlink(program, &pending)
-        .and_then(|()| fs::rename(&pending, &at))
-        .map_err(|e| format!("linking {}: {e}", at.display()))
+    // Beside its destination, because `bin_dir` can be in another filesystem.
+    create_unused(bin_dir, ".koval-link", |path| {
+        std::os::unix::fs::symlink(program, path)
+    })
+    .and_then(|pending| {
+        fs::rename(&pending, &at).inspect_err(|_| {
+            let _ = fs::remove_file(&pending);
+        })
+    })
+    .map_err(|e| format!("linking {}: {e}", at.display()))
 }
 
 #[cfg(not(unix))]
-fn link(_: &Path, _: &Path, _: &Path) -> Result<(), String> {
+fn link(_: &Path, _: &Path) -> Result<(), String> {
     Err("only supported on Linux".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leftovers_of_an_interrupted_setup_do_not_block_the_next_one() {
+        let tmp = crate::sandbox::PrivateDir::new("setup").unwrap();
+        let make = || create_unused(tmp.path(), ".setup-zig", |p| fs::create_dir(p)).unwrap();
+        let (first, second) = (make(), make());
+        assert_ne!(first, second);
+        assert!(first.is_dir() && second.is_dir());
+        let missing = tmp.path().join("missing");
+        assert!(create_unused(&missing, "x", |p| fs::create_dir(p)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_made_beside_their_destination() {
+        let tmp = crate::sandbox::PrivateDir::new("link").unwrap();
+        let (old, new) = (tmp.path().join("old/zig"), tmp.path().join("new/zig"));
+        let bin = tmp.path().join("bin");
+        link(&old, &bin).unwrap();
+        link(&new, &bin).unwrap();
+        assert_eq!(fs::read_link(bin.join("zig")).unwrap(), new);
+        assert_eq!(fs::read_dir(&bin).unwrap().count(), 1);
+
+        // A name too long to be linked makes the rename fail after the pending link exists.
+        assert!(link(&tmp.path().join("z".repeat(300)), &bin).is_err());
+        assert_eq!(fs::read_dir(&bin).unwrap().count(), 1);
+    }
 
     #[test]
     fn every_download_is_https_and_pinned_by_a_full_digest() {

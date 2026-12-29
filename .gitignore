@@ -4,6 +4,9 @@
 /.koval_tmp
 /.koval_eval_tmp
 /.koval_mcp_tmp
+/.redforge_tmp
+/.redforge_eval_tmp
+/.redforge_mcp_tmp
 /*.db
 /*.db-journal
 /*.db-wal
@@ -11,5 +14,6 @@
 *.fprof
 .blood/
 koval_report.json
+redforge_report.json
 exported_champion.*
 .DS_Store

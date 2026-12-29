@@ -18,6 +18,8 @@ struct Lexed<'a> {
     /// Lines that hold code, not only blanks or comments.
     code_lines: usize,
     longest_line: usize,
+    /// A `/` that only a full parser can tell between a division and a regular expression.
+    ambiguous_slash: bool,
 }
 
 fn is_ident(b: u8) -> bool {
@@ -25,8 +27,13 @@ fn is_ident(b: u8) -> bool {
 }
 
 /// A `/` starts a regular expression where a value is expected, and divides after one.
-fn regex_can_start(prev: Option<&Tok<'_>>) -> bool {
-    match prev {
+fn regex_can_start(toks: &[Tok<'_>]) -> bool {
+    use Tok::Punct;
+    match toks.last() {
+        // `a.return` is a property and `1.` a number, but `...` expects a value.
+        _ if matches!(toks, [.., Punct(b'.'), Punct(b'.'), Punct(b'.')]) => true,
+        Some(Punct(b'.')) => false,
+        Some(Tok::Ident(_)) if is_property(toks) => false,
         None => true,
         Some(Tok::Literal) => false,
         Some(Tok::Punct(p)) => !matches!(p, b')' | b']' | b'}'),
@@ -36,7 +43,10 @@ fn regex_can_start(prev: Option<&Tok<'_>>) -> bool {
                 | "typeof"
                 | "case"
                 | "in"
-                | "of"
+                | "default"
+                | "extends"
+                | "break"
+                | "continue"
                 | "delete"
                 | "void"
                 | "throw"
@@ -47,6 +57,23 @@ fn regex_can_start(prev: Option<&Tok<'_>>) -> bool {
                 | "yield"
                 | "await"
         ),
+    }
+}
+
+/// Whether the last word follows a dot, as in `a.of`. In `...of` it is a value.
+fn is_property(toks: &[Tok<'_>]) -> bool {
+    use Tok::Punct;
+    matches!(toks, [.., Punct(b'.' | b'#'), _])
+        && !matches!(toks, [.., Punct(b'.'), Punct(b'.'), Punct(b'.'), _])
+}
+
+/// `of` is also a valid name, `}` closes blocks and objects, and `++` goes before or after a value.
+fn slash_is_ambiguous(toks: &[Tok<'_>]) -> bool {
+    use Tok::Punct;
+    match toks {
+        [.., Tok::Ident("of")] => !is_property(toks),
+        [.., Punct(b'}')] | [.., Punct(b'+'), Punct(b'+')] | [.., Punct(b'-'), Punct(b'-')] => true,
+        _ => false,
     }
 }
 
@@ -96,6 +123,7 @@ fn lex(src: &str) -> Lexed<'_> {
     let mut templates: Vec<usize> = Vec::new();
     let mut control_parens = Vec::new();
     let mut after_condition = false;
+    let mut ambiguous_slash = false;
     let mut i = 0usize;
     while i < n {
         let b = bytes[i];
@@ -116,7 +144,8 @@ fn lex(src: &str) -> Lexed<'_> {
                 i = src[i + 2..].find("*/").map_or(n, |e| i + 2 + e + 2);
                 continue;
             }
-            b'/' if after_condition || regex_can_start(toks.last()) => {
+            b'/' if after_condition || regex_can_start(&toks) => {
+                ambiguous_slash |= slash_is_ambiguous(&toks);
                 i = regex_end(bytes, i);
                 Tok::Literal
             }
@@ -163,6 +192,7 @@ fn lex(src: &str) -> Lexed<'_> {
                         _ => {}
                     }
                 }
+                ambiguous_slash |= b == b'/' && slash_is_ambiguous(&toks);
                 i += 1;
                 Tok::Punct(b)
             }
@@ -200,6 +230,7 @@ fn lex(src: &str) -> Lexed<'_> {
         toks,
         code_lines,
         longest_line,
+        ambiguous_slash,
     }
 }
 
@@ -250,7 +281,25 @@ const BANNED_GLOBALS: [&str; 41] = [
 
 /// Rejects kernels that are not pure, single-file, synchronous functions.
 pub(crate) fn check_js_source(src: &str) -> Result<(), String> {
-    let toks = lex(src).toks;
+    // JavaScript also ends a line, and with it a comment, at these.
+    let other_line_end = ['\u{2028}', '\u{2029}'];
+    if src.contains(other_line_end) || src.replace("\r\n", "\n").contains('\r') {
+        return Err("lines must end in LF or CRLF".into());
+    }
+    if src.starts_with("#!") {
+        return Err("a kernel is not a script: remove the `#!` line".into());
+    }
+    let Lexed {
+        toks,
+        ambiguous_slash,
+        ..
+    } = lex(src);
+    if ambiguous_slash {
+        return Err(
+            "a `/` right after `of`, `}`, `++` or `--` can be read in two ways: add parentheses"
+                .into(),
+        );
+    }
     let mut has_default_export = false;
     for (i, tok) in toks.iter().enumerate() {
         let prev = i.checked_sub(1).map(|p| toks[p]);
@@ -393,6 +442,8 @@ mod tests {
             "const RE = /[\"'`/]process/g;\nexport default (s) => s.replace(RE, '');",
             "// fetch the window\nexport default function f(o) { return `${o.self} process ${o.a ? `${o.b}` : ''}`; }",
             "export default function f(a) { return { window: a.location, date: a / 2 / 3 }; }",
+            "export default function f(a) { if ((a)) /x if()/.test(a);\r\n return a.of / 2; }",
+            "export default (s) => [.../process/.exec(s) ?? []];",
         ] {
             assert_eq!(check_js_source(ok), Ok(()), "{ok}");
         }
@@ -402,6 +453,15 @@ mod tests {
             "export default function f() { return process.env; }",
             "export default (s) => (s) / process.x / 2;",
             "export default (s) => s.if() / process.x / 2;",
+            "export default function f(of, a) {\n  if (of / a) /x if()/.test(\"\");\n  return process.pid / 1;\n}",
+            "export default (s) => s.return / process.x / 2;",
+            "export default (s) => s++ / process.x / 2;",
+            "export default () => 1./process.x/2;",
+            "export default (s) => { {} /'/.test(process.x + ''); };",
+            "export default /'/.test(process.x + '');",
+            "export default () => 1; // \u{2028} process.exit();",
+            "export default () => 1; // \r process.exit();",
+            "#!`\nprocess.exit(); export default () => 1; // `",
             "class A { #if() { return 1; } f() { return this.#if() / process.x / 2; } } export default () => 1;",
             "export default function f() { return globalThis['process']; }",
             "export default function f() { return `${process.env.HOME}`; }",

@@ -16,7 +16,15 @@ fn main() {
     if args.first().is_some_and(|arg| arg == "evaluate") && !asks("--json") {
         args.insert(1, "--json".into());
     }
-    match Command::new(&program).args(args).status() {
+    let mut command = Command::new(&program);
+    command.args(args);
+    // Taking its place keeps the process that a script may signal.
+    #[cfg(unix)]
+    let started = Err(std::os::unix::process::CommandExt::exec(&mut command));
+    #[cfg(not(unix))]
+    let started = command.status();
+    let started: std::io::Result<std::process::ExitStatus> = started;
+    match started {
         Ok(status) => exit(status.code().unwrap_or(1)),
         Err(e) => {
             eprintln!("cannot start {}: {e}", program.display());

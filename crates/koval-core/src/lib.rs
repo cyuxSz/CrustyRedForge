@@ -15,6 +15,7 @@ pub mod hotspots;
 pub mod installer;
 pub mod legacy;
 pub mod oracle;
+pub mod picture;
 pub mod profiler;
 pub mod program;
 pub mod proposer;

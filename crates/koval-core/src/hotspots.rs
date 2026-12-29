@@ -14,8 +14,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Valgrind runs programs tens of times slower.
-const SLOWDOWN: u64 = 50;
 const NO_SYMBOLS: &str = "the program has no symbols; build it without `strip`";
 
 /// One function and what it costs by itself, without the functions it calls.
@@ -49,13 +47,24 @@ pub struct HotspotReport {
     pub missing: Vec<String>,
 }
 
+/// What tells two functions with the same name apart: the name and where it is.
+type Function = (String, String);
+
 impl Costs {
-    fn new(by_name: HashMap<String, u64>, total: u64, top: usize) -> Self {
-        let mut spots: Vec<Spot> = by_name
+    fn new(mut by_function: HashMap<Function, u64>, total: u64, top: usize) -> Self {
+        by_function.retain(|_, amount| *amount > 0);
+        let mut same_name: HashMap<String, usize> = HashMap::new();
+        for (name, _) in by_function.keys() {
+            *same_name.entry(name.clone()).or_default() += 1;
+        }
+        let mut spots: Vec<Spot> = by_function
             .into_iter()
-            .filter(|(_, amount)| *amount > 0)
-            .map(|(name, amount)| Spot {
-                name,
+            .map(|((name, place), amount)| Spot {
+                name: if same_name[&name] > 1 {
+                    format!("{name} ({place})")
+                } else {
+                    name
+                },
                 amount,
                 percent: 100.0 * amount as f64 / total.max(1) as f64,
             })
@@ -79,6 +88,15 @@ impl Costs {
     }
 }
 
+/// A file, or the program or library when the file is not known.
+fn place_of(file: &str, object: &str) -> String {
+    if matches!(file, "" | "???") {
+        object.into()
+    } else {
+        file.into()
+    }
+}
+
 /// `(12) name` the first time and `(12)` from then on.
 fn callgrind_name(names: &mut HashMap<String, String>, text: &str) -> String {
     let Some((id, name)) = text.strip_prefix('(').and_then(|t| t.split_once(')')) else {
@@ -93,21 +111,38 @@ fn callgrind_name(names: &mut HashMap<String, String>, text: &str) -> String {
 
 /// Instructions of each function by itself, from the file Callgrind writes.
 fn parse_callgrind(text: &str, top: usize) -> Costs {
-    let mut names = HashMap::new();
-    let mut costs: HashMap<String, u64> = HashMap::new();
-    let mut current = String::new();
+    // Functions, files and objects are numbered apart.
+    let (mut names, mut files, mut objects) = (HashMap::new(), HashMap::new(), HashMap::new());
+    let (mut file, mut object) = (String::new(), String::new());
+    let mut costs: HashMap<Function, u64> = HashMap::new();
+    let mut current = Function::default();
     let mut total = 0;
     let mut is_call = false;
     for line in text.lines() {
         if let Some(name) = line.strip_prefix("fn=") {
             let name = callgrind_name(&mut names, name);
             // Each depth of a recursive function has its own number.
-            current = match name.rsplit_once('\'') {
+            let name = match name.rsplit_once('\'') {
                 Some((base, depth)) if depth.parse::<u32>().is_ok() => base.into(),
                 _ => name,
             };
+            current = (name, place_of(&file, &object));
+        } else if let Some(name) = ["fl=", "fi=", "fe="]
+            .iter()
+            .find_map(|key| line.strip_prefix(key))
+        {
+            file = callgrind_name(&mut files, name);
+        } else if let Some(name) = line.strip_prefix("ob=") {
+            object = callgrind_name(&mut objects, name);
         } else if let Some(name) = line.strip_prefix("cfn=") {
             callgrind_name(&mut names, name);
+        } else if let Some(name) = ["cfi=", "cfl="]
+            .iter()
+            .find_map(|key| line.strip_prefix(key))
+        {
+            callgrind_name(&mut files, name);
+        } else if let Some(name) = line.strip_prefix("cob=") {
+            callgrind_name(&mut objects, name);
         } else if line.starts_with("calls=") {
             // The next line is the cost of the call, which belongs to the other function.
             is_call = true;
@@ -127,11 +162,16 @@ fn parse_callgrind(text: &str, top: usize) -> Costs {
 
 /// Functions that only pass a request for memory on. Who asked is further up.
 fn only_allocates(name: &str) -> bool {
-    [
-        "malloc",
-        "calloc",
-        "realloc",
-        "memalign",
+    matches!(
+        name,
+        "malloc"
+            | "calloc"
+            | "realloc"
+            | "reallocarray"
+            | "memalign"
+            | "aligned_alloc"
+            | "posix_memalign"
+    ) || [
         "operator new",
         "alloc::",
         "<alloc::",
@@ -164,20 +204,24 @@ fn parse_dhat(text: &str, top: usize) -> Result<Costs, String> {
     }
     let dhat: Dhat = serde_json::from_str(text).map_err(|e| format!("unreadable report: {e}"))?;
     let name = |frame: &usize| {
-        // `0x1234: name (file.rs:10)`
+        // `0x1234: name (file.rs:10)`, or `(in library)` without the file.
         let text = dhat.ftbl.get(*frame)?;
         let text = text
             .split_once(": ")
             .map_or(text.as_str(), |(_, name)| name);
-        Some(text.rsplit_once(" (").map_or(text, |(name, _)| name))
+        let (name, place) = text.rsplit_once(" (").unwrap_or((text, ""));
+        let place = place.trim_end_matches(')');
+        let place = place.rsplit_once(':').map_or(place, |(file, _)| file);
+        Some((name, place.strip_prefix("in ").unwrap_or(place)))
     };
-    let mut costs: HashMap<String, u64> = HashMap::new();
+    let mut costs: HashMap<Function, u64> = HashMap::new();
     let mut total = 0;
     for point in &dhat.pps {
         let mut frames = point.fs.iter().filter_map(name);
         let first = frames.clone().next();
-        let who = frames.find(|name| !only_allocates(name)).or(first);
-        *costs.entry(who.unwrap_or("unknown").into()).or_default() += point.gb;
+        let who = frames.find(|(name, _)| !only_allocates(name)).or(first);
+        let (name, place) = who.unwrap_or(("unknown", ""));
+        *costs.entry((name.into(), place.into())).or_default() += point.gb;
         total += point.gb;
     }
     Ok(Costs::new(costs, total, top))
@@ -202,19 +246,23 @@ fn parse_nm(text: &str, file_bytes: u64, top: usize) -> Costs {
         }
     }
     symbols.sort_unstable();
-    let mut costs: HashMap<String, u64> = HashMap::new();
+    let mut costs: HashMap<Function, u64> = HashMap::new();
     let (mut named, mut end) = (0, 0);
     for (from, to, name) in symbols {
         // Two names can share a part, which only counts once.
         let size = to.saturating_sub(from.max(end));
         end = end.max(to);
-        *costs.entry(name.into()).or_default() += size;
+        let function = (name.into(), format!("at 0x{from:x}"));
+        *costs.entry(function).or_default() += size;
         named += size;
     }
     if named > 0 {
         let rest = file_bytes.saturating_sub(named);
         costs.insert(
-            "(not in any symbol: debug data, tables, constants)".into(),
+            (
+                "(not in any symbol: debug data, tables, constants)".into(),
+                String::new(),
+            ),
             rest,
         );
     }
@@ -226,20 +274,22 @@ struct Tool<'a> {
     program: Invocation<'a>,
     valgrind: PathBuf,
     exit_code: i32,
+    timeout_ms: u64,
 }
 
 impl Tool<'_> {
-    /// Runs the program under one tool of Valgrind and returns the costs of its largest process: a
-    /// program that divides itself leaves a report for each.
+    /// Runs the program and those it starts under one tool of Valgrind. Each process leaves a
+    /// report: returns the costs of the largest and how many others there were.
     fn run(
         &self,
         tool: &str,
         parse: impl Fn(&str) -> Result<Costs, String>,
-    ) -> Result<Costs, String> {
+    ) -> Result<(Costs, usize), String> {
         let out = PrivateDir::new("koval_hotspots").map_err(|e| e.to_string())?;
         let dir = fresh_folder(self.case.files.as_deref())?;
         let mut cmd = Command::new(&self.valgrind);
         cmd.arg(format!("--tool={tool}"))
+            .arg("--trace-children=yes")
             .arg(format!("--{tool}-out-file={}/%p", out.path().display()));
         if tool == "callgrind" {
             // The reader expects one position in each line.
@@ -249,21 +299,24 @@ impl Tool<'_> {
         self.program.prepare(&mut cmd, dir.path());
         let limits = Limits {
             end_leftovers: true,
-            ..Limits::with_timeout(self.program.timeout_ms.saturating_mul(SLOWDOWN))
+            ..Limits::with_timeout(self.timeout_ms)
         };
         let run = run_supervised(cmd, self.program.input()?, false, &limits)?;
         if run.status.code() != Some(self.exit_code) {
             return Err(format!("the program does not end the same under {tool}"));
         }
         let mut largest: Option<Costs> = None;
+        let mut reports = 0;
         for entry in std::fs::read_dir(out.path()).map_err(|e| e.to_string())? {
             let path = entry.map_err(|e| e.to_string())?.path();
+            reports += 1;
             let costs = parse(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)?;
             if largest.as_ref().is_none_or(|l| costs.total > l.total) {
                 largest = Some(costs);
             }
         }
-        largest.ok_or_else(|| format!("{tool} wrote no report"))
+        let largest = largest.ok_or_else(|| format!("{tool} wrote no report"))?;
+        Ok((largest, reports - 1))
     }
 }
 
@@ -291,11 +344,13 @@ fn symbols(program: &Path, file_bytes: u64, top: usize) -> Result<Costs, String>
 }
 
 /// Measures one run of a program of the user. It fails only when the program cannot run; a tool
-/// that is not here is listed in the report.
+/// that is not here is listed in the report. `tool_timeout_ms` is for each of the two runs under
+/// Valgrind, which is tens of times slower than the program alone.
 pub fn find_hotspots(
     program: &Path,
     case: &Case,
     top: usize,
+    tool_timeout_ms: u64,
     on_step: impl Fn(&str),
 ) -> Result<HotspotReport, String> {
     let (program, file_bytes) = program_path(program)?;
@@ -317,10 +372,17 @@ pub fn find_hotspots(
                 program: case.invoke(&program, &case.case.args),
                 valgrind,
                 exit_code: answer.exit_code,
+                timeout_ms: tool_timeout_ms,
+            };
+            let other_processes = |what: &str, others: usize| {
+                (others > 0).then(|| {
+                    format!("{what} of {others} more processes: only the largest one is shown")
+                })
             };
             on_step("Counting the instructions of each function");
             match tool.run("callgrind", |text| Ok(parse_callgrind(text, top))) {
-                Ok(costs) => {
+                Ok((costs, others)) => {
+                    report.missing.extend(other_processes("work", others));
                     if costs.is_nameless() {
                         report.missing.push(format!("most names: {NO_SYMBOLS}"));
                     }
@@ -330,12 +392,15 @@ pub fn find_hotspots(
             }
             on_step("Finding who holds the memory");
             match tool.run("dhat", |text| parse_dhat(text, top)) {
-                Ok(costs) if costs.is_nameless() => {
+                Ok((costs, _)) if costs.is_nameless() => {
                     report
                         .missing
                         .push(format!("who holds the memory: {NO_SYMBOLS}"));
                 }
-                Ok(costs) => report.heap_at_peak = Some(costs),
+                Ok((costs, others)) => {
+                    report.missing.extend(other_processes("memory", others));
+                    report.heap_at_peak = Some(costs);
+                }
                 Err(e) => report.missing.push(format!("memory: {e}")),
             }
         }
@@ -395,7 +460,8 @@ mod tests {
     #[test]
     fn a_program_without_symbols_is_noticed() {
         let nameless = |name: &str| {
-            let costs = HashMap::from([(name.to_string(), 90), ("main".to_string(), 10)]);
+            let function = |name: &str| (name.to_string(), String::new());
+            let costs = HashMap::from([(function(name), 90), (function("main"), 10)]);
             Costs::new(costs, 100, 5).is_nameless()
         };
         assert!(nameless("0x1a6ac0") && nameless("???") && !nameless("work"));
@@ -417,6 +483,40 @@ mod tests {
         // The second depth of a recursive function adds to the first.
         assert_eq!(named(&costs), [("work", 9000), ("main", 507)]);
         assert!((costs.spots[0].percent - 94.67).abs() < 0.01);
+    }
+
+    #[test]
+    fn functions_with_the_same_name_stay_apart() {
+        let costs = parse_callgrind(
+            "ob=(1) app\nfl=(1) a.c\nfn=(1) main\n1 5\ncfi=(2) b.c\ncfn=(2) work\ncalls=1 9\n2 70\n\n\
+             fl=(2)\nfn=(2)\n9 30\nfi=(3) inline.h\n4 40\nfe=(2)\n9 1\n\n\
+             fl=(1)\nfn=(3) work\n5 20\n",
+            5,
+        );
+        assert_eq!(
+            named(&costs),
+            [("work (b.c)", 71), ("work (a.c)", 20), ("main", 5)]
+        );
+        let costs = parse_nm("1000 26 t work\n2000 26 t work\n", 0x4c, 5);
+        assert_eq!(
+            named(&costs),
+            [("work (at 0x1000)", 38), ("work (at 0x2000)", 38)]
+        );
+        let costs = parse_dhat(
+            r#"{"pps":[{"gb":7,"fs":[0,1]},{"gb":5,"fs":[0,2]},{"gb":3,"fs":[0,3]}],
+              "ftbl":["0x1: malloc (vg_replace_malloc.c:1)","0x2: work (a.c:3)",
+                "0x3: work (in /lib/b.so)","0x4: reallocate_table (a.c:9)"]}"#,
+            5,
+        )
+        .unwrap();
+        assert_eq!(
+            named(&costs),
+            [
+                ("work (a.c)", 7),
+                ("work (/lib/b.so)", 5),
+                ("reallocate_table", 3)
+            ]
+        );
     }
 
     #[test]

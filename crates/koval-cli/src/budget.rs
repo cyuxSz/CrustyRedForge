@@ -1,7 +1,9 @@
 //! `koval budget`: a mark of what a program needs, and a check against it.
 
 use crate::program::CaseOptions;
-use koval_core::budget::{Budget, DEFAULT_LARGER_PCT, DEFAULT_MORE_MEMORY_PCT, Mark};
+use koval_core::budget::{
+    Budget, DEFAULT_LARGER_PCT, DEFAULT_MORE_MEMORY_PCT, Mark, mark_is_outside,
+};
 use koval_core::defaults;
 use koval_core::program::Case;
 use std::path::PathBuf;
@@ -47,6 +49,7 @@ pub fn run(options: Options) -> Result<(), String> {
         Some(Mark::load(&options.mark)?)
     };
     let case = Case::from(options.case);
+    mark_is_outside(&options.mark, &case)?;
     eprintln!("Measuring the size, the memory and the time of the program");
     let mut now = Mark::take(&options.program, &case, options.rounds)?;
     let show = |json: serde_json::Result<String>, summary: String| {
